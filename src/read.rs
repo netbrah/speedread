@@ -7,6 +7,7 @@
 //! exact continuation target, never silently.
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -41,7 +42,7 @@ pub struct ReadRequest {
     pub numbers: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Sel {
     Whole,
     /// 1-based inclusive; `None` end = EOF.
@@ -957,6 +958,25 @@ fn expand_glob(e: &Engine, pat: &str) -> Result<(Vec<PathBuf>, usize), String> {
     Ok((files.into_iter().map(|f| f.path).collect(), total))
 }
 
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(not(unix))]
+type FileId = PathBuf;
+
+fn file_id(path: &Path) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::canonicalize(path).ok()
+    }
+}
+
 const MAX_GLOB_FILES: usize = 200;
 
 pub fn read(e: &Engine, req: &ReadRequest) -> String {
@@ -979,14 +999,14 @@ fn read_request(e: &Engine, req: &ReadRequest) -> String {
         .map(|t| parse_target(t, &exists))
         .collect();
 
-    // Resolve paths and warm caches in parallel (read + parse).
+    // Resolve paths in parallel; deduplicate before warming caches (read + parse).
     enum Resolved {
         Files(Vec<PathBuf>, Option<String>, usize),
         Dir(PathBuf),
         Symbol(String),
         Error(String),
     }
-    let resolved: Vec<Resolved> = parsed
+    let mut resolved: Vec<Resolved> = parsed
         .par_iter()
         .map(|t| match &t.path {
             None => match &t.sel {
@@ -1008,7 +1028,21 @@ fn read_request(e: &Engine, req: &ReadRequest) -> String {
             },
         })
         .collect();
-    let per_target = budget / parsed.len().max(1);
+    let mut seen = HashSet::new();
+    for (r, t) in resolved.iter_mut().zip(&parsed) {
+        if let Resolved::Files(files, _, _) = r {
+            files.truncate(MAX_GLOB_FILES);
+            files.retain(|path| {
+                // Failed metadata must still reach file_items for its error message.
+                file_id(path).is_none_or(|id| seen.insert((id, t.sel.clone(), t.since)))
+            });
+        }
+    }
+    let target_count = resolved
+        .iter()
+        .filter(|r| !matches!(r, Resolved::Files(files, _, _) if files.is_empty()))
+        .count();
+    let per_target = budget / target_count.max(1);
     let warm: Vec<(&PathBuf, bool)> = resolved
         .iter()
         .zip(&parsed)
@@ -1042,7 +1076,7 @@ fn read_request(e: &Engine, req: &ReadRequest) -> String {
             }
             Resolved::Symbol(name) => items.extend(workspace_symbol(&ctx, &name)),
             Resolved::Files(files, note, total) => {
-                let many = files.len() > 1;
+                let many = total > 1;
                 for p in files.iter().take(MAX_GLOB_FILES) {
                     let disp = e.ws.display(p);
                     let mut its = ctx.file_items(p, disp, &t.sel, t.since, note.clone());
@@ -1417,6 +1451,164 @@ mod tests {
 
     fn p(s: &str) -> Target {
         parse_target(s, &|_| false)
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "speedread-read-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_engine(dir: &Path) -> Engine {
+        Engine::new(
+            Workspace::new(vec![dir.to_path_buf()], false, false).unwrap(),
+            crate::engine::Config::default(),
+        )
+    }
+
+    fn batch(e: &Engine, targets: &[&str], budget: usize) -> String {
+        read_request(
+            e,
+            &ReadRequest {
+                targets: targets.iter().map(|s| (*s).to_string()).collect(),
+                mode: Mode::Full,
+                budget: Some(budget),
+                numbers: true,
+            },
+        )
+    }
+
+    fn assert_alias_batch(dir: &Path, targets: &[&str]) {
+        let e = test_engine(dir);
+        let single = batch(&e, &targets[..1], 2500);
+        assert!(!single.contains("Output cut"), "{single}");
+        assert!(single.contains("last_line"), "{single}");
+        let aliases = batch(&e, targets, 2500);
+        assert_eq!(aliases, single);
+    }
+
+    fn write_batch_fixture(path: &Path) {
+        let mut text = "// a moderately sized file for shared budget tests\n".repeat(80);
+        text.push_str("fn last_line() {}\n");
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn batch_dedup_path_spellings_preserves_budget() {
+        let dir = TempDir::new();
+        write_batch_fixture(&dir.path().join("a.rs"));
+        assert_alias_batch(dir.path(), &["a.rs", "./a.rs", "a.rs"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_dedup_symlink_preserves_budget() {
+        let dir = TempDir::new();
+        write_batch_fixture(&dir.path().join("a.rs"));
+        std::os::unix::fs::symlink("a.rs", dir.path().join("alias.rs")).unwrap();
+        assert_alias_batch(dir.path(), &["alias.rs", "a.rs", "./a.rs"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_dedup_hard_link_preserves_first_path_and_budget() {
+        let dir = TempDir::new();
+        write_batch_fixture(&dir.path().join("a.rs"));
+        std::fs::hard_link(dir.path().join("a.rs"), dir.path().join("alias.rs")).unwrap();
+        assert_alias_batch(dir.path(), &["alias.rs", "a.rs"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_dedup_case_variants_on_case_insensitive_filesystems() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = TempDir::new();
+        write_batch_fixture(&dir.path().join("AGENTS.md"));
+        let alias = dir.path().join("Agents.md");
+        if std::fs::metadata(&alias).is_ok() {
+            let first = std::fs::metadata(dir.path().join("AGENTS.md")).unwrap();
+            let second = std::fs::metadata(alias).unwrap();
+            assert_eq!((first.dev(), first.ino()), (second.dev(), second.ino()));
+            assert_alias_batch(dir.path(), &["AGENTS.md", "Agents.md"]);
+        }
+    }
+
+    #[test]
+    fn batch_dedup_keeps_distinct_selections_and_first_seen_order() {
+        let dir = TempDir::new();
+        std::fs::write(
+            dir.path().join("a.rs"),
+            "fn foo() {\n    let x = 1;\n}\nfn bar() {\n    let y = 2;\n}\n",
+        )
+        .unwrap();
+        let e = test_engine(dir.path());
+        for targets in [
+            ["a.rs:4-6", "a.rs:1-3", "./a.rs#L4-L6"],
+            ["a.rs#bar", "a.rs#foo", "./a.rs#bar"],
+            ["a.rs:4", "a.rs:1", "./a.rs:4:7"],
+        ] {
+            let expected = format!(
+                "{}{}",
+                batch(&e, &targets[..1], 2500),
+                batch(&e, &targets[1..2], 2500)
+            );
+            assert_eq!(batch(&e, &targets, 2500), expected);
+        }
+    }
+
+    #[test]
+    fn batch_dedup_keeps_distinct_since_etags() {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("a.rs"), "fn foo() {}\n").unwrap();
+        let e = test_engine(dir.path());
+        let tag = e.load_text(&dir.path().join("a.rs")).unwrap().etag();
+        let since = format!("a.rs@{tag:016x}");
+        let alias = format!("./a.rs@{tag:016x}");
+        let missing = format!("a.rs@{:016x}", tag ^ 1);
+        let expected = format!(
+            "{}{}{}",
+            batch(&e, &[&since], 2500),
+            batch(&e, &["a.rs"], 2500),
+            batch(&e, &[&missing], 2500),
+        );
+        assert_eq!(
+            batch(&e, &[&since, "a.rs", &missing, &alias], 2500),
+            expected
+        );
+    }
+
+    #[test]
+    fn batch_dedup_glob_and_explicit_target_overlap() {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("a.rs"), "fn foo() {}\n").unwrap();
+        std::fs::write(dir.path().join("b.rs"), "fn bar() {}\n").unwrap();
+        let e = test_engine(dir.path());
+        assert_eq!(
+            batch(&e, &["b.rs", "*.rs", "./a.rs"], 2500),
+            batch(&e, &["b.rs", "a.rs"], 2500)
+        );
     }
 
     #[test]
