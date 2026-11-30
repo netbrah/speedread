@@ -1204,6 +1204,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--sandbox", default="read-only")
     p.add_argument("--max-credits", type=int, default=60)
     p.add_argument("--timeout", type=int, default=180)
+    p.add_argument("--workers", type=int, default=1, help="parallel session workers (default 1)")
+    p.add_argument("--base-url", default=None, help="custom OpenAI/Responses base URL for Grok")
+    p.add_argument("--api-key-env", default=None, help="env var name holding API key")
+    p.add_argument("--auth-header-env", default=None, help="env var name holding Authorization header")
+    p.add_argument("--api-backend", default="responses", choices=("chat_completions", "responses", "messages"))
+    p.add_argument("--reasoning-effort", default=None, help="reasoning effort, e.g. xhigh")
+    p.add_argument("--model-family", default=None, help="optional model_family in Grok config, e.g. qwen")
     p.set_defaults(fn=None)
 
     args = ap.parse_args(argv)

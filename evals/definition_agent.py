@@ -224,7 +224,14 @@ def tool_names(events: list[dict]) -> list[str] | None:
     return found
 
 
-def surface_ok(events: list[dict], condition: str, *, expected=None, allow_extra=()):
+def surface_ok(
+    events: list[dict],
+    condition: str,
+    *,
+    expected=None,
+    allow_extra=(),
+    deferred_speedread: set[str] | None = None,
+):
     """True when the listed speedread tools are the expected set.
 
     `allow_extra` is tolerated on top of `expected` (trace, while main still
@@ -239,6 +246,8 @@ def surface_ok(events: list[dict], condition: str, *, expected=None, allow_extra
     required = {speedread_wire_name(tool) for tool in expected}
     tolerated = {speedread_wire_name(tool) for tool in allow_extra}
     speedread = {name for name in names if "speedread__" in name}
+    if not speedread and deferred_speedread is not None:
+        speedread = set(deferred_speedread)
     if condition == "baseline":
         return not speedread
     if condition not in ("available", "exclusive"):
@@ -308,8 +317,12 @@ def extract_full_input(obj: dict) -> tuple[int | None, dict]:
     return None, buckets
 
 
-def grok_usage(session_id: str) -> dict:
-    proc = subprocess.run(["grok", "usage", session_id, "1"], capture_output=True, text=True)
+def grok_usage(session_id: str, *, env: dict | None = None, leader_socket: Path | None = None, grok_bin: str = "grok") -> dict:
+    cmd = [grok_bin, "usage"]
+    if leader_socket:
+        cmd += ["--leader-socket", str(leader_socket)]
+    cmd += [session_id, "1"]
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
     payload = {"exit_code": proc.returncode, "stderr": proc.stderr[-500:]}
     try:
         obj = json.loads(proc.stdout)
@@ -420,7 +433,113 @@ def mcp_server_command(binary: str, root: Path, allow: tuple[str, ...]) -> list[
     ]
 
 
-def prepare_dirs(binary: str, harness: str, out: Path, allow: tuple[str, ...]) -> dict[str, Path]:
+
+
+def resolve_grok_bin() -> str:
+    local = Path.home() / ".local" / "bin" / "grok"
+    if local.is_file() and os.access(local, os.X_OK):
+        return str(local)
+    return shutil.which("grok") or "grok"
+
+
+def _q(val: str) -> str:
+    return '"' + val.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def make_isolated_grok_home(args, *, with_mcp: bool, root: Path) -> tuple[Path, dict[str, str]]:
+    """Create a fresh isolated test-home (HOME, GROK_HOME, CLAUDE_CONFIG_DIR, XDG_*) per session."""
+    home = Path(tempfile.mkdtemp(prefix="sr-defgate-home-", dir="/tmp"))
+    iso = home / "_isolated"
+    for rel in ("home", "claude", "claude/plugins", "codex", "config", "cache", "share", "state", "tmp"):
+        (iso / rel).mkdir(parents=True, exist_ok=True)
+    lines = ["[features]", "turn_summary = false"]
+    if with_mcp:
+        mcp_cmd = mcp_server_command(args.binary, root, args.allow)
+        lines += [
+            "",
+            "[mcp_servers.speedread]",
+            f"command = {_q(mcp_cmd[0])}",
+            "args = [" + ", ".join(_q(x) for x in mcp_cmd[1:]) + "]",
+            "startup_timeout_sec = 120",
+            "tool_timeout_sec = 600",
+        ]
+    base_url = getattr(args, "base_url", None)
+    effort = getattr(args, "reasoning_effort", None)
+    if base_url:
+        lines += ["", "[models]", f"default = {_q(args.model)}"]
+        if effort:
+            lines.append(f"default_reasoning_effort = {_q(effort)}")
+        lines += [
+            "",
+            f"[model.{_q(args.model)}]",
+            f"model = {_q(args.model)}",
+            f"base_url = {_q(base_url)}",
+            f"name = {_q(args.model)}",
+            f"api_backend = {_q(getattr(args, 'api_backend', None) or 'responses')}",
+            "context_window = 262144",
+            "max_completion_tokens = 128000",
+        ]
+        if getattr(args, "model_family", None):
+            lines.append(f"model_family = {_q(args.model_family)}")
+        if getattr(args, "api_key_env", None):
+            lines.append(f"env_key = {_q(args.api_key_env)}")
+        if getattr(args, "auth_header_env", None):
+            lines.append(f"env_http_headers = {{ Authorization = {_q(args.auth_header_env)} }}")
+        if effort:
+            lines.append("supports_reasoning_effort = true")
+            lines.append(f"reasoning_efforts = [{{ value = {_q(effort)}, label = {_q(effort)}, default = true }}]")
+    elif not base_url:
+        real_grok = Path(os.environ.get("GROK_HOME", Path.home() / ".grok"))
+        for name in ("auth.json", "mcp_credentials.json"):
+            src = real_grok / name
+            if src.exists():
+                (home / name).symlink_to(src)
+    cfg = home / "config.toml"
+    cfg.write_text("\n".join(lines) + "\n")
+    cfg.chmod(0o600)
+
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL")
+    }
+    env.update({
+        "HOME": str(iso / "home"),
+        "GROK_HOME": str(home),
+        "CLAUDE_CONFIG_DIR": str(iso / "claude"),
+        "CLAUDE_CODE_PLUGIN_CACHE_DIR": str(iso / "claude" / "plugins"),
+        "CODEX_HOME": str(iso / "codex"),
+        "XDG_CONFIG_HOME": str(iso / "config"),
+        "XDG_CACHE_HOME": str(iso / "cache"),
+        "XDG_DATA_HOME": str(iso / "share"),
+        "XDG_STATE_HOME": str(iso / "state"),
+        "TMPDIR": str(iso / "tmp"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "GROK_DISABLE_AUTOUPDATER": "1",
+    })
+    if base_url:
+        env["GROK_AUTH_EXPIRED"] = "1"
+        ca = os.environ.get("GROK_EXTRA_CA_BUNDLE") or os.environ.get("SSL_CERT_FILE") or ""
+        if ca:
+            env["GROK_EXTRA_CA_BUNDLE"] = ca
+    return home, env
+
+
+def _scrub_secrets(text: str, args) -> str:
+    if not text:
+        return text
+    for attr in ("api_key_env", "auth_header_env"):
+        name = getattr(args, attr, None)
+        if not name:
+            continue
+        val = os.environ.get(name) or ""
+        if len(val) >= 16:
+            text = text.replace(val, "[redacted]")
+            if val.startswith(("Bearer ", "Basic ")) and len(val.split(" ", 1)[1]) >= 8:
+                text = text.replace(val.split(" ", 1)[1], "[redacted]")
+    return text
+
+
+def prepare_dirs(binary: str, harness: str, out: Path, allow: tuple[str, ...], *, isolated_grok: bool = False) -> dict[str, Path]:
     """Copies of the fixture outside this repo, so project-scoped MCP config
     cannot land in speedread's git root."""
     base = Path(tempfile.mkdtemp(prefix="speedread-gate-", dir="/tmp"))
@@ -434,9 +553,10 @@ def prepare_dirs(binary: str, harness: str, out: Path, allow: tuple[str, ...]) -
         if Path(top.stdout.strip()).resolve() != path.resolve():
             raise SystemExit(f"workdir {path} is inside another git root ({top.stdout.strip()})")
     if harness == "grok":
-        add = ["grok", "mcp", "add", "--scope", "project", "speedread", "--",
+        add = [resolve_grok_bin(), "mcp", "add", "--scope", "project", "speedread", "--",
                *mcp_server_command(binary, rooted, allow)]
-        subprocess.run(add, cwd=rooted, check=True)
+        if not isolated_grok:
+            subprocess.run(add, cwd=rooted, check=True)
         (out / "grok-mcp-add.txt").write_text(" ".join(add) + "\n")
     else:
         cfg = {
@@ -456,19 +576,38 @@ def prepare_dirs(binary: str, harness: str, out: Path, allow: tuple[str, ...]) -
     return {"baseline": plain, "available": rooted, "exclusive": rooted}
 
 
-def grok_argv(prompt, model, session_id, cwd, sandbox, exclusive, max_turns, deny_mcp=()) -> list[str]:
+def grok_argv(
+    prompt,
+    model,
+    session_id,
+    cwd,
+    sandbox,
+    exclusive,
+    max_turns,
+    deny_mcp=(),
+    *,
+    reasoning_effort=None,
+    leader_socket=None,
+    grok_bin="grok",
+) -> list[str]:
     cmd = [
-        "grok", "--no-auto-update", "--trust", "-p", prompt,
+        grok_bin, "--no-auto-update", "--trust", "-p", prompt,
         "--output-format", "streaming-json",
         "--always-approve", "-m", model, "-s", session_id,
         "--cwd", str(cwd),
         "--no-subagents", "--disable-web-search", "--no-memory",
-        "--sandbox", sandbox,
-        "--max-turns", str(max_turns),
     ]
+    if sandbox and sandbox != "none":
+        cmd += ["--sandbox", sandbox]
+    if reasoning_effort:
+        cmd += ["--reasoning-effort", str(reasoning_effort)]
+    if leader_socket:
+        cmd += ["--leader-socket", str(leader_socket)]
+    cmd += ["--max-turns", str(max_turns)]
     if exclusive:
-        # Built-ins only. MCP names are not removed by this flag.
-        cmd += ["--disallowed-tools", ",".join(GROK_EXCLUSIVE_DENY)]
+        # Built-ins only. MCP names are not removed by --disallowed-tools.
+        # --tools search_tool,use_tool also strips run_terminal_command on grok-responses.
+        cmd += ["--tools", "search_tool,use_tool", "--disallowed-tools", ",".join(GROK_EXCLUSIVE_DENY)]
     for tool in deny_mcp:
         cmd += ["--deny", f"MCPTool({speedread_wire_name(tool)})"]
     return cmd
@@ -495,17 +634,28 @@ def init_failure(got: dict) -> str | None:
     return None
 
 
-def preflight_problem(condition: str, got: dict, harness: str, *, expected=None, allow_extra=()) -> str | None:
+def preflight_problem(
+    condition: str,
+    got: dict,
+    harness: str,
+    *,
+    expected=None,
+    allow_extra=(),
+    deferred_speedread: set[str] | None = None,
+) -> str | None:
     """None when this one session is safe to follow with the rest of the run."""
     failed = init_failure(got)
     if failed:
         return failed
     if harness != "grok":
         return None
-    surface = surface_ok(got.get("events") or [], condition, expected=expected, allow_extra=allow_extra)
+    surface = surface_ok(
+        got.get("events") or [], condition,
+        expected=expected, allow_extra=allow_extra, deferred_speedread=deferred_speedread,
+    )
     if surface is False:
         names = tool_names(got.get("events") or [])
-        return f"tool surface does not match {condition}: {names}"
+        return f"tool surface does not match {condition}: tools={names} deferred={deferred_speedread}"
     if condition in ("available", "exclusive") and surface is None:
         return "no tools list; cannot confirm speedread__map/search/read (--trust, then grok mcp doctor)"
     return None
@@ -526,11 +676,11 @@ def copilot_argv(prompt, model, mcp_config: str | None, exclusive: bool, max_cre
     return cmd
 
 
-def run_proc(cmd: list[str], cwd: Path, timeout: int) -> tuple[str, str, int]:
-    env = os.environ.copy()
-    env["GROK_DISABLE_AUTOUPDATER"] = "1"
+def run_proc(cmd: list[str], cwd: Path, timeout: int, *, env: dict[str, str] | None = None) -> tuple[str, str, int]:
+    proc_env = (env if env is not None else os.environ).copy()
+    proc_env["GROK_DISABLE_AUTOUPDATER"] = "1"
     try:
-        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
+        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=proc_env)
         return proc.stdout, proc.stderr, proc.returncode
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout or ""
@@ -675,13 +825,21 @@ def cmd_agent(args) -> int:
         print("Not running. The pre-registered count starts only with --yes.")
         return 2
     tasks = load_tasks()
-    workdirs = prepare_dirs(args.binary, args.harness, out, args.allow)
+    isolated_grok = args.harness == "grok"
+    workdirs = prepare_dirs(args.binary, args.harness, out, args.allow, isolated_grok=isolated_grok)
     print(example_commands(args, workdirs))
-    version = subprocess.run([args.harness, "version"], capture_output=True, text=True)
+    grok_bin = resolve_grok_bin() if args.harness == "grok" else args.harness
+    version = subprocess.run([grok_bin, "version"], capture_output=True, text=True)
+    if version.returncode != 0:
+        version = subprocess.run([grok_bin, "--version"], capture_output=True, text=True)
     meta = {
         "harness": args.harness,
         "harness_version": (version.stdout or version.stderr).strip(),
         "model": args.model,
+        "reasoning_effort": getattr(args, "reasoning_effort", None),
+        "api_backend": getattr(args, "api_backend", None) if getattr(args, "base_url", None) else None,
+        "base_url": getattr(args, "base_url", None),
+        "workers": getattr(args, "workers", 1),
         "trials_per_task": args.trials,
         "probe_sessions_per_condition": args.probe_sessions,
         "status": "running",
@@ -694,25 +852,64 @@ def cmd_agent(args) -> int:
     probe_path = out / "probes.jsonl"
     trial_path = out / "trials.jsonl"
 
+    # Verified via live search_tool preflight when Grok defers MCP schemas behind search_tool/use_tool.
+    verified_catalog_names: set[str] | None = None
+
+    def _session_mcp_connected(home: Path, sid: str) -> tuple[bool, int | None]:
+        """Inspect isolated GROK_HOME chat_history.jsonl for `- speedread (N tools):`."""
+        files = list((home / "sessions").glob(f"*/{sid}/chat_history.jsonl"))
+        if not files:
+            return False, None
+        txt = files[0].read_text(errors="replace")
+        m = re.search(r"-\s+speedread\s+\((\d+)\s+tools\):", txt)
+        if m:
+            return True, int(m.group(1))
+        return ("- speedread" in txt), None
+
     def launch(prompt: str, condition: str, kind: str, max_turns: int, timeout: int) -> dict:
         cwd = workdirs[condition]
         session = str(uuid.uuid4())
         exclusive = condition == "exclusive"
+        home = None
+        env = None
+        sock = None
         if args.harness == "grok":
-            cmd = grok_argv(prompt, args.model, session, cwd, args.sandbox, exclusive, max_turns, args.deny_mcp)
+            with_mcp = condition in ("available", "exclusive")
+            home, env = make_isolated_grok_home(args, with_mcp=with_mcp, root=cwd)
+            sock = home / "l.sock"
+            deny_mcp = ("*",) if condition == "baseline" else args.deny_mcp
+            cmd = grok_argv(
+                prompt, args.model, session, cwd, args.sandbox, exclusive, max_turns, deny_mcp,
+                reasoning_effort=getattr(args, "reasoning_effort", None),
+                leader_socket=sock,
+                grok_bin=grok_bin,
+            )
         else:
             cfg = mcp_config if condition != "baseline" else None
             cmd = copilot_argv(prompt, args.model, cfg, exclusive, args.max_credits)
             session = None
         t0 = time.time()
-        stdout, stderr, code = run_proc(cmd, cwd, timeout)
-        events = parse_events(stdout)
-        sid = session or session_id_of(events)
-        usage = {}
-        if sid and args.harness == "grok":
-            usage = grok_usage(sid)
-        elif sid and args.harness == "copilot":
-            usage = copilot_first_input(sid)
+        try:
+            stdout, stderr, code = run_proc(cmd, cwd, timeout, env=env)
+            stdout = _scrub_secrets(stdout, args)
+            stderr = _scrub_secrets(stderr, args)
+            events = parse_events(stdout)
+            sid = session or session_id_of(events)
+            usage = {}
+            deferred: set[str] | None = None
+            if sid and args.harness == "grok":
+                usage = grok_usage(sid, env=env, leader_socket=sock, grok_bin=grok_bin)
+                if home is not None:
+                    connected, tool_count = _session_mcp_connected(home, sid)
+                    if not connected:
+                        deferred = set()
+                    elif verified_catalog_names is not None and tool_count == len(verified_catalog_names):
+                        deferred = set(verified_catalog_names)
+            elif sid and args.harness == "copilot":
+                usage = copilot_first_input(sid)
+        finally:
+            if home is not None:
+                shutil.rmtree(home, ignore_errors=True)
         return {
             "kind": kind,
             "condition": condition,
@@ -723,24 +920,44 @@ def cmd_agent(args) -> int:
             "usage": {k: v for k, v in usage.items() if k != "raw"},
             "usage_raw_kept": "raw" in usage,
             "events": events,
+            "deferred_speedread": deferred,
             "stdout": stdout,
             "stderr_tail": stderr[-400:],
             "cmd": cmd,
         }
 
+    # On Grok builds where MCP tools are deferred behind search_tool/use_tool,
+    # run a 2-turn search_tool discovery check first to lock the live catalog names.
+    if args.harness == "grok":
+        disc = launch(
+            'Call search_tool once with query "speedread read search map" and limit 10, '
+            'then reply with the returned tool_name values. Do not call use_tool.',
+            "available", "catalog_discovery", 2, 120,
+        )
+        found_names = set(re.findall(r"speedread__[A-Za-z0-9_]+", disc.get("stdout") or ""))
+        if found_names:
+            verified_catalog_names = found_names
+        (transcripts / "preflight-catalog-discovery.jsonl").write_text(disc.get("stdout") or "")
+
     problems = []
     preflight_rows = []
     for condition in PROBE_CONDITIONS:
         got = launch(PROBE_PROMPT, condition, "preflight", 1, 90)
+        deferred = got.get("deferred_speedread")
         problem = preflight_problem(
-            condition, got, args.harness, expected=args.allow, allow_extra=args.allow_extra)
+            condition, got, args.harness,
+            expected=args.allow, allow_extra=args.allow_extra, deferred_speedread=deferred)
         preflight_rows.append({
             "condition": condition,
             "exit_code": got["exit_code"],
             "session_id": got["session_id"],
             "full_input_tokens": got["full_input_tokens"],
             "tool_names": tool_names(got["events"]),
-            "surface_ok": surface_ok(got["events"], condition, expected=args.allow, allow_extra=args.allow_extra) if args.harness == "grok" else None,
+            "deferred_speedread": sorted(deferred) if deferred is not None else None,
+            "surface_ok": surface_ok(
+                got["events"], condition,
+                expected=args.allow, allow_extra=args.allow_extra, deferred_speedread=deferred,
+            ) if args.harness == "grok" else None,
             "problem": problem,
             "stderr_tail": got["stderr_tail"],
         })
@@ -756,17 +973,44 @@ def cmd_agent(args) -> int:
         (out / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
         return 1
 
-    with probe_path.open("w") as fh:
-        for repeat in range(args.probe_sessions):
-            for condition in PROBE_CONDITIONS:
-                got = launch(PROBE_PROMPT, condition, "probe", 1, 90)
-                rec = {k: v for k, v in got.items() if k not in ("events", "stdout", "cmd")}
+    import concurrent.futures as cf
+    workers = max(1, int(getattr(args, "workers", 1)))
+
+    done_probes: set[tuple[int, str]] = set()
+    if probe_path.exists():
+        for line in probe_path.read_text().splitlines():
+            if line.strip():
+                r = json.loads(line)
+                if r.get("exit_code") == 0 and r.get("full_input_tokens") is not None:
+                    done_probes.add((int(r["repeat"]), r["condition"]))
+
+    probe_jobs = [
+        (repeat, condition)
+        for repeat in range(args.probe_sessions)
+        for condition in PROBE_CONDITIONS
+        if (repeat, condition) not in done_probes
+    ]
+    if probe_jobs:
+        mode = "a" if probe_path.exists() else "w"
+        with probe_path.open(mode) as fh, cf.ThreadPoolExecutor(workers) as pool:
+            def _run_probe_job(rc_pair):
+                rep, cond = rc_pair
+                return rep, cond, launch(PROBE_PROMPT, cond, "probe", 1, 120)
+            futs = [pool.submit(_run_probe_job, j) for j in probe_jobs]
+            for idx, fut in enumerate(cf.as_completed(futs), 1):
+                repeat, condition, got = fut.result()
+                rec = {k: v for k, v in got.items() if k not in ("events", "stdout", "cmd", "deferred_speedread")}
                 rec["repeat"] = repeat
-                rec["surface_ok"] = surface_ok(got["events"], condition, expected=args.allow, allow_extra=args.allow_extra)
+                rec["surface_ok"] = surface_ok(
+                    got["events"], condition,
+                    expected=args.allow, allow_extra=args.allow_extra,
+                    deferred_speedread=got.get("deferred_speedread"),
+                )
                 fh.write(json.dumps(rec) + "\n")
                 fh.flush()
                 (transcripts / f"probe-{repeat:04d}-{condition}.jsonl").write_text(got["stdout"])
-                print(f"probe {repeat} {condition} in={rec['full_input_tokens']} exit={rec['exit_code']}", flush=True)
+                if idx % 15 == 0 or idx == len(probe_jobs) or rec["exit_code"] != 0:
+                    print(f"[probe {idx}/{len(probe_jobs)}] r={repeat} {condition} in={rec['full_input_tokens']} exit={rec['exit_code']}", flush=True)
 
     replay = Mcp(args.binary, ["--root", str(FIXTURE.resolve()), *FLAGS, "mcp"], cwd="/")
     replay.handshake()
@@ -777,57 +1021,79 @@ def cmd_agent(args) -> int:
         rng.shuffle(batch)
         for task in batch:
             order.append((trial, task))
+
+    done_trials: set[tuple[str, int]] = set()
+    if trial_path.exists():
+        for line in trial_path.read_text().splitlines():
+            if line.strip():
+                r = json.loads(line)
+                if r.get("exit_code") == 0:
+                    done_trials.add((r["task"], int(r["trial"])))
+    pending_order = [(tr, tsk) for (tr, tsk) in order if (tsk["id"], tr) not in done_trials]
+
     try:
-        with trial_path.open("w") as fh:
-            for n, (trial, task) in enumerate(order, 1):
-                got = launch(task["prompt"], "exclusive", "task", 12, args.timeout)
-                calls = speedread_calls(got["events"])
-                first = calls[0] if calls else None
-                selected = bool(first) and first["tool"] == task["tool"]
-                arg_ok = False
-                arg_note = "no speedread call"
-                if first and selected:
-                    ok, note = contract_ok(task, first["arguments"])
-                    if not ok:
-                        arg_note = note
-                    elif first.get("arguments_lost"):
-                        arg_note = "tool name found but arguments were not in the event"
-                    else:
-                        arg_ok, arg_note = replay_ok(replay, task, first["tool"], first["arguments"])
-                elif first:
-                    arg_note = f"first speedread tool was {first['tool']}"
-                answer = assistant_text(got["events"])
-                success = graders_ok(task["answer_graders"], answer)
-                surface = surface_ok(got["events"], "exclusive", expected=args.allow, allow_extra=args.allow_extra)
-                scored = surface is not False
-                rec = {
-                    "task": task["id"],
-                    "tool": task["tool"],
-                    "trial": trial,
-                    "condition": "exclusive",
-                    "exit_code": got["exit_code"],
-                    "session_id": got["session_id"],
-                    "wall_s": got["wall_s"],
-                    "full_input_tokens": got["full_input_tokens"],
-                    "surface_ok": surface,
-                    "scored": scored,
-                    "tool_selection": selected if scored else None,
-                    "argument_validity": arg_ok if scored else None,
-                    "task_success": success if scored else None,
-                    "argument_note": arg_note,
-                    "speedread_tools": [c["tool"] for c in calls],
-                    "stderr_tail": got["stderr_tail"],
-                }
-                fh.write(json.dumps(rec) + "\n")
-                fh.flush()
-                (transcripts / f"{task['id']}__exclusive__{trial}.jsonl").write_text(got["stdout"])
-                print(
-                    f"[{n}/{len(order)}] {task['id']} sel={int(bool(selected))} arg={int(bool(arg_ok))} "
-                    f"ok={int(bool(success))} surface={surface}",
-                    flush=True,
-                )
+        if pending_order:
+            mode = "a" if trial_path.exists() else "w"
+            with trial_path.open(mode) as fh, cf.ThreadPoolExecutor(workers) as pool:
+                def _run_task_job(item):
+                    tr, tsk = item
+                    return tr, tsk, launch(tsk["prompt"], "exclusive", "task", 12, args.timeout)
+                futs = [pool.submit(_run_task_job, item) for item in pending_order]
+                for n, fut in enumerate(cf.as_completed(futs), 1):
+                    trial, task, got = fut.result()
+                    calls = speedread_calls(got["events"])
+                    first = calls[0] if calls else None
+                    selected = bool(first) and first["tool"] == task["tool"]
+                    arg_ok = False
+                    arg_note = "no speedread call"
+                    if first and selected:
+                        ok, note = contract_ok(task, first["arguments"])
+                        if not ok:
+                            arg_note = note
+                        elif first.get("arguments_lost"):
+                            arg_note = "tool name found but arguments were not in the event"
+                        else:
+                            arg_ok, arg_note = replay_ok(replay, task, first["tool"], first["arguments"])
+                    elif first:
+                        arg_note = f"first speedread tool was {first['tool']}"
+                    answer = assistant_text(got["events"])
+                    success = graders_ok(task["answer_graders"], answer)
+                    surface = surface_ok(
+                        got["events"], "exclusive",
+                        expected=args.allow, allow_extra=args.allow_extra,
+                        deferred_speedread=got.get("deferred_speedread"),
+                    )
+                    scored = surface is not False
+                    rec = {
+                        "task": task["id"],
+                        "tool": task["tool"],
+                        "trial": trial,
+                        "condition": "exclusive",
+                        "exit_code": got["exit_code"],
+                        "session_id": got["session_id"],
+                        "wall_s": got["wall_s"],
+                        "full_input_tokens": got["full_input_tokens"],
+                        "surface_ok": surface,
+                        "scored": scored,
+                        "tool_selection": selected if scored else None,
+                        "argument_validity": arg_ok if scored else None,
+                        "task_success": success if scored else None,
+                        "argument_note": arg_note,
+                        "speedread_tools": [c["tool"] for c in calls],
+                        "stderr_tail": got["stderr_tail"],
+                    }
+                    fh.write(json.dumps(rec) + "\n")
+                    fh.flush()
+                    (transcripts / f"{task['id']}__exclusive__{trial}.jsonl").write_text(got["stdout"])
+                    if n % 20 == 0 or n == len(pending_order) or not (selected and arg_ok and success):
+                        print(
+                            f"[{n}/{len(pending_order)}] {task['id']}#{trial} sel={int(bool(selected))} arg={int(bool(arg_ok))} "
+                            f"ok={int(bool(success))} surface={surface}",
+                            flush=True,
+                        )
     finally:
         replay.close()
+        shutil.rmtree(workdirs["baseline"].parent, ignore_errors=True)
 
     probes = [json.loads(line) for line in probe_path.read_text().splitlines() if line.strip()]
     trials = [json.loads(line) for line in trial_path.read_text().splitlines() if line.strip()]

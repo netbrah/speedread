@@ -1,6 +1,6 @@
 Agent gate plan (pre-registered; not a result)
   harness: grok
-  model: grok-4.7
+  model: qwen3.8-flash-next
   exclusive task sessions: 840 (4 tasks × 70 trials × 3 tools)
   per tool: 280 trials
   first-call probe sessions: 600 (200 × baseline, available, exclusive, interleaved)
@@ -16,16 +16,16 @@ Agent gate plan (pre-registered; not a result)
 Example argv (session id is fresh per run):
 
 MCP (once, cwd is its own git root outside this repo):
-  grok mcp add --scope project speedread -- /usr/bin/python3 /agent/repos/speedread/evals/mcp_allow.py --allow map,search,read -- /agent/repos/speedread/target/fast/speedread --root /tmp/speedread-gate-EXAMPLE/with-mcp --deadline-ms 10000 --cache-mb 256 mcp
+  grok mcp add --scope project speedread -- /private/tmp/speedread-bench/venvs/eval/bin/python /private/tmp/speedread-wt/pr7/evals/mcp_allow.py --allow map,search,read -- /private/tmp/speedread-wt/pr7/bin/speedread --root /tmp/speedread-gate-EXAMPLE/with-mcp --deadline-ms 10000 --cache-mb 256 mcp
 
 Probe, available:
-  grok --no-auto-update --trust -p Reply with the single word pong. Do not call any tools. --output-format streaming-json --always-approve -m grok-4.7 -s <uuid> --cwd /tmp/speedread-gate-EXAMPLE/with-mcp --no-subagents --disable-web-search --no-memory --sandbox read-only --max-turns 1 --deny MCPTool(speedread__trace)
+  grok --no-auto-update --trust -p Reply with the single word pong. Do not call any tools. --output-format streaming-json --always-approve -m qwen3.8-flash-next -s <uuid> --cwd /tmp/speedread-gate-EXAMPLE/with-mcp --no-subagents --disable-web-search --no-memory --max-turns 1 --deny MCPTool(speedread__trace)
 
 Probe, baseline (no MCP server in that workdir):
-  grok --no-auto-update --trust -p Reply with the single word pong. Do not call any tools. --output-format streaming-json --always-approve -m grok-4.7 -s <uuid> --cwd /tmp/speedread-gate-EXAMPLE/baseline --no-subagents --disable-web-search --no-memory --sandbox read-only --max-turns 1 --deny MCPTool(speedread__trace)
+  grok --no-auto-update --trust -p Reply with the single word pong. Do not call any tools. --output-format streaming-json --always-approve -m qwen3.8-flash-next -s <uuid> --cwd /tmp/speedread-gate-EXAMPLE/baseline --no-subagents --disable-web-search --no-memory --max-turns 1 --deny MCPTool(speedread__trace)
 
 Task, exclusive:
-  grok --no-auto-update --trust -p <task prompt> --output-format streaming-json --always-approve -m grok-4.7 -s <uuid> --cwd /tmp/speedread-gate-EXAMPLE/with-mcp --no-subagents --disable-web-search --no-memory --sandbox read-only --max-turns 12 --disallowed-tools read_file,grep,list_dir,run_terminal_command,search_replace,write --deny MCPTool(speedread__trace)
+  grok --no-auto-update --trust -p <task prompt> --output-format streaming-json --always-approve -m qwen3.8-flash-next -s <uuid> --cwd /tmp/speedread-gate-EXAMPLE/with-mcp --no-subagents --disable-web-search --no-memory --max-turns 12 --tools search_tool,use_tool --disallowed-tools read_file,grep,list_dir,run_terminal_command,search_replace,write --deny MCPTool(speedread__trace)
 
 Usage, turn 1:
   grok usage <session-id> 1
