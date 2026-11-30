@@ -52,9 +52,9 @@ Limiter: tiktoken is deterministic. The five payloads were byte-identical, so th
 
 **12/12 pass** on the product set (4 tasks each for map, search, and read), one run, on `evals/fixtures/definition-gate`. **2/2** missing-required-field calls were rejected (`search` without `pattern`, `read` without `targets`). The earlier 16/16 run, which included four trace tasks, is kept as `evals/fork/definition-tokens/argument-validity-4tool.json` and is not the current gate.
 
-Tool-selection rate: not measured. Task-success rate of an agent: not measured. Both are the pending Grok run.
+Tool-selection rate (`758/840` = `0.902`), argument validity (`739/840` = `0.880`), task success (`827/840` = `0.985`), and turn-1 delta (`+296.0` tokens median, IQR `4.0`, `n = 200` pairs) were measured in the live 1,440-session Grok run (`evals/fork/definition-tokens/agent/summary.md`, `summary.json`).
 
-## Agent gate (pending)
+## Agent gate (measured; Phase 2 slimming closed)
 
 Spend is not the constraint. The gate has to catch a real regression on one tool, not only a pooled rate: a 10 point drop on one tool of four is 2.5 points pooled, and the pool test will not see it.
 
@@ -71,7 +71,10 @@ Pre-registered in `evals/definition_plan.py`, printed by `python3 evals/definiti
 - Stop rule: a first-call comparison is inconclusive when the interquartile range of the paired differences is larger than the absolute median difference. Min–max is reported and is not the stop rule, because the range grows with n.
 - If the observed selection or success rate is far from 0.90, or argument validity far from 0.98, recompute the detectable drop from the observed rate and this n. Do not keep the planning MDE.
 
-The planning rates are assumptions. Nothing here is a Grok measurement.
+Measured on `grok 1.0.24` (`api_backend = "responses"`, `qwen3.8-flash-next` at `xhigh`, 3-tool filtered surface `map,search,read`, full test-home isolation):
+
+- **First-call delta (`200` interleaved triplets = `600` sessions, `evals/fork/definition-tokens/agent/probes.jsonl`):** `available − baseline` median **`+296.0` tokens**, IQR **`4.0`**, SD `10.90`, min–max `219–304` (80%-power detectable shift `2.16` tokens; verdict `measured`). `exclusive − baseline` (`--tools search_tool,use_tool`) is **`−10,735.0` tokens** (`2,957` vs `13,692`). Because Grok loads MCP schemas lazily via `search_tool`, Phase 2 schema/description slimming is not pursued for turn-1 savings.
+- **Exclusive correctness gate (`70` trials × `12` tasks = `840` sessions, `0` unverified/excluded, `evals/fork/definition-tokens/agent/trials.jsonl`):** `map` `275/280` (`0.982`) selection / `263/280` (`0.939`) arg validity / `274/280` (`0.979`) success; `search` `203/280` (`0.725`) / `201/280` (`0.718`) / `273/280` (`0.975`, where `search-twice` chose `map` first `70/70` times at `69/70` task success); `read` `280/280` (`1.000`) / `275/280` (`0.982`) / `280/280` (`1.000`); **pooled `758/840` (`0.902`) / `739/840` (`0.880`) / `827/840` (`0.985`)**.
 
 3-tool command, on a fresh checkout with a built binary and Grok CLI. This is the run to use while `trace` is still in the binary, and after the removal PR merges (the filter then drops nothing):
 
