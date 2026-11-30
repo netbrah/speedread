@@ -1,0 +1,16 @@
+diff --git a/src/flask/config.py b/src/flask/config.py
+index 007afeb..f90a34a 100644
+--- a/src/flask/config.py
++++ b/src/flask/config.py
+@@ -174,7 +174,10 @@ class Config(dict):  # type: ignore[type-arg]
+             *parts, tail = key.split("__")
+ 
+             for part in parts:
+-                current = current[part]
++                # If the intermediate key doesn't exist, initialize it
++                # with an empty dict. Otherwise, use existing child.
++                # Always set this to satisfy mypy.
++                current = current.setdefault(part, {})
+ 
+             current[tail] = value
+ 

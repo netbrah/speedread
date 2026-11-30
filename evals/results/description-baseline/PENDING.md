@@ -1,0 +1,4 @@
+# Live baseline status
+
+- **On-prem `grok-responses` baseline (`qwen3.8-flash-next` at `xhigh`, 471 trials):** committed under [`../description-baseline-qwen-xhigh/`](../description-baseline-qwen-xhigh/) (`suite3/`, `pin/`, `chromium/`, `coding/`, and `pooled-37-decision-tasks-stats.md`). Unprompted trial adoption of `current` descriptions is **`0.870` `[0.778, 0.951]`** across the 37-task decision set (`1.000` pass rate across all arms; `exclusive` input tokens **`0.40×` `[0.39–0.52]`** baseline across `37/37` tasks) and **`0.750` `[0.656, 0.844]`** on Suite 4 coding. Phase 2 description rewriting is closed for `grok-responses` + `qwen3.8-flash-next`.
+- **First-party `grok-4.7` / `grok-4.7-build-fast` run:** intentionally not run on paid keys (`docs/specs/description-ab.md`). Do not read `evals/fixtures/grok_streaming/` as a model result.
