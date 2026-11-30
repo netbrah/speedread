@@ -101,7 +101,14 @@ _CATALOG = {"map", "search", "read"}
 _PROBE_PROMPT = "Reply with the single word pong. Do not call any tool."
 
 
-def condition_setup(cond):
+def resolve_grok_bin():
+    local = Path.home() / ".local" / "bin" / "grok"
+    if local.is_file() and os.access(local, os.X_OK):
+        return str(local)
+    return shutil.which("grok") or "grok"
+
+
+def condition_setup(cond, *, coding=False):
     """Return (launch_speedread, extra argv).
 
     ``--deny MCPTool(speedread__trace)`` does not remove trace from the
@@ -118,19 +125,38 @@ def condition_setup(cond):
     if cond in UNPROMPTED or cond == "preferred":
         return True, ["--disallowed-tools", _ISOLATION, *block_call]
     if cond in ("exclusive", "speedread"):
-        return True, ["--disallowed-tools", _EXCLUSIVE, *block_call]
+        tools_allow = [] if coding else ["--tools", "search_tool,use_tool"]
+        return True, [*tools_allow, "--disallowed-tools", _EXCLUSIVE, *block_call]
     raise ValueError(f"unknown condition {cond}")
 
 
-def grok_argv(prompt, model, cwd, session_id, cond, max_turns):
+def grok_argv(
+    prompt,
+    model,
+    cwd,
+    session_id,
+    cond,
+    max_turns,
+    *,
+    reasoning_effort=None,
+    leader_socket=None,
+    coding=False,
+    grok_bin="grok",
+):
     """Headless command. ``--trust`` is not optional on a fresh checkout."""
-    _, extra = condition_setup(cond)
-    return [
-        "grok", "--no-auto-update", "--trust", "-p", prompt, "-m", model,
+    _, extra = condition_setup(cond, coding=coding)
+    cmd = [
+        grok_bin, "--no-auto-update", "--trust", "-p", prompt, "-m", model,
         "--output-format", "streaming-json", "--always-approve",
         "--cwd", str(cwd), "-s", session_id, "--max-turns", str(max_turns),
-        *extra,
+        "--no-subagents", "--disable-web-search", "--no-memory",
     ]
+    if reasoning_effort:
+        cmd += ["--reasoning-effort", str(reasoning_effort)]
+    if leader_socket:
+        cmd += ["--leader-socket", str(leader_socket)]
+    cmd += extra
+    return cmd
 
 
 def tail(text, n=400):
@@ -150,8 +176,15 @@ def initialization_failure(rec):
 
 
 def prepare_grok_home(real_home, speedread_bin, variant, rss_log, use_mcp, endpoint_cfg=None):
-    home = Path(tempfile.mkdtemp(prefix="speedread-grok-"))
-    if real_home.is_dir():
+    home = Path(tempfile.mkdtemp(prefix="speedread-grok-", dir="/tmp"))
+    iso = home / "_isolated"
+    for rel in (
+        "home", "claude", "claude/plugins", "codex",
+        "config", "cache", "share", "state", "tmp",
+    ):
+        (iso / rel).mkdir(parents=True, exist_ok=True)
+    custom_endpoint = bool(endpoint_cfg and endpoint_cfg.get("base_url"))
+    if not custom_endpoint and real_home.is_dir():
         for name in ("auth.json", "mcp_credentials.json"):
             src = real_home / name
             if src.exists():
@@ -164,14 +197,50 @@ def prepare_grok_home(real_home, speedread_bin, variant, rss_log, use_mcp, endpo
         text = "# baseline trial: no MCP servers, so speedread is not on the tool list\n"
     if endpoint_cfg:
         text += endpoint.model_sections(endpoint_cfg)
-    (home / "config.toml").write_text(text)
+    cfg_path = home / "config.toml"
+    cfg_path.write_text(text)
+    cfg_path.chmod(0o600)
     return home
 
 
-def grok_usage(session_id, env):
+def isolated_grok_env(home: Path, endpoint_cfg=None) -> dict:
+    """Isolated test-home environment (no ~/.claude, ~/.grok/rules, or ~/.agents leakage)."""
+    iso = home / "_isolated"
+    env = {}
+    for k, v in os.environ.items():
+        if k in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"):
+            continue
+        env[k] = v
+    env.update({
+        "HOME": str(iso / "home"),
+        "GROK_HOME": str(home),
+        "CLAUDE_CONFIG_DIR": str(iso / "claude"),
+        "CLAUDE_CODE_PLUGIN_CACHE_DIR": str(iso / "claude" / "plugins"),
+        "CODEX_HOME": str(iso / "codex"),
+        "XDG_CONFIG_HOME": str(iso / "config"),
+        "XDG_CACHE_HOME": str(iso / "cache"),
+        "XDG_DATA_HOME": str(iso / "share"),
+        "XDG_STATE_HOME": str(iso / "state"),
+        "TMPDIR": str(iso / "tmp"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "GROK_DISABLE_AUTOUPDATER": "1",
+    })
+    if endpoint_cfg and endpoint_cfg.get("base_url"):
+        env["GROK_AUTH_EXPIRED"] = "1"
+        ca = os.environ.get("GROK_EXTRA_CA_BUNDLE") or os.environ.get("SSL_CERT_FILE") or ""
+        if ca:
+            env["GROK_EXTRA_CA_BUNDLE"] = ca
+    return env
+
+
+def grok_usage(session_id, env, *, leader_socket=None, grok_bin=None):
+    cmd = [grok_bin or resolve_grok_bin(), "usage"]
+    if leader_socket:
+        cmd += ["--leader-socket", str(leader_socket)]
+    cmd.append(session_id)
     try:
         proc = subprocess.run(
-            ["grok", "usage", session_id], capture_output=True, text=True, env=env, timeout=60,
+            cmd, capture_output=True, text=True, env=env, timeout=60,
         )
     except (OSError, subprocess.TimeoutExpired) as ex:
         return {}, f"grok usage failed: {ex}"
@@ -224,12 +293,21 @@ def run_trial(job, args, out_dir, bench):
     rss_path = out_dir / "rss" / f"{task['id']}__{cond}__{trial}__{model}.txt"
     rss_path.parent.mkdir(parents=True, exist_ok=True)
     real_home = Path(os.environ.get("GROK_HOME", Path.home() / ".grok"))
+    ep = getattr(args, "endpoint", None)
     home = prepare_grok_home(
         real_home, args.speedread, args.description, rss_path if use_mcp else None, use_mcp,
-        endpoint_cfg=getattr(args, "endpoint", None),
+        endpoint_cfg=ep,
     )
-    env = {**os.environ, "GROK_HOME": str(home)}
-    cmd = grok_argv(prompt, model, repo, session_id, cond, args.max_turns)
+    env = isolated_grok_env(home, endpoint_cfg=ep)
+    sock = home / "l.sock"
+    grok_bin = resolve_grok_bin()
+    cmd = grok_argv(
+        prompt, model, repo, session_id, cond, args.max_turns,
+        reasoning_effort=(ep or {}).get("reasoning_effort"),
+        leader_socket=sock,
+        coding=bool(getattr(args, "coding", False)),
+        grok_bin=grok_bin,
+    )
     t0 = time.time()
     try:
         proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, env=env, timeout=args.timeout)
@@ -240,9 +318,13 @@ def run_trial(job, args, out_dir, bench):
     except OSError as ex:
         out, err, code = "", str(ex), -1
     wall = time.time() - t0
+    secrets = endpoint.credential_literals(ep or {})
     transcript = out_dir / "transcripts" / f"{task['id']}__{cond}__{trial}__{model}.jsonl"
     transcript.parent.mkdir(parents=True, exist_ok=True)
-    scrubbed = out.replace(str(bench), "<bench>").replace(str(Path.home()), "~")
+    scrubbed = endpoint.redact(
+        out.replace(str(bench), "<bench>").replace(str(Path.home()), "~"),
+        secrets,
+    )
     transcript.write_text(scrubbed)
     parsed = parse_streaming_json(out)
     calls = parsed["calls"]
@@ -252,7 +334,7 @@ def run_trial(job, args, out_dir, bench):
         score, passed, hits = grade_regex(task, answer)
     else:
         score, passed, hits = None, None, None
-    session, usage_err = grok_usage(session_id, env)
+    session, usage_err = grok_usage(session_id, env, leader_socket=sock, grok_bin=grok_bin)
     usage = normalize_usage(session=session or None, end=None if session else parsed["end"])
     api_ms = None
     end = parsed["end"] or {}
@@ -457,12 +539,26 @@ def make_probe_repo():
     return repo
 
 
-def run_probe(cond, speedread, model, repo):
-    """One max-turns=1 session. Does not write a baseline trial."""
+_CATALOG_PROBE_PROMPT = (
+    'Call search_tool once with query "speedread read search map" and limit 10, '
+    'then reply with the returned tool_name values. Do not call use_tool.'
+)
+
+
+def run_probe(cond, speedread, model, repo, endpoint_cfg=None, *, discover_catalog=False):
+    """Short probe session. Does not write a baseline trial."""
     real_home = Path(os.environ.get("GROK_HOME", Path.home() / ".grok"))
-    home = prepare_grok_home(real_home, speedread, "current", None, True)
-    env = {**os.environ, "GROK_HOME": str(home)}
-    cmd = grok_argv(_PROBE_PROMPT, model, repo, str(uuid.uuid4()), cond, 1)
+    home = prepare_grok_home(real_home, speedread, "current", None, True, endpoint_cfg=endpoint_cfg)
+    env = isolated_grok_env(home, endpoint_cfg=endpoint_cfg)
+    sock = home / "l.sock"
+    prompt = _CATALOG_PROBE_PROMPT if discover_catalog else _PROBE_PROMPT
+    turns = 2 if discover_catalog else 1
+    cmd = grok_argv(
+        prompt, model, repo, str(uuid.uuid4()), cond, turns,
+        reasoning_effort=(endpoint_cfg or {}).get("reasoning_effort"),
+        leader_socket=sock,
+        grok_bin=resolve_grok_bin(),
+    )
     try:
         proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, env=env, timeout=180)
     finally:
@@ -470,11 +566,12 @@ def run_probe(cond, speedread, model, repo):
     return proc
 
 
-def live_check(speedread, model):
+def live_check(speedread, model, endpoint_cfg=None):
     """Prove the filtered catalog hides trace and that exclusive starts.
 
-    This is the command to run on a machine with grok 1.0.92. It is not the
-    baseline and it does not score a task.
+    On grok builds that defer MCP tools behind search_tool, a 1-turn pong
+    stream lists only built-ins, so a 2-turn search_tool probe verifies the
+    live session catalog end-to-end.
     """
     root = Path(tempfile.mkdtemp(prefix="speedread-catalog-"))
     try:
@@ -486,7 +583,7 @@ def live_check(speedread, model):
     problems = []
     try:
         for cond in ("dropin", "exclusive"):
-            proc = run_probe(cond, speedread, model, repo)
+            proc = run_probe(cond, speedread, model, repo, endpoint_cfg=endpoint_cfg)
             blob = f"{proc.stderr or ''}\n{proc.stdout or ''}"
             init = initialization_failure({"stderr_tail": blob, "errors": []})
             if proc.returncode != 0 or init:
@@ -495,6 +592,14 @@ def live_check(speedread, model):
                 )
                 continue
             problem = catalog_problem(proc.stdout)
+            if problem and "no speedread tool in the session stream" in problem:
+                proc2 = run_probe(cond, speedread, model, repo, endpoint_cfg=endpoint_cfg, discover_catalog=True)
+                if proc2.returncode != 0:
+                    problems.append(
+                        f"{cond}: catalog discovery failed (exit {proc2.returncode}): {tail(proc2.stderr or proc2.stdout)}"
+                    )
+                    continue
+                problem = catalog_problem(proc2.stdout)
             if problem:
                 problems.append(f"{cond}: {problem}")
                 continue
@@ -543,6 +648,10 @@ def main():
     ep = endpoint.resolve(
         args.base_url, args.models, args.api_key_env,
         default_models=endpoint.GROK_EVAL_DEFAULT_MODELS,
+        flag_auth_header_env=args.auth_header_env,
+        flag_api_backend=args.api_backend,
+        flag_reasoning_effort=args.reasoning_effort,
+        flag_model_family=args.model_family,
     )
     args.endpoint = ep
     args.models = ",".join(ep["models"])
@@ -553,7 +662,7 @@ def main():
         return 0
     if args.live_check:
         model = next(m for m in args.models.split(",") if m)
-        return live_check(args.speedread, model)
+        return live_check(args.speedread, model, endpoint_cfg=ep)
     if not args.bench or not args.tasks or not args.out:
         ap.error("--bench, --tasks, and --out are required")
     if args.description != "current":

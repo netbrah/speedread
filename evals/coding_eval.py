@@ -86,6 +86,7 @@ def make_workspace(task, bench, venvs, root, name, fixed=False):
         (ws / ".venv").symlink_to(Path(venvs) / task["venv"])
     env = {**os.environ, **GIT_ENV}
     subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+    (ws / ".git" / "info").mkdir(parents=True, exist_ok=True)
     (ws / ".git" / "info" / "exclude").write_text(".venv\n__pycache__/\n.pytest_cache/\n")
     subprocess.run(["git", "add", "-A"], cwd=ws, check=True, env=env)
     subprocess.run(["git", "commit", "-qm", "initial"], cwd=ws, check=True, env=env)

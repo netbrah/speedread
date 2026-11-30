@@ -53,14 +53,26 @@ def machine_spec():
     mem = "?"
     try:
         mem = subprocess.run(["free", "-h"], capture_output=True, text=True).stdout.splitlines()[1]
-    except OSError:
-        pass
+    except (OSError, IndexError):
+        try:
+            raw_mem = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout.strip()
+            if raw_mem.isdigit():
+                mem = f"{int(raw_mem) // (1024 ** 3)}GiB"
+        except OSError:
+            pass
     load = "?"
     try:
         load = Path("/proc/loadavg").read_text().strip()
     except OSError:
-        pass
-    nproc = subprocess.run(["nproc"], capture_output=True, text=True).stdout.strip() or "?"
+        try:
+            load = " ".join(f"{x:.2f}" for x in os.getloadavg())
+        except OSError:
+            pass
+    nproc = "?"
+    try:
+        nproc = subprocess.run(["nproc"], capture_output=True, text=True).stdout.strip() or "?"
+    except OSError:
+        nproc = str(os.cpu_count() or "?")
     return {
         "os": platform.platform(),
         "nproc": nproc,
@@ -70,19 +82,28 @@ def machine_spec():
     }
 
 
+def _grok_bin():
+    local = Path.home() / ".local" / "bin" / "grok"
+    if local.is_file() and os.access(local, os.X_OK):
+        return str(local)
+    return shutil.which("grok")
+
+
 def have_grok():
-    return shutil.which("grok") is not None
+    return _grok_bin() is not None
 
 
 def grok_version():
-    proc = subprocess.run(["grok", "version"], capture_output=True, text=True)
+    g = _grok_bin() or "grok"
+    proc = subprocess.run([g, "version"], capture_output=True, text=True)
     if proc.returncode != 0:
-        proc = subprocess.run(["grok", "--version"], capture_output=True, text=True)
+        proc = subprocess.run([g, "--version"], capture_output=True, text=True)
     return (proc.stdout or proc.stderr).strip().splitlines()[:2]
 
 
 def models_present(wanted):
-    proc = subprocess.run(["grok", "models"], capture_output=True, text=True)
+    g = _grok_bin() or "grok"
+    proc = subprocess.run([g, "models"], capture_output=True, text=True)
     text = (proc.stdout or "") + (proc.stderr or "")
     if proc.returncode != 0:
         raise SystemExit(f"`grok models` failed:\n{text[-800:]}")
@@ -97,7 +118,10 @@ def models_present(wanted):
 
 def build_fast():
     subprocess.run(["cargo", "build", "--profile", "fast"], cwd=ROOT, check=True)
-    binary = ROOT / "target" / "fast" / "speedread"
+    target_root = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+    binary = target_root / "fast" / "speedread"
+    if not binary.is_file():
+        binary = ROOT / "target" / "fast" / "speedread"
     if not binary.is_file():
         raise SystemExit(f"build did not produce {binary}")
     return binary
@@ -223,12 +247,12 @@ def ensure_flask_venv(bench, venvs):
 
 
 def live(args, spec, ep):
-    secret = os.environ.get(ep.get("api_key_env") or "", "") if ep.get("base_url") else ""
-    print_plan(spec, ep, secret)
+    secrets = endpoint.credential_literals(ep) if ep.get("base_url") else []
+    print_plan(spec, ep, secrets)
     print("grok:", *grok_version(), flush=True)
     models = list(ep["models"])
     if ep.get("base_url"):
-        sys.stdout.write(endpoint.redact(endpoint.preflight_report(ep), secret))
+        sys.stdout.write(endpoint.redact(endpoint.preflight_report(ep), secrets))
     else:
         models_present(models)
     binary = build_fast()
@@ -238,7 +262,8 @@ def live(args, spec, ep):
     out = HERE / "results" / f"description-baseline-{stamp}"
     out.mkdir(parents=True)
     (out / "machine.json").write_text(json.dumps({"grok": grok_version(), **spec, "binary": str(binary),
-                                                   "profile": "fast", "speedread": subprocess.run(
+                                                   "profile": "fast", "endpoint": endpoint.public_view(ep, secrets),
+                                                   "speedread": subprocess.run(
                                                        [str(binary), "--version"], capture_output=True, text=True).stdout.strip()}, indent=2))
     print(f"machine {out / 'machine.json'}", flush=True)
     common = [
@@ -249,6 +274,14 @@ def live(args, spec, ep):
     ]
     if ep.get("base_url"):
         common += ["--base-url", ep["base_url"], "--api-key-env", ep["api_key_env"]]
+    if ep.get("auth_header_env"):
+        common += ["--auth-header-env", ep["auth_header_env"]]
+    if ep.get("api_backend"):
+        common += ["--api-backend", ep["api_backend"]]
+    if ep.get("reasoning_effort"):
+        common += ["--reasoning-effort", ep["reasoning_effort"]]
+    if ep.get("model_family"):
+        common += ["--model-family", ep["model_family"]]
     suites = [
         ("suite3", HERE / "agent_tasks.json"),
         ("pin", HERE / "pin_tasks.json"),
@@ -310,6 +343,10 @@ def main():
     ep = endpoint.resolve(
         args.base_url, args.models, args.api_key_env,
         default_models=f"{PRIMARY},{REPLICATION}",
+        flag_auth_header_env=args.auth_header_env,
+        flag_api_backend=args.api_backend,
+        flag_reasoning_effort=args.reasoning_effort,
+        flag_model_family=args.model_family,
     )
     if args.preflight:
         if not ep["base_url"]:
