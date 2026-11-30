@@ -26,6 +26,7 @@ graders fixed when transcript review showed them wrong. Results are in
 | 3. Agent Q&A | Same model + harness answering code questions: accuracy, tokens, cost, time | real agent, capability | [`agent_eval.py`](agent_eval.py), [`agent_tasks.json`](agent_tasks.json) |
 | 3b. Agent relationships | Same, for callers, callees and implementations: does `trace` get used, and does it pay? | real agent, capability | [`agent_eval.py`](agent_eval.py), [`relationship_tasks.json`](relationship_tasks.json) |
 | 4. Agent coding | Same model + harness fixing real bugs: tests pass? at what cost? is the compression ever unsafe? does the agent even use the tool? | real agent, capability | [`coding_eval.py`](coding_eval.py), [`coding_tasks.json`](coding_tasks.json) |
+| 5. Search output | `matches` vs `symbols` vs `auto`: task success, tokens including follow-up reads, tool calls. N/K sweep is `--calibrate`. | deterministic | [`search_output_eval.py`](search_output_eval.py) |
 
 ## Suite 1 — tool scenarios (regression)
 
@@ -175,11 +176,37 @@ python3 evals/agent_eval.py  --bench <bench> --tasks evals/relationship_tasks.js
 python3 evals/coding_eval.py --bench <bench> --venvs <venvs> --verify
 python3 evals/coding_eval.py --bench <bench> --venvs <venvs> --trials 2
 python3 evals/stats.py evals/results/<run>      # bootstrap intervals, per-task wins
+python3 evals/search_output_eval.py --bench <bench> --speedread target/release/speedread --calibrate
+python3 evals/search_output_perf.py target/eval-repos/linux target/release/speedread
 ```
 
 Agent suites need [GitHub Copilot CLI](https://github.com/github/copilot-cli)
 (`copilot -p … --output-format json`); token usage is read from its local session
 store. `evals/speedread-mcp.json` is the MCP config passed to it.
+
+## Definition-token cost
+
+[`definition_cost.py`](definition_cost.py) measures the live `tools/list` payload,
+canonical argument validity, and the Chromium query list (wall, peak RSS, answer
+tokens). The agent half (tool selection, argument validity, task success, first-call
+input) is sized in [`definition_plan.py`](definition_plan.py) and runs on a machine
+with Grok CLI or Copilot CLI. It is not an unprompted-adoption experiment.
+Method and the Phase 1 baseline: [docs/specs/definition-tokens.md](../docs/specs/definition-tokens.md).
+
+```bash
+python3 evals/definition_cost.py tokens --binary target/fast/speedread
+python3 evals/definition_cost.py arguments --binary target/fast/speedread
+python3 scripts/fetch-chromium-corpus.py
+python3 evals/definition_cost.py chromium --binary target/fast/speedread
+python3 evals/definition_cost.py agent --harness grok \
+    --binary "$PWD/target/fast/speedread" --model <id from grok models> \
+    --only-tools map,search,read --yes
+python3 evals/test_grok_gate.py
+```
+
+The agent command passes `--trust` and runs one preflight session per condition
+before the counted trials. `test_grok_gate.py` checks the grok 1.0.92 transcript
+shapes (sanitized) without starting Grok.
 
 ## Description variants (Phase 1 baseline)
 
@@ -204,8 +231,4 @@ baseline, Suite 4 included. Go must be on `PATH`.
 python3 evals/run_baseline.py --bench /path/to/bench
 ```
 
-The live baseline has not been run in this change. Where `grok` is absent the
-same command runs the fixture self-check and prints that command. The pending
-note is [`results/description-baseline/PENDING.md`](results/description-baseline/PENDING.md).
-Adoption is recomputed from transcripts with `python3 evals/adoption.py check <run>`.
-Task-clustered intervals are `python3 evals/stats.py <run> --adoption`.
+The 471-trial on-prem `grok-responses` (`qwen3.8-flash-next` at `xhigh`) baseline is committed under [`results/description-baseline-qwen-xhigh/`](results/description-baseline-qwen-xhigh/). Where `grok` is absent, `run_baseline.py` runs the fixture self-check and prints that command. Adoption is recomputed from transcripts with `python3 evals/adoption.py check <run>`. Task-clustered intervals are `python3 evals/stats.py <run> --adoption`.

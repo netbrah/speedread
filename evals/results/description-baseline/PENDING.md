@@ -1,21 +1,4 @@
-# Live baseline: not run yet
+# Live baseline status
 
-This directory will hold the Grok CLI baseline once it is run on a machine
-where `grok` 1.0.x is installed and signed in (or `XAI_API_KEY` is set).
-No trial in this PR was produced by a model. Do not read the fixture under
-`evals/fixtures/grok_streaming/` as a result.
-
-The run is specified in [docs/specs/description-ab.md](../../../docs/specs/description-ab.md).
-The tool set is map, search, and read (37 tasks; joint power about 90% under
-the pre-registered alternative). It has not been started here because this
-environment has no `grok` binary.
-
-```bash
-python3 evals/run_baseline.py --bench /path/to/bench
-```
-
-That command builds `target/fast/speedread`, fetches every repo in
-`evals/corpora.json` (including Chromium at `3a7520d2d79d6569d3a11f968d32b20665fa4db3`), then runs the
-pre-registered baseline. Until that command has written `trials.jsonl` files
-next to this note, there is no adoption number, no success number, and no
-latency or RSS number from this harness.
+- **On-prem `grok-responses` baseline (`qwen3.8-flash-next` at `xhigh`, 471 trials):** committed under [`../description-baseline-qwen-xhigh/`](../description-baseline-qwen-xhigh/) (`suite3/`, `pin/`, `chromium/`, `coding/`, and `pooled-37-decision-tasks-stats.md`). Unprompted trial adoption of `current` descriptions is **`0.870` `[0.778, 0.951]`** across the 37-task decision set (`1.000` pass rate across all arms; `exclusive` input tokens **`0.40×` `[0.39–0.52]`** baseline across `37/37` tasks) and **`0.750` `[0.656, 0.844]`** on Suite 4 coding. Phase 2 description rewriting is closed for `grok-responses` + `qwen3.8-flash-next`.
+- **First-party `grok-4.7` / `grok-4.7-build-fast` run:** intentionally not run on paid keys (`docs/specs/description-ab.md`). Do not read `evals/fixtures/grok_streaming/` as a model result.

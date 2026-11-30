@@ -13,9 +13,7 @@ description and it does not change the shipped model-facing text. Phase 2
 (variant runs, a winner or an inconclusive call) waits for a human go-ahead
 on the Phase 1 pull request.
 
-The live baseline has not been run. This environment has no `grok` binary.
-`evals/results/description-baseline/PENDING.md` says that, and names the
-command. The numbers below are the pre-registered plan, not results.
+The 471-trial on-prem `grok-responses` baseline (`qwen3.8-flash-next` at `xhigh`: 407 Q&A trials across all 37 decision tasks + 64 Suite 4 coding trials) is committed under `evals/results/description-baseline-qwen-xhigh/` (`pooled-37-decision-tasks-stats.md`). Shipped `current` descriptions achieved **`0.870` `[0.778, 0.951]`** unprompted trial adoption across the 37-task decision set (`0.720` Suite 3, `0.892` Pin, `0.957` Chromium; `100%` pass rate across every arm) and **`0.750` `[0.656, 0.844]`** on Suite 4 coding, while `exclusive` cut Q&A input tokens to **`0.40×` `[0.39–0.52]`** baseline across `37/37` tasks. Because `0.870 + 0.25 > 1.000`, Phase 2 description rewriting is closed for `grok-responses` + `qwen3.8-flash-next`. The two-model `grok-4.7` / `grok-4.7-build-fast` plan arithmetic below is preserved as the pre-registered design record.
 
 The harness tool set is **map, search, and read**. `trace` is being removed
 in a separate PR; this one does not edit `TRACE_DESC` or the other shipped

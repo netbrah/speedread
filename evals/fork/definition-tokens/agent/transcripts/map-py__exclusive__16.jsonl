@@ -1,0 +1,242 @@
+{"type":"available_commands","tools":["search_tool","use_tool"],"commands":["compact","always-approve","context","session-info","feedback","goal"]}
+{"type":"available_commands","tools":["search_tool","use_tool"],"commands":["compact","always-approve","context","session-info","feedback","goal"]}
+{"type":"thought","data":"The"}
+{"type":"thought","data":" user wants to know"}
+{"type":"thought","data":" which Python files are"}
+{"type":"thought","data":" in the repository."}
+{"type":"thought","data":" I should use the"}
+{"type":"thought","data":" speedread MCP"}
+{"type":"thought","data":" tools"}
+{"type":"thought","data":". Let me search"}
+{"type":"thought","data":" for the tool schema"}
+{"type":"thought","data":" first.\n"}
+{"type":"text","data":"\n\n"}
+{"type":"available_commands","tools":["search_tool","use_tool","speedread__map","speedread__read","speedread__search"],"commands":["compact","always-approve","context","session-info","feedback","goal"]}
+{"type":"usage","usage":{"input_tokens":12,"output_tokens":76,"cache_read_input_tokens":2944,"cache_creation_input_tokens":0,"reasoning_tokens":33},"signature":"sglang-reasoning-v1.eJwdjUEKwzAMBO99xb7An-ip0EIO_YCJN8jUsYKkEPL7OjnP7OxXiN1pOHIPRyh-XQ8cUmfBdIZox1IbHdmI2hFjYNzUa6idCS-46N7KVbmhb2Qx5oLPcxpBbZ7wZmAdjNlGd1G71QvCZ-Gax4l5pMcft1YzTA=="}
+{"type":"tool_call","toolCallId":"call_5a488d536ed64e079c7313b9","title":"search_tool","kind":"search_tool","status":"pending","toolName":"search_tool","rawInput":{"query":"speedread map repository files list","limit":5},"content":[],"locations":[]}
+{"type":"tool_call_update","toolCallId":"call_5a488d536ed64e079c7313b9","status":null,"content":[],"rawOutput":null,"locations":[]}
+{"type":"tool_call_update","toolCallId":"call_5a488d536ed64e079c7313b9","status":"completed","content":[{"type":"content","content":{"type":"text","text":"{\n  \"results\": [\n    {\n      \"server\": \"speedread\",\n      \"tools\": [\n        {\n          \"tool_name\": \"speedread__map\",\n          \"description\": \"Directory overview (.gitignore-aware): files with line counts, subdirectories expanded breadth-first until the budget is used, the rest summarized with file counts. symbols=true adds each file's top-level definitions (a compact repo map). Use first in an unfamiliar codebase instead of ls/find/tree.\",\n          \"score\": 2.1021389961242676,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"properties\": {\n              \"path\": {\n                \"description\": \"Directory (default: workspace root); a file returns its outline.\",\n                \"type\": \"string\"\n              },\n              \"symbols\": {\n                \"description\": \"Add each file's top-level definitions.\",\n                \"type\": \"boolean\"\n              },\n              \"depth\": {\n                \"description\": \"Max depth to expand (default: as far as the budget allows).\",\n                \"type\": \"integer\"\n              },\n              \"globs\": {\n                \"description\": \"Include/exclude globs, e.g. [\\\"*.swift\\\"].\",\n                \"type\": \"array\",\n                \"items\": {\n                  \"type\": \"string\"\n                }\n              },\n              \"budget\": {\n                \"description\": \"Max response tokens (default 3000).\",\n                \"type\": \"integer\"\n              },\n              \"base_dir\": {\n                \"description\": \"Absolute directory that relative paths and the default scope resolve against (default: workspace root).\",\n                \"type\": \"string\"\n              }\n            },\n            \"type\": \"object\"\n          }\n        },\n        {\n          \"tool_name\": \"speedread__search\",\n          \"description\": \"Search file contents (ripgrep engine, .gitignore-aware; regex by default, literal=true for exact text). Hits are grouped by file and under their enclosing function/class with its line range, e.g. `[20-80] fn parse_header(...)`, so your next step can be read `path#parse_header` instead of guessing ranges. output=symbols returns the full source of every enclosing symbol in this same call; output=files lists paths with counts.\",\n          \"score\": 1.4013408422470093,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"required\": [\n              \"pattern\"\n            ],\n            \"type\": \"object\",\n            \"properties\": {\n              \"pattern\": {\n                \"description\": \"Regex (Rust syntax), or exact text with literal=true.\",\n                \"type\": \"string\"\n              },\n              \"paths\": {\n                \"description\": \"Files/dirs to search (default: workspace root).\",\n                \"type\": \"array\",\n                \"items\": {\n                  \"type\": \"string\"\n                }\n              },\n              \"globs\": {\n                \"description\": \"Include/exclude globs, e.g. [\\\"*.ts\\\", \\\"!**/*.test.ts\\\"].\",\n                \"type\": \"array\",\n                \"items\": {\n                  \"type\": \"string\"\n                }\n              },\n              \"literal\": {\n                \"description\": \"Exact text, not regex.\",\n                \"type\": \"boolean\"\n              },\n              \"word\": {\n                \"description\": \"Whole words only.\",\n                \"type\": \"boolean\"\n              },\n              \"case\": {\n                \"description\": \"smart (default): insensitive unless the pattern has uppercase.\",\n                \"type\": \"string\",\n                \"enum\": [\n                  \"smart\",\n                  \"sensitive\",\n                  \"insensitive\"\n                ]\n              },\n              \"context\": {\n                \"description\": \"Context lines per hit (default 0).\",\n                \"type\": \"integer\"\n              },\n              \"output\": {\n                \"description\": \"matches (default) | symbols: full source of each enclosing symbol | files: paths + counts | scopes: matches plus the enclosing loop/condition/branch header lines.\",\n                \"type\": \"string\",\n                \"enum\": [\n                  \"matches\",\n                  \"symbols\",\n                  \"files\",\n                  \"scopes\"\n                ]\n              },\n              \"budget\": {\n                \"description\": \"Max response tokens (default 8000).\",\n                \"type\": \"integer\"\n              },\n              \"ast\": {\n                \"description\": \"Pattern is code matched against syntax, not text: `$X` is any one node, `$$$ARGS` any number, e.g. `$X.unwrap()` or `router.$METHOD($$$ARGS)`. Skips comments and strings.\",\n                \"type\": \"boolean\"\n              },\n              \"lang\": {\n                \"description\": \"Language of an ast pattern, e.g. rust, ts (default: every language in scope that parses it).\",\n                \"type\": \"string\"\n              },\n              \"base_dir\": {\n                \"description\": \"Absolute directory that relative paths and the default scope resolve against (default: workspace root).\",\n                \"type\": \"string\"\n              }\n            }\n          }\n        },\n        {\n          \"tool_name\": \"speedread__read\",\n          \"description\": \"Read files token-efficiently. Use instead of cat/head/sed or one-file-at-a-time reads: put everything you need in ONE call (targets share the budget).\\nTargets:\\n- `src/app.ts` whole file. Too big for the budget → returns a skeleton (signatures, types, docs; bodies collapsed as `A-B ⋯`), never a blind cut\\n- `src/app.ts:120-180` lines; `src/app.ts:120` (or `file:line:col`) the function/class enclosing that line\\n- `src/app.ts#handleRequest`, `src/app.ts#Server.start` a symbol's full source incl. docs/decorators; `#handleRequest` alone finds its definition anywhere\\n- `README.md#Install` a section, `package.json#scripts` a key, `src/**/*.test.ts` a glob\\n- `src/app.ts@9f86d081884c7d65` only what changed since the version whose @etag appeared in a header (after an edit), or lines appended to a log\\nOutput: `==> path @etag (N lines)` then `line<TAB>text`.\",\n          \"score\": 0.3571985960006714,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"required\": [\n              \"targets\"\n            ],\n            \"type\": \"object\",\n            \"properties\": {\n              \"targets\": {\n                \"description\": \"Everything to read, in one call (syntax above).\",\n                \"type\": \"array\",\n                \"items\": {\n                  \"type\": \"string\"\n                }\n              },\n              \"mode\": {\n                \"description\": \"auto (default): full if it fits, else skeleton, else outline. full: never collapse (paginates). skeleton|outline: structure only.\",\n                \"type\": \"string\",\n                \"enum\": [\n                  \"auto\",\n                  \"full\",\n                  \"skeleton\",\n                  \"outline\"\n                ]\n              },\n              \"budget\": {\n                \"description\": \"Max response tokens (default 8000).\",\n                \"type\": \"integer\"\n              },\n              \"line_numbers\": {\n                \"description\": \"Default true.\",\n                \"type\": \"boolean\"\n              },\n              \"base_dir\": {\n                \"description\": \"Absolute directory that relative paths and the default scope resolve against (default: workspace root).\",\n                \"type\": \"string\"\n              }\n            }\n          }\n        }\n      ]\n    }\n  ],\n  \"total_hidden_tools\": 3,\n  \"status\": \"ready\",\n  \"note\": null\n}"}}],"rawOutput":{"type":"SearchTool","result_count":3,"content":"{\n  \"results\": [\n    {\n      \"server\": \"speedread\",\n      \"tools\": [\n        {\n          \"tool_name\": \"speedread__map\",\n          \"description\": \"Directory overview (.gitignore-aware): files with line counts, subdirectories expanded breadth-first until the budget is used, the rest summarized with file counts. symbols=true adds each file's top-level definitions (a compact repo map). Use first in an unfamiliar codebase instead of ls/find/tree.\",\n          \"score\": 2.1021389961242676,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"properties\": {\n              \"path\": {\n                \"description\": \"Directory (default: workspace root); a file returns its outline.\",\n                \"type\": \"string\"\n              },\n              \"symbols\": {\n                \"description\": \"Add each file's top-level definitions.\",\n                \"type\": \"boolean\"\n              },\n              \"depth\": {\n                \"description\": \"Max depth to expand (default: as far as the budget allows).\",\n                \"type\": \"integer\"\n              },\n              \"globs\": {\n                \"description\": \"Include/exclude globs, e.g. [\\\"*.swift\\\"].\",\n                \"type\": \"array\",\n                \"items\": {\n                  \"type\": \"string\"\n                }\n              },\n              \"budget\": {\n                \"description\": \"Max response tokens (default 3000).\",\n                \"type\": \"integer\"\n              },\n              \"base_dir\": {\n                \"description\": \"Absolute directory that relative paths and the default scope resolve against (default: workspace root).\",\n                \"type\": \"string\"\n              }\n            },\n            \"type\": \"object\"\n          }\n        },\n        {\n          \"tool_name\": \"speedread__search\",\n          \"description\": \"Search file contents (ripgrep engine, .gitignore-aware; regex by default, literal=true for exact text). Hits are grouped by file and under their enclosing function/class with its line range, e.g. `[20-80] fn parse_header(...)`, so your next step can be read `path#parse_header` instead of guessing ranges. output=symbols returns the full source of every enclosing symbol in this same call; output=files lists paths with counts.\",\n          \"score\": 1.4013408422470093,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"required\": [\n              \"pattern\"\n            ],\n            \"type\": \"object\",\n            \"properties\": {\n              \"pattern\": {\n                \"description\": \"Regex (Rust syntax), or exact text with literal=true.\",\n                \"type\": \"string\"\n              },\n              \"paths\": {\n                \"description\": \"Files/dirs to search (default: workspace root).\",\n                \"type\": \"array\",\n                \"items\": {\n                  \"type\": \"string\"\n                }\n              },\n              \"globs\": {\n                \"description\": \"Include/exclude globs, e.g. [\\\"*.ts\\\", \\\"!**/*.test.ts\\\"].\",\n                \"type\": \"array\",\n                \"items\": {\n                  \"type\": \"string\"\n                }\n              },\n              \"literal\": {\n                \"description\": \"Exact text, not regex.\",\n                \"type\": \"boolean\"\n              },\n              \"word\": {\n                \"description\": \"Whole words only.\",\n                \"type\": \"boolean\"\n              },\n              \"case\": {\n                \"description\": \"smart (default): insensitive unless the pattern has uppercase.\",\n                \"type\": \"string\",\n                \"enum\": [\n                  \"smart\",\n                  \"sensitive\",\n                  \"insensitive\"\n                ]\n              },\n              \"context\": {\n                \"description\": \"Context lines per hit (default 0).\",\n                \"type\": \"integer\"\n              },\n              \"output\": {\n                \"description\": \"matches (default) | symbols: full source of each enclosing symbol | files: paths + counts | scopes: matches plus the enclosing loop/condition/branch header lines.\",\n                \"type\": \"string\",\n                \"enum\": [\n                  \"matches\",\n                  \"symbols\",\n                  \"files\",\n                  \"scopes\"\n                ]\n              },\n              \"budget\": {\n                \"description\": \"Max response tokens (default 8000).\",\n                \"type\": \"integer\"\n              },\n              \"ast\": {\n                \"description\": \"Pattern is code matched against syntax, not text: `$X` is any one node, `$$$ARGS` any number, e.g. `$X.unwrap()` or `router.$METHOD($$$ARGS)`. Skips comments and strings.\",\n                \"type\": \"boolean\"\n              },\n              \"lang\": {\n                \"description\": \"Language of an ast pattern, e.g. rust, ts (default: every language in scope that parses it).\",\n                \"type\": \"string\"\n              },\n              \"base_dir\": {\n                \"description\": \"Absolute directory that relative paths and the default scope resolve against (default: workspace root).\",\n                \"type\": \"string\"\n              }\n            }\n          }\n        },\n        {\n          \"tool_name\": \"speedread__read\",\n          \"description\": \"Read files token-efficiently. Use instead of cat/head/sed or one-file-at-a-time reads: put everything you need in ONE call (targets share the budget).\\nTargets:\\n- `src/app.ts` whole file. Too big for the budget → returns a skeleton (signatures, types, docs; bodies collapsed as `A-B ⋯`), never a blind cut\\n- `src/app.ts:120-180` lines; `src/app.ts:120` (or `file:line:col`) the function/class enclosing that line\\n- `src/app.ts#handleRequest`, `src/app.ts#Server.start` a symbol's full source incl. docs/decorators; `#handleRequest` alone finds its definition anywhere\\n- `README.md#Install` a section, `package.json#scripts` a key, `src/**/*.test.ts` a glob\\n- `src/app.ts@9f86d081884c7d65` only what changed since the version whose @etag appeared in a header (after an edit), or lines appended to a log\\nOutput: `==> path @etag (N lines)` then `line<TAB>text`.\",\n          \"score\": 0.3571985960006714,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"required\": [\n              \"targets\"\n            ],\n            \"type\": \"object\",\n            \"properties\": {\n              \"targets\": {\n                \"description\": \"Everything to read, in one call (syntax above).\",\n                \"type\": \"array\",\n                \"items\": {\n                  \"type\": \"string\"\n                }\n              },\n              \"mode\": {\n                \"description\": \"auto (default): full if it fits, else skeleton, else outline. full: never collapse (paginates). skeleton|outline: structure only.\",\n                \"type\": \"string\",\n                \"enum\": [\n                  \"auto\",\n                  \"full\",\n                  \"skeleton\",\n                  \"outline\"\n                ]\n              },\n              \"budget\": {\n                \"description\": \"Max response tokens (default 8000).\",\n                \"type\": \"integer\"\n              },\n              \"line_numbers\": {\n                \"description\": \"Default true.\",\n                \"type\": \"boolean\"\n              },\n              \"base_dir\": {\n                \"description\": \"Absolute directory that relative paths and the default scope resolve against (default: workspace root).\",\n                \"type\": \"string\"\n              }\n            }\n          }\n        }\n      ]\n    }\n  ],\n  \"total_hidden_tools\": 3,\n  \"status\": \"ready\",\n  \"note\": null\n}"},"locations":[]}
+{"type":"thought","data":"I"}
+{"type":"thought","data":"'ll use speedread"}
+{"type":"thought","data":"__map with a"}
+{"type":"thought","data":" glob for"}
+{"type":"thought","data":" *.py to list"}
+{"type":"thought","data":" Python files."}
+{"type":"thought","data":"\n"}
+{"type":"text","data":"\n\n"}
+{"type":"available_commands","tools":["search_tool","use_tool","speedread__map","speedread__read","speedread__search"],"commands":["compact","always-approve","context","session-info","feedback","goal"]}
+{"type":"usage","usage":{"input_tokens":1958,"output_tokens":82,"cache_read_input_tokens":2944,"cache_creation_input_tokens":0,"reasoning_tokens":20},"signature":"sglang-reasoning-v1.eJwFwcEJgDAMBdC7U_yb4KF7eHODEmlqA9GUJiLd3vf2VRWvM7wzl8FUcr6p45NoIFxqJ6oNbKlPhEHFA8eMZg-qKHtafiLNF1Q="}
+{"type":"tool_call","toolCallId":"call_e0e78d0b3af249308fe84956","title":"use_tool","kind":"use_tool","status":"pending","toolName":"use_tool","rawInput":{"tool_name":"speedread__map","tool_input":{"globs":["**/*.py"],"budget":4000}},"content":[],"locations":[]}
+{"type":"tool_call_update","toolCallId":"call_e0e78d0b3af249308fe84956","status":null,"content":[],"rawOutput":null,"locations":[]}
+{"type":"tool_call_update","toolCallId":"call_e0e78d0b3af249308fe84956","status":"completed","content":[],"rawOutput":{"type":"MCP","tool_name":"map","server_name":"speedread","output":{"OkayOutput":"==> ./ (1 file, 32 B; .gitignore respected)\nsrc/\n  app.py 2L\n"}},"locations":[]}
+{"type":"thought","data":"Only"}
+{"type":"thought","data":" one Python file:"}
+{"type":"thought","data":" src/app.py."}
+{"type":"thought","data":" Let me double"}
+{"type":"thought","data":"-check there might"}
+{"type":"thought","data":" be hidden or"}
+{"type":"thought","data":" git"}
+{"type":"thought","data":"ignored Python"}
+{"type":"thought","data":" files. The map"}
+{"type":"thought","data":" respects"}
+{"type":"thought","data":" .gitignore."}
+{"type":"thought","data":" Let me confirm"}
+{"type":"thought","data":" with a search for"}
+{"type":"thought","data":" files glob"}
+{"type":"thought","data":","}
+{"type":"thought","data":" and"}
+{"type":"thought","data":" also check whether"}
+{"type":"thought","data":" there are git"}
+{"type":"thought","data":"ignored ones"}
+{"type":"thought","data":" ("}
+{"type":"thought","data":"e.g., v"}
+{"type":"thought","data":"env). Let"}
+{"type":"thought","data":" me do a quick"}
+{"type":"thought","data":" shell"}
+{"type":"thought","data":" find to"}
+{"type":"thought","data":" be thorough,"}
+{"type":"thought","data":" since"}
+{"type":"thought","data":" the user asked \""}
+{"type":"thought","data":"which Python files are"}
+{"type":"thought","data":" in this repository\""}
+{"type":"thought","data":" — git"}
+{"type":"thought","data":"ignored"}
+{"type":"thought","data":" files arguably"}
+{"type":"thought","data":" aren't \""}
+{"type":"thought","data":"in the repository.\""}
+{"type":"thought","data":"\n\n"}
+{"type":"thought","data":"Let me run"}
+{"type":"thought","data":" a quick find to"}
+{"type":"thought","data":" confirm nothing else"}
+{"type":"thought","data":" (e.g.,"}
+{"type":"thought","data":" .pyw"}
+{"type":"thought","data":", or"}
+{"type":"thought","data":" files in ignored"}
+{"type":"thought","data":" dirs).\n\n"}
+{"type":"thought","data":"Actually let"}
+{"type":"thought","data":" me use"}
+{"type":"thought","data":" search"}
+{"type":"thought","data":" with output=files"}
+{"type":"thought","data":" and globs *."}
+{"type":"thought","data":"py —"}
+{"type":"thought","data":" that"}
+{"type":"thought","data":" also"}
+{"type":"thought","data":" respects gitignore."}
+{"type":"thought","data":" Better to"}
+{"type":"thought","data":" run"}
+{"type":"thought","data":" a bash"}
+{"type":"thought","data":" find to catch"}
+{"type":"thought","data":" git"}
+{"type":"thought","data":"ignored files"}
+{"type":"thought","data":" too,"}
+{"type":"thought","data":" and report both"}
+{"type":"thought","data":". But"}
+{"type":"thought","data":" keep"}
+{"type":"thought","data":" it cheap"}
+{"type":"thought","data":".\n"}
+{"type":"text","data":"\n\n"}
+{"type":"available_commands","tools":["search_tool","use_tool","speedread__map","speedread__read","speedread__search"],"commands":["compact","always-approve","context","session-info","feedback","goal"]}
+{"type":"usage","usage":{"input_tokens":2017,"output_tokens":215,"cache_read_input_tokens":3008,"cache_creation_input_tokens":0,"reasoning_tokens":163},"signature":"sglang-reasoning-v1.eJxlkrGO2zAQRHt9xcBN7gKH1x-QIqkDJEV-gJLWImGay3CXZ7jLR-QL8yW3ki1FQAoXBpYzb2b0PacbOBN-3DRwxikmeoXU4cWX4srN4RspLoSRW5_o0xBoOEMDVcIlTkHRE0IcR8rgiilqnDJXGveC4vAz2L0vqCSFBhW47XSzGDifYr3gGjXAQ8jXIeBksosIpsT9ET6P8EkYd5RroJnmgeTtt2OwYIIncpM74o3y2_Mujjn8atEUJFBKZmG6ynMc467cpnCExDzM_wlNzMPL2UQP1xCNa59v8Y3ZLqNYxMISlevtgL-__-x51uOp-d56t1f5g-KwvKTdQ3fougdobXkjXRnXojKbYZ5ASWiNaZtdj9g6M-nVfIxVnl3XfRm0-WT26e5g0daul-a5aWn6-cFqjnPvgo-mvOTR4PW-wDbmbsuvpDrPwQ_y3kv4B-7VXP4rRJnvu84NVPukLJcpNcWZqCDqvLUvrnsHpX3zPw=="}
+{"type":"tool_call","toolCallId":"call_626cf76ff6604de4bfef07d9","title":"use_tool","kind":"use_tool","status":"pending","toolName":"use_tool","rawInput":{"tool_name":"speedread__read","tool_input":{"targets":["src/app.py"]}},"content":[],"locations":[]}
+{"type":"tool_call_update","toolCallId":"call_626cf76ff6604de4bfef07d9","status":null,"content":[],"rawOutput":null,"locations":[]}
+{"type":"tool_call_update","toolCallId":"call_626cf76ff6604de4bfef07d9","status":"completed","content":[],"rawOutput":{"type":"MCP","tool_name":"read","server_name":"speedread","output":{"OkayOutput":"==> src/app.py @298efacbe96a180d (2 lines)\n1\tdef hello():\n2\t    return \"hello\"\n"}},"locations":[]}
+{"type":"thought","data":"Let"}
+{"type":"thought","data":" me also verify"}
+{"type":"thought","data":" there are no git"}
+{"type":"thought","data":"ignored Python files,"}
+{"type":"thought","data":" using"}
+{"type":"thought","data":" a bash"}
+{"type":"thought","data":" find excluding"}
+{"type":"thought","data":" nothing."}
+{"type":"thought","data":" This"}
+{"type":"thought","data":" is a legit"}
+{"type":"thought","data":" shell"}
+{"type":"thought","data":" use ("}
+{"type":"thought","data":"checking"}
+{"type":"thought","data":" ignored"}
+{"type":"thought","data":" files). Keep"}
+{"type":"thought","data":" it one"}
+{"type":"thought","data":" command"}
+{"type":"thought","data":".\n"}
+{"type":"text","data":"\n\n"}
+{"type":"available_commands","tools":["search_tool","use_tool","speedread__map","speedread__read","speedread__search"],"commands":["compact","always-approve","context","session-info","feedback","goal"]}
+{"type":"usage","usage":{"input_tokens":169,"output_tokens":101,"cache_read_input_tokens":5120,"cache_creation_input_tokens":0,"reasoning_tokens":37},"signature":"sglang-reasoning-v1.eJw1jEEKAjEQBO--oo8Ksh_Rgwc_EJPeTDA7I0lW3N87KwjTDBTddeXAQoTaDW-2Mm8YwubEo4ZcRslqjQm3bYgp5lLZz1h70YyAR-jiTBP4iXVNO1Ub4n_CXUqHX0Clm9CFtfqUOEZhfO7lv_7nPU24kC9415SItixB03T4ArlGO0Q="}
+{"type":"tool_call","toolCallId":"call_39c8bc2c037e4409890d20d1","title":"use_tool","kind":"use_tool","status":"pending","toolName":"use_tool","rawInput":{"tool_name":"speedread__search","tool_input":{"pattern":"def ","globs":["*.py"],"output":"files"}},"content":[],"locations":[]}
+{"type":"tool_call_update","toolCallId":"call_39c8bc2c037e4409890d20d1","status":null,"content":[],"rawOutput":null,"locations":[]}
+{"type":"tool_call_update","toolCallId":"call_39c8bc2c037e4409890d20d1","status":"completed","content":[],"rawOutput":{"type":"MCP","tool_name":"search","server_name":"speedread","output":{"OkayOutput":"1 match in 1 file for /def /\n==> src/app.py @298efacbe96a180d (1)\n"}},"locations":[]}
+{"type":"thought","data":"Both"}
+{"type":"thought","data":" agree"}
+{"type":"thought","data":". Also check"}
+{"type":"thought","data":" for python"}
+{"type":"thought","data":" files outside"}
+{"type":"thought","data":" git"}
+{"type":"thought","data":"ignore,"}
+{"type":"thought","data":" e.g.,"}
+{"type":"thought","data":" in ignored"}
+{"type":"thought","data":" dirs. Quick"}
+{"type":"thought","data":" bash"}
+{"type":"thought","data":" find to be complete"}
+{"type":"thought","data":".\n\n"}
+{"type":"thought","data":"Actually, is"}
+{"type":"thought","data":" bash"}
+{"type":"thought","data":" tool"}
+{"type":"thought","data":" available? The"}
+{"type":"thought","data":" tools list"}
+{"type":"thought","data":" only shows"}
+{"type":"thought","data":" search_tool and use"}
+{"type":"thought","data":"_tool. Hmm"}
+{"type":"thought","data":", the function"}
+{"type":"thought","data":" list only includes"}
+{"type":"thought","data":" search"}
+{"type":"thought","data":"_tool and use_tool"}
+{"type":"thought","data":". So no"}
+{"type":"thought","data":" bash tool"}
+{"type":"thought","data":" available directly"}
+{"type":"thought","data":"..."}
+{"type":"thought","data":" Actually the"}
+{"type":"thought","data":" system said"}
+{"type":"thought","data":" \"Res"}
+{"type":"thought","data":"erve bash"}
+{"type":"thought","data":" tools exclusively for...\""}
+{"type":"thought","data":" but"}
+{"type":"thought","data":" the"}
+{"type":"thought","data":" only"}
+{"type":"thought","data":" functions"}
+{"type":"thought","data":" available are search"}
+{"type":"thought","data":"_tool and use_tool"}
+{"type":"thought","data":". So I can"}
+{"type":"thought","data":"'t run shell"}
+{"type":"thought","data":" commands"}
+{"type":"thought","data":" unless"}
+{"type":"thought","data":" there"}
+{"type":"thought","data":" are"}
+{"type":"thought","data":" hidden tools. There"}
+{"type":"thought","data":" were"}
+{"type":"thought","data":" 3 hidden tools"}
+{"type":"thought","data":" in search results"}
+{"type":"thought","data":" (\""}
+{"type":"thought","data":"total_hidden_tools\":"}
+{"type":"thought","data":" 3)"}
+{"type":"thought","data":" — probably speed"}
+{"type":"thought","data":"read's"}
+{"type":"thought","data":" other tools (trace"}
+{"type":"thought","data":", etc.). Let"}
+{"type":"thought","data":" me not bother"}
+{"type":"thought","data":".\n\nSo"}
+{"type":"thought","data":" answer"}
+{"type":"thought","data":": only"}
+{"type":"thought","data":" src"}
+{"type":"thought","data":"/app.py.\n\n"}
+{"type":"thought","data":"Note git"}
+{"type":"thought","data":"ignored"}
+{"type":"thought","data":" files wouldn"}
+{"type":"thought","data":"'t show"}
+{"type":"thought","data":". I should"}
+{"type":"thought","data":" mention that ."}
+{"type":"thought","data":"gitignore was"}
+{"type":"thought","data":" respected.\n"}
+{"type":"text","data":"\n\nThe"}
+{"type":"text","data":" repository contains exactly"}
+{"type":"text","data":" one Python file:"}
+{"type":"text","data":"\n\n- `"}
+{"type":"text","data":"src/app.py`"}
+{"type":"text","data":" —"}
+{"type":"text","data":" 2 lines,"}
+{"type":"text","data":" a single"}
+{"type":"text","data":" `hello()` function"}
+{"type":"text","data":" that returns `\"hello"}
+{"type":"text","data":"\"`\n\n"}
+{"type":"text","data":"I"}
+{"type":"text","data":" confirmed this two"}
+{"type":"text","data":" ways with"}
+{"type":"text","data":" the speedread tools"}
+{"type":"text","data":": a directory"}
+{"type":"text","data":" listing filtered to `"}
+{"type":"text","data":"**"}
+{"type":"text","data":"/*.py` ("}
+{"type":"text","data":"which found"}
+{"type":"text","data":" only `src/app"}
+{"type":"text","data":".py`) and a"}
+{"type":"text","data":" content search for `"}
+{"type":"text","data":"def `"}
+{"type":"text","data":" restricted"}
+{"type":"text","data":" to `*.py"}
+{"type":"text","data":"` (one"}
+{"type":"text","data":" hit,"}
+{"type":"text","data":" same file). Note"}
+{"type":"text","data":" that both searches"}
+{"type":"text","data":" respect `.gitignore"}
+{"type":"text","data":"`, so a"}
+{"type":"text","data":" Python file sitting"}
+{"type":"text","data":" in an ignored path"}
+{"type":"text","data":" (e.g."}
+{"type":"text","data":" a virtualenv or"}
+{"type":"text","data":" build"}
+{"type":"text","data":" directory"}
+{"type":"text","data":") would not appear"}
+{"type":"text","data":" in"}
+{"type":"text","data":" this"}
+{"type":"text","data":" list."}
+{"type":"available_commands","tools":["search_tool","use_tool","speedread__map","speedread__read","speedread__search"],"commands":["compact","always-approve","context","session-info","feedback","goal"]}
+{"type":"usage","usage":{"input_tokens":61,"output_tokens":287,"cache_read_input_tokens":5376,"cache_creation_input_tokens":0,"reasoning_tokens":166},"signature":"sglang-reasoning-v1.eJx9Ur1u3DAM3u8pPtySBDgoQ7YsRTo1QFCgafZAlngnIbJkiNRdveUh-oR9klL2tUmBIosN0_x--JGfiwTYQyUyuEtc4AK5F-xLxTRLKBn7mIhRmnD0hEOUeMil0g5kDmaHmLEWPHysbPCtRSUYLAeFZg8pGAiujFMiIbPZ3DlpNqVZsbz2SSkJ9mhjskOiT3gKtNQYKbKg5DSDQzkxmGx14XkFKHljWj4MvozjDqLAfctOohp_w8bsUvP0Efx7QS7_c9OnIidpNkYTOltfhHhmoRFso8f2kZjqkd4YGPRDVTkeSfs1T8VvMTRZsIutP075nZqt9LHLezibLwS1Zc2EUurRjtrGaFk3xZ2_rkQhek95tWN6qlo79cfNP7_6DldNVOKWhHG5lSI2Pa9tizpvb3FzhV-vPzHVMqhbXcpE5CtZf6EX0nXPhJdSresnIs5cGTyQYCQNWDAsbXoFOorNrG5uz_ut7tpOk5lm_fm1yLtT8-cbPJWWfJ-934LRJPStFaXOy8IlWIH5C8PJch9o0vWRN5vfMUELZw=="}
+{"type":"end","stopReason":"end_turn","sessionId":"d25b638c-c143-42ab-92ad-029e54614b7e","requestId":"5e84bda5-80ec-4256-8115-8b86db60510d","usage":{"input_tokens":4217,"cache_read_input_tokens":19392,"cache_creation_input_tokens":0,"output_tokens":761,"reasoning_tokens":419,"total_tokens":24370},"num_turns":5,"modelUsage":{"qwen3.8-flash-next":{"inputTokens":4217,"outputTokens":761,"cacheReadInputTokens":19392,"cacheCreationInputTokens":0,"modelCalls":5}}}
