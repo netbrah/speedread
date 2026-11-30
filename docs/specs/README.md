@@ -51,6 +51,7 @@ A feature merges into the fork's default behavior only when, against the previou
 | 09 | [Adaptive search output](09-adaptive-search-output.md) | experiment, opt-in | — |
 | — | [Implementation plan](plan.md) | living | — |
 | — | [Evaluation log](eval.md) | living | — |
+| — | [Definition-token cost](definition-tokens.md) | measured, not slimmed | — |
 
 ## Upstream strategy
 
