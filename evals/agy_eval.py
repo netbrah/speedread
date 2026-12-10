@@ -2,15 +2,19 @@
 """Scoped Antigravity (``agy -p``) benchmark harness for speedread plugins.
 
 Drives ``agy -p --output-format stream-json`` against throwaway workspace
-snapshots of the target repository, loading a plugin from
-``<ws>/.agents/plugins/speedread-netbrah/`` to shadow any global install:
+snapshots of the target repository. Every condition writes an empty shadow
+plugin at ``<ws>/.agents/plugins/speedread-netbrah/`` to suppress any global
+install, and non-baseline conditions stage the tested plugin under
+``<ws>/.agents/plugins/speedread-eval/`` so Antigravity always spawns the
+workspace MCP server instead of reusing a global ``speedread-netbrah`` server:
 
   baseline   empty shadow plugin.json (version 0.2.1-netbrah.99), no MCP,
              no rules, no hooks, no skills
-  available  copy of ``plugins/speedread-netbrah/`` stripped to lazy MCP and
-             skill only (no rules, no hooks, no eager ``tools`` map)
-  plugin     copy of ``plugins/speedread-netbrah/`` with optional
-             ``--overlay-dir`` and optional ``--plugin-bin``
+  available  copy of ``plugins/speedread-netbrah/`` staged as ``speedread-eval``
+             and stripped to lazy MCP and skill only (no rules, no hooks, no
+             eager ``tools`` map)
+  plugin     copy of ``plugins/speedread-netbrah/`` staged as ``speedread-eval``
+             with optional ``--overlay-dir`` and optional ``--plugin-bin``
   candidate  same as ``plugin`` with ``SPEEDREAD_BIN`` injected into
              ``mcp_config.json`` from ``--candidate-bin``
 """
@@ -35,11 +39,13 @@ sys.path.insert(0, str(HERE))
 import adoption  # noqa: E402
 
 PLUGIN_NAME = "speedread-netbrah"
+EVAL_PLUGIN_NAME = "speedread-eval"
 VALID_CONDITIONS = ("baseline", "available", "plugin", "candidate")
 _IN_FLIGHT_STATES = {"PENDING", "RUNNING", "IN_PROGRESS", "WAITING"}
 _TRUNCATION_RE = re.compile(r"The tool's output was truncated", re.I)
 BOOTSTRAP_METRICS = (
-    ("input_tokens", "Input tokens"),
+    ("total_input_tokens", "Total input tokens (uncached+cache)"),
+    ("input_tokens", "Input tokens (uncached)"),
     ("model_calls", "Model calls"),
     ("tool_calls", "Tool calls"),
     ("duration_seconds", "Duration (s)"),
@@ -438,6 +444,49 @@ def stage_task_fixtures(ws_dir, fixtures, repo_root=None):
     return staged
 
 
+def _write_plugin_shadow(shadow_dst):
+    if shadow_dst.exists():
+        shutil.rmtree(shadow_dst)
+    meta_dir = shadow_dst / ".antigravity-plugin"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    (meta_dir / "plugin.json").write_text(
+        json.dumps(
+            {
+                "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+                "name": PLUGIN_NAME,
+                "version": "0.2.1-netbrah.99",
+                "description": "global plugin shadow",
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    return shadow_dst
+
+
+def _rebrand_eval_plugin(plugin_dst):
+    for rel in (Path(".antigravity-plugin") / "plugin.json", Path("plugin.json")):
+        manifest = plugin_dst / rel
+        if manifest.is_file():
+            meta = json.loads(manifest.read_text())
+            meta["name"] = EVAL_PLUGIN_NAME
+            manifest.write_text(json.dumps(meta, indent=2) + "\n")
+
+    old_prefix = f"mcp_{PLUGIN_NAME}_speedread_"
+    new_prefix = f"mcp_{EVAL_PLUGIN_NAME}_speedread_"
+    targets = []
+    rules_dir = plugin_dst / "rules"
+    if rules_dir.is_dir():
+        targets.extend(p for p in rules_dir.rglob("*.md") if p.is_file())
+    hook_script = plugin_dst / "scripts" / "agy_pre_tool_use.py"
+    if hook_script.is_file():
+        targets.append(hook_script)
+    for path in targets:
+        text = path.read_text(encoding="utf-8")
+        if old_prefix in text:
+            path.write_text(text.replace(old_prefix, new_prefix), encoding="utf-8")
+
+
 def stage_workspace_plugin(
     ws_dir,
     repo_dir,
@@ -450,26 +499,14 @@ def stage_workspace_plugin(
     if condition not in VALID_CONDITIONS:
         raise ValueError(f"unsupported condition {condition!r}; expected one of {VALID_CONDITIONS}")
 
-    plugin_dst = Path(ws_dir) / ".agents" / "plugins" / PLUGIN_NAME
-    if plugin_dst.exists():
-        shutil.rmtree(plugin_dst)
+    plugins_root = Path(ws_dir) / ".agents" / "plugins"
+    shadow_dst = _write_plugin_shadow(plugins_root / PLUGIN_NAME)
+    eval_dst = plugins_root / EVAL_PLUGIN_NAME
+    if eval_dst.exists():
+        shutil.rmtree(eval_dst)
 
     if condition == "baseline":
-        meta_dir = plugin_dst / ".antigravity-plugin"
-        meta_dir.mkdir(parents=True, exist_ok=True)
-        (meta_dir / "plugin.json").write_text(
-            json.dumps(
-                {
-                    "$schema": "https://antigravity.google/schemas/v1/plugin.json",
-                    "name": PLUGIN_NAME,
-                    "version": "0.2.1-netbrah.99",
-                    "description": "baseline shadow",
-                },
-                indent=2,
-            )
-            + "\n"
-        )
-        return plugin_dst
+        return shadow_dst
 
     src_plugin = None
     candidates = []
@@ -483,17 +520,17 @@ def stage_workspace_plugin(
             break
     if src_plugin is None:
         raise FileNotFoundError(f"plugin source directory not found: {candidates[0]}")
-    shutil.copytree(src_plugin, plugin_dst, symlinks=False)
+    shutil.copytree(src_plugin, eval_dst, symlinks=False)
 
     if condition == "available":
         for rel in ("rules", "scripts"):
-            p = plugin_dst / rel
+            p = eval_dst / rel
             if p.is_dir():
                 shutil.rmtree(p)
-        hooks_file = plugin_dst / "hooks.json"
+        hooks_file = eval_dst / "hooks.json"
         if hooks_file.exists():
             hooks_file.unlink()
-        mcp_file = plugin_dst / "mcp_config.json"
+        mcp_file = eval_dst / "mcp_config.json"
         if mcp_file.is_file():
             cfg = json.loads(mcp_file.read_text())
             for srv in (cfg.get("mcpServers") or {}).values():
@@ -505,17 +542,19 @@ def stage_workspace_plugin(
         overlay_path = Path(overlay_dir)
         if not overlay_path.is_dir():
             raise FileNotFoundError(f"overlay directory not found: {overlay_path}")
-        shutil.copytree(overlay_path, plugin_dst, dirs_exist_ok=True)
+        shutil.copytree(overlay_path, eval_dst, dirs_exist_ok=True)
+
+    _rebrand_eval_plugin(eval_dst)
 
     if condition == "candidate":
         resolved_bin = _validate_executable(candidate_bin, "--candidate-bin")
-        _inject_speedread_bin(plugin_dst, resolved_bin)
+        _inject_speedread_bin(eval_dst, resolved_bin)
     elif condition == "plugin" and plugin_bin is not None:
         resolved_bin = _validate_executable(plugin_bin, "--plugin-bin")
-        _inject_speedread_bin(plugin_dst, resolved_bin)
+        _inject_speedread_bin(eval_dst, resolved_bin)
 
-    _chmod_scripts(plugin_dst)
-    return plugin_dst
+    _chmod_scripts(eval_dst)
+    return eval_dst
 
 
 def prepare_workspace(
@@ -622,6 +661,9 @@ def run_trial(task, condition, trial, args, out_dir, repo_dir, agy_bin="agy"):
     score, passed, hits = grade(task, parsed["answer"])
     adopted = adoption.summarize_calls(parsed["calls"])
     usage = parsed["usage"]
+    in_tok = usage.get("input_tokens")
+    cache_tok = usage.get("cache_read_tokens")
+    total_in_tok = (in_tok + (cache_tok or 0)) if in_tok is not None else None
 
     return {
         "task": task["id"],
@@ -647,10 +689,11 @@ def run_trial(task, condition, trial, args, out_dir, repo_dir, agy_bin="agy"):
         "model_calls": parsed["model_calls"],
         "num_turns": parsed["num_turns"],
         "duration_seconds": parsed["duration_seconds"],
-        "input_tokens": usage.get("input_tokens"),
+        "input_tokens": in_tok,
+        "total_input_tokens": total_in_tok,
         "output_tokens": usage.get("output_tokens"),
         "thinking_tokens": usage.get("thinking_tokens"),
-        "cache_read_tokens": usage.get("cache_read_tokens"),
+        "cache_read_tokens": cache_tok,
         "total_tokens": usage.get("total_tokens"),
         "bad_lines": parsed["bad_lines"],
         "stderr_tail": (err or "")[-300:] if code else "",
@@ -719,8 +762,8 @@ def bootstrap_compare(recs, tasks, conds, baseline_condition=None, n=4000, seed=
             key=lambda r: (r["task"], r.get("trial", 0)),
         )
         for key, label in BOOTSTRAP_METRICS:
-            a = [float(r[key]) for r in c_recs if r.get(key) is not None]
-            b = [float(r[key]) for r in b_recs if r.get(key) is not None]
+            a = [float(v) for r in c_recs if (v := _metric_value(r, key)) is not None]
+            b = [float(v) for r in b_recs if (v := _metric_value(r, key)) is not None]
             if not a or not b:
                 continue
 
@@ -756,8 +799,8 @@ def bootstrap_compare(recs, tasks, conds, baseline_condition=None, n=4000, seed=
             wins = 0
             paired = 0
             for tid in task_ids:
-                va = [float(r[key]) for r in recs if r["condition"] == c and r["task"] == tid and r.get(key) is not None]
-                vb = [float(r[key]) for r in recs if r["condition"] == base and r["task"] == tid and r.get(key) is not None]
+                va = [float(v) for r in recs if r["condition"] == c and r["task"] == tid and (v := _metric_value(r, key)) is not None]
+                vb = [float(v) for r in recs if r["condition"] == base and r["task"] == tid and (v := _metric_value(r, key)) is not None]
                 if va and vb:
                     paired += 1
                     if (sum(va) / len(va)) < (sum(vb) / len(vb)):
@@ -780,6 +823,22 @@ def bootstrap_compare(recs, tasks, conds, baseline_condition=None, n=4000, seed=
     return {"baseline": base, "resamples": n, "comparisons": comparisons}
 
 
+def _rec_total_input(r):
+    val = r.get("total_input_tokens")
+    if val is not None:
+        return val
+    in_tok = r.get("input_tokens")
+    if in_tok is None:
+        return None
+    return in_tok + (r.get("cache_read_tokens") or 0)
+
+
+def _metric_value(r, key):
+    if key == "total_input_tokens":
+        return _rec_total_input(r)
+    return r.get(key)
+
+
 def _aggregate_group(rs):
     return {
         "trials": len(rs),
@@ -790,6 +849,7 @@ def _aggregate_group(rs):
         "tool_calls": _mean([r.get("tool_calls") for r in rs]),
         "model_calls": _mean([r.get("model_calls") for r in rs]),
         "input_tokens": _mean([r.get("input_tokens") for r in rs]),
+        "total_input_tokens": _mean([_rec_total_input(r) for r in rs]),
         "duration_seconds": _mean([r.get("duration_seconds") for r in rs]),
         "truncations": _sum([r.get("truncations") for r in rs]),
     }
@@ -843,6 +903,7 @@ def summarize(recs, tasks, baseline_condition=None, bootstrap_n=4000, bootstrap_
             "model_calls": _mean([r.get("model_calls") for r in rs]),
             "num_turns": _mean([r.get("num_turns") for r in rs]),
             "input_tokens": _mean([r.get("input_tokens") for r in rs]),
+            "total_input_tokens": _mean([_rec_total_input(r) for r in rs]),
             "cache_read_tokens": _mean([r.get("cache_read_tokens") for r in rs]),
             "output_tokens": _mean([r.get("output_tokens") for r in rs]),
             "thinking_tokens": _mean([r.get("thinking_tokens") for r in rs]),
@@ -883,6 +944,7 @@ def summarize(recs, tasks, baseline_condition=None, bootstrap_n=4000, bootstrap_
                 "model_calls": _mean([r.get("model_calls") for r in rs]),
                 "num_turns": _mean([r.get("num_turns") for r in rs]),
                 "input_tokens": _mean([r.get("input_tokens") for r in rs]),
+                "total_input_tokens": _mean([_rec_total_input(r) for r in rs]),
                 "cache_read_tokens": _mean([r.get("cache_read_tokens") for r in rs]),
                 "output_tokens": _mean([r.get("output_tokens") for r in rs]),
                 "duration_seconds": _mean([r.get("duration_seconds") for r in rs]),
@@ -963,7 +1025,8 @@ def markdown(summary, meta):
             ("Shell steps", "shell_steps", "{:.2f}"),
             ("Tool calls", "tool_calls", "{:.2f}"),
             ("Model calls", "model_calls", "{:.2f}"),
-            ("Input tokens", "input_tokens", "{:,.0f}"),
+            ("Total input tokens (uncached+cache)", "total_input_tokens", "{:,.0f}"),
+            ("Input tokens (uncached)", "input_tokens", "{:,.0f}"),
             ("Cache read tokens", "cache_read_tokens", "{:,.0f}"),
             ("Output tokens", "output_tokens", "{:,.0f}"),
             ("Duration (s)", "duration_seconds", "{:.2f}"),
