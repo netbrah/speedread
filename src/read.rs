@@ -195,6 +195,7 @@ struct Doc {
     outline_text: Option<String>,
     head_tail: bool,
     full_mode: bool,
+    is_append_diff: bool,
 }
 
 struct BigDoc {
@@ -491,6 +492,7 @@ impl Ctx<'_> {
             compact: None,
             outline_text: None,
             full_mode: self.mode == Mode::Full,
+            is_append_diff: false,
         }
     }
 
@@ -642,6 +644,7 @@ impl Ctx<'_> {
                 thousands(n)
             ));
             d.head_tail = true;
+            d.is_append_diff = true;
             return vec![Item {
                 body: Body::Doc(Box::new(d)),
                 tier: 2,
@@ -1185,34 +1188,41 @@ fn read_request(e: &Engine, req: &ReadRequest) -> String {
         }
     }
     fit(e, &mut items, budget, numbers);
+    let item_costs: Vec<usize> = items
+        .iter_mut()
+        .map(|it| item_token_estimate(e, it, numbers))
+        .collect();
+    let mut remaining_tokens: usize = item_costs.iter().sum();
+    let omitted_labels: Vec<String> = items
+        .iter()
+        .filter(|it| it.limit == Some(0))
+        .map(Item::label)
+        .collect();
+    let omitted_line = format_omitted_line(&omitted_labels);
+    let omitted_tokens = omitted_line
+        .as_ref()
+        .map_or(0, |s| e.estimate(s.as_bytes()));
     let mut out = String::new();
     let mut flags = Flags::default();
     let budget_bytes = e.bytes_for(budget);
-    let mut omitted: Vec<String> = Vec::new();
-    for it in &mut items {
-        if it.limit == Some(0) {
-            omitted.push(it.label());
+    for i in 0..items.len() {
+        remaining_tokens = remaining_tokens.saturating_sub(item_costs[i]);
+        if items[i].limit == Some(0) {
             continue;
         }
-        render_item(e, it, numbers, budget_bytes, &mut out, &mut flags);
+        let future_flags = pending_flags(&items[i + 1..], !omitted_labels.is_empty());
+        let rb = RenderBudget {
+            budget_tokens: budget,
+            budget_bytes,
+            remaining_tokens,
+            future_flags,
+            omitted_tokens,
+        };
+        render_item(e, &mut items[i], numbers, &rb, &mut out, &mut flags);
     }
-    if !omitted.is_empty() {
+    if let Some(line) = omitted_line {
         flags.truncated = true;
-        let mut names = String::new();
-        for (i, n) in omitted.iter().enumerate() {
-            if names.len() > 1200 {
-                names.push_str(&format!(", … {} more", omitted.len() - i));
-                break;
-            }
-            if i > 0 {
-                names.push_str(", ");
-            }
-            names.push_str(n);
-        }
-        out.push_str(&format!(
-            "⋯ {} omitted to fit the budget (read them in another call): {names}\n",
-            crate::util::plural(omitted.len(), "target")
-        ));
+        out.push_str(&line);
     }
     if flags.collapsed {
         out.push_str(
@@ -1352,11 +1362,108 @@ fn fit(e: &Engine, items: &mut [Item], budget: usize, numbers: bool) {
     }
 }
 
+fn item_token_estimate(e: &Engine, it: &mut Item, numbers: bool) -> usize {
+    if it.limit == Some(0) {
+        return 0;
+    }
+    let mut cost = it.cost(e, numbers);
+    if let Body::Doc(d) = &it.body
+        && d.level() == Level::Full
+        && d.src.data.len() < 256
+    {
+        let exact = e.estimate(&d.src.data)
+            + (d.b.saturating_sub(d.a) + 1) * usize::from(numbers) * 2
+            + e.tokens(HEADER_EST);
+        cost = cost.max(exact);
+    }
+    match it.limit {
+        Some(l) => cost.min(l),
+        None => cost,
+    }
+}
+
+fn format_omitted_line(omitted: &[String]) -> Option<String> {
+    if omitted.is_empty() {
+        return None;
+    }
+    let mut names = String::new();
+    for (i, n) in omitted.iter().enumerate() {
+        if names.len() > 1200 {
+            names.push_str(&format!(", … {} more", omitted.len() - i));
+            break;
+        }
+        if i > 0 {
+            names.push_str(", ");
+        }
+        names.push_str(n);
+    }
+    Some(format!(
+        "⋯ {} omitted to fit the budget (read them in another call): {names}\n",
+        crate::util::plural(omitted.len(), "target")
+    ))
+}
+
+fn pending_flags(rest: &[Item], has_omitted: bool) -> Flags {
+    let mut f = Flags {
+        truncated: has_omitted,
+        ..Flags::default()
+    };
+    for it in rest {
+        if it.limit == Some(0) {
+            continue;
+        }
+        if it.limit.is_some() {
+            f.truncated = true;
+        }
+        if let Body::Doc(d) = &it.body {
+            match d.level() {
+                Level::Collapsed => f.collapsed = true,
+                Level::Skeleton | Level::Compact => f.skeleton = true,
+                Level::Outline => f.outline = true,
+                Level::Full => {}
+            }
+        }
+    }
+    f
+}
+
+fn footer_reserve_tokens(cur: &Flags, future: &Flags, omitted_tokens: usize) -> usize {
+    let collapsed = cur.collapsed || future.collapsed;
+    let skeleton = cur.skeleton || future.skeleton;
+    let outline = cur.outline || future.outline;
+    let truncated = cur.truncated || future.truncated;
+    let mut reserve = omitted_tokens;
+    if collapsed {
+        reserve += 20;
+    }
+    if skeleton {
+        reserve += 30;
+    }
+    if outline {
+        reserve += 30;
+    }
+    if truncated {
+        reserve += 30;
+    }
+    if collapsed || skeleton || outline || truncated {
+        reserve = reserve.max(45 + omitted_tokens);
+    }
+    reserve
+}
+
+struct RenderBudget {
+    budget_tokens: usize,
+    budget_bytes: usize,
+    remaining_tokens: usize,
+    future_flags: Flags,
+    omitted_tokens: usize,
+}
+
 fn render_item(
     e: &Engine,
     it: &mut Item,
     numbers: bool,
-    budget_bytes: usize,
+    rb: &RenderBudget,
     out: &mut String,
     flags: &mut Flags,
 ) {
@@ -1365,13 +1472,12 @@ fn render_item(
         Body::Doc(d) => e.bpt_for(&d.src, numbers),
         _ => e.bytes_for(1000) as f32 / 1000.0,
     };
-    let raw_budget_bytes = budget_bytes;
     let limit_bytes = it.limit.map(|l| (l as f32 * bpt) as usize);
     let budget_bytes = match &it.body {
         Body::Doc(_) => {
-            ((budget_bytes as f32 / (e.bytes_for(1000) as f32 / 1000.0)) * bpt) as usize
+            ((rb.budget_bytes as f32 / (e.bytes_for(1000) as f32 / 1000.0)) * bpt) as usize
         }
-        _ => budget_bytes,
+        _ => rb.budget_bytes,
     };
     match &mut it.body {
         Body::Text(s) => match limit_bytes {
@@ -1468,18 +1574,25 @@ fn render_item(
                 }
             }
             if d.src.lang == Some(LangId::Markdown)
-                && d.header_override.is_none()
+                && !d.is_append_diff
                 && matches!(
                     d.level(),
                     Level::Full | Level::Skeleton | Level::Compact | Level::Outline
                 )
             {
-                let total_rem = budget_bytes.min(raw_budget_bytes).saturating_sub(out.len());
-                let avail = match limit_bytes {
-                    Some(m) => m.saturating_sub(out.len() - item_start).min(total_rem),
+                let used_total = e.estimate(out.as_bytes());
+                let reserve = footer_reserve_tokens(flags, &rb.future_flags, rb.omitted_tokens);
+                let total_rem = rb
+                    .budget_tokens
+                    .saturating_sub(used_total + rb.remaining_tokens + reserve);
+                let avail_tokens = match it.limit {
+                    Some(lim) => {
+                        let item_used = e.estimate(&out.as_bytes()[item_start..]);
+                        lim.saturating_sub(item_used).min(total_rem)
+                    }
                     None => total_rem,
                 };
-                push_markdown_links(e, d, avail, out);
+                push_markdown_links(e, d, avail_tokens, out);
             }
         }
         Body::Big(b) => render_big(
@@ -1494,8 +1607,8 @@ fn render_item(
 
 const MAX_TRAILER_LINKS: usize = 12;
 
-fn push_markdown_links(e: &Engine, d: &mut Doc, max_bytes: usize, out: &mut String) {
-    if max_bytes == 0 {
+fn push_markdown_links(e: &Engine, d: &mut Doc, avail_tokens: usize, out: &mut String) {
+    if avail_tokens == 0 {
         return;
     }
     ensure_outline(e, d);
@@ -1527,20 +1640,23 @@ fn push_markdown_links(e: &Engine, d: &mut Doc, max_bytes: usize, out: &mut Stri
     if targets.is_empty() {
         return;
     }
-    let Some(trailer) = format_links_trailer(&targets, max_bytes) else {
+    let needs_nl = !out.is_empty() && !out.ends_with('\n');
+    let Some(trailer) = format_links_trailer(e, &targets, needs_nl, avail_tokens) else {
         return;
     };
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
-    }
     out.push_str(&trailer);
 }
 
-fn format_links_trailer(targets: &[String], max_bytes: usize) -> Option<String> {
+fn format_links_trailer(
+    e: &Engine,
+    targets: &[String],
+    needs_nl: bool,
+    avail_tokens: usize,
+) -> Option<String> {
     let total = targets.len();
     let cap = total.min(MAX_TRAILER_LINKS);
     for show in (1..=cap).rev() {
-        let mut line = String::from("links: ");
+        let mut line = String::from(if needs_nl { "\nlinks: " } else { "links: " });
         for (i, t) in targets[..show].iter().enumerate() {
             if i > 0 {
                 line.push_str(", ");
@@ -1552,7 +1668,7 @@ fn format_links_trailer(targets: &[String], max_bytes: usize) -> Option<String> 
             line.push_str(&format!(", +{more}"));
         }
         line.push('\n');
-        if line.len() <= max_bytes {
+        if e.estimate(line.as_bytes()) <= avail_tokens {
             return Some(line);
         }
     }

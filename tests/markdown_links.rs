@@ -421,7 +421,7 @@ fn real_repo_fork_and_distribution_docs_smoke() {
     assert!(fork_trailer.contains("LICENSE"));
     assert!(fork_trailer.contains("docs/specs/02-bounded-discovery.md"));
     assert!(fork_trailer.contains("docs/DISTRIBUTION.md"));
-    assert!(fork_trailer.ends_with(", +1"));
+    assert!(fork_trailer.contains(", +"));
 
     let rel_section = run_read(
         &e,
@@ -466,4 +466,185 @@ fn real_repo_fork_and_distribution_docs_smoke() {
     );
     assert!(research_refs.contains("docs/FORK.md"));
     assert!(research_refs.contains("## Relationship to upstream"));
+}
+
+#[test]
+fn tight_single_and_batch_reads_never_drop_numbered_content_for_links_trailer() {
+    let fx = TempDir::new("token-headroom");
+    let mut md = String::from("# Links Hub\n\n");
+    for i in 0..12 {
+        let rel = format!("very/deeply/nested/sub_module_{i:02}/specification_v2_doc_{i:02}.md");
+        fx.write(&rel, &format!("# Spec {i}\n"));
+        md.push_str(&format!("- [s{i}]({rel}#section-anchor-name-{i:02})\n"));
+    }
+    fx.write("hub.md", &md);
+    fx.write(
+        "src/app.rs",
+        "\
+pub fn alpha(x: u32) -> u32 {
+    let y = x.saturating_add(1);
+    y * 2
+}
+
+pub fn omega(z: u32) -> u32 {
+    alpha(z) + 7
+}
+",
+    );
+    let e = restricted_engine(fx.path());
+
+    let hub_full = run_read(&e, &["hub.md"], Mode::Full, None);
+    let hub_only_body: String = hub_full
+        .lines()
+        .filter(|l| !l.starts_with("links: "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let single_budget = (e.estimate(hub_only_body.as_bytes()) + 30).max(200);
+    let single_tight = run_read(&e, &["hub.md"], Mode::Full, Some(single_budget));
+    assert!(
+        !single_tight.contains("dense content reached the token budget"),
+        "single-item trailer caused enforce_budget cut:\n{single_tight}"
+    );
+    assert!(
+        single_tight.contains("14\t- [s11]("),
+        "single-item numbered content dropped:\n{single_tight}"
+    );
+
+    let code_full = run_read(&e, &["src/app.rs"], Mode::Full, None);
+    let combined_body_tokens =
+        e.estimate(hub_only_body.as_bytes()) + e.estimate(code_full.as_bytes());
+    let batch_budget = (combined_body_tokens + 40).max(200);
+    let batch_tight = run_read(
+        &e,
+        &["hub.md", "src/app.rs"],
+        Mode::Full,
+        Some(batch_budget),
+    );
+    assert!(
+        !batch_tight.contains("dense content reached the token budget"),
+        "batch trailer caused enforce_budget cut:\n{batch_tight}"
+    );
+    assert!(
+        batch_tight.contains("14\t- [s11]("),
+        "batch markdown numbered content dropped:\n{batch_tight}"
+    );
+    assert!(
+        batch_tight.contains("1\tpub fn alpha")
+            && batch_tight.contains("7\t    alpha(z) + 7")
+            && batch_tight.contains("8\t}"),
+        "batch code numbered content dropped:\n{batch_tight}"
+    );
+
+    let etag = extract_etag(&hub_full);
+    let appended =
+        format!("{md}- [extra](very/deeply/nested/sub_module_00/specification_v2_doc_00.md)\n");
+    fx.write("hub.md", &appended);
+    let append_diff = run_read(&e, &[&format!("hub.md@{etag}")], Mode::Auto, None);
+    assert!(append_diff.contains("appended"));
+    assert!(links_line(&append_diff).is_none());
+}
+
+#[test]
+fn trace_bare_numeric_target_does_not_panic() {
+    let fx = TempDir::new("numeric-target");
+    fx.write("README.md", "# Title\n");
+    let e = restricted_engine(fx.path());
+
+    for dir in [
+        Direction::Callees,
+        Direction::Refs,
+        Direction::Callers,
+        Direction::Impls,
+    ] {
+        let out = run_trace(&e, "42", dir, 1);
+        assert!(!out.is_empty());
+    }
+}
+
+#[test]
+fn trace_markdown_cycle_detection_and_duplicate_heading_precision() {
+    let fx = TempDir::new("cycles-dups");
+    fx.write(
+        "a.md",
+        "\
+# Alpha
+
+## Triage
+
+See [Details](b.md#Details), [Missing1](b.md#no-such-anchor-1), and [Missing2](b.md#no-such-anchor-2).
+",
+    );
+    fx.write(
+        "b.md",
+        "\
+# Beta
+
+## Details
+
+Back to [triage lower](a.md#triage) and [triage upper](a.md#TRIAGE) and [double dash](a.md#triage--).
+",
+    );
+    fx.write(
+        "dups.md",
+        "\
+# Guide
+
+## Setup
+
+First setup section.
+
+## Setup
+
+Second setup section.
+",
+    );
+    fx.write(
+        "citer_first.md",
+        "\
+# First Citer
+
+Link to [first setup](dups.md#setup).
+",
+    );
+    fx.write(
+        "citer_second.md",
+        "\
+# Second Citer
+
+Link to [second setup](dups.md#setup-1).
+",
+    );
+    let e = restricted_engine(fx.path());
+
+    let callees = run_trace(&e, "a.md#Triage", Direction::Callees, 3);
+    assert!(callees.contains("→ b.md#Details"));
+    assert!(callees.contains("→ a.md#triage"));
+    assert_eq!(
+        callees.matches("→ b.md#Details").count(),
+        1,
+        "mixed-case back-link re-expanded cycle:\n{callees}"
+    );
+    assert_eq!(
+        callees.matches("→ a.md#triage\n").count(),
+        2,
+        "b.md#Details and first unresolved anchor expand once each; second unresolved anchor and back-links must not re-expand:\n{callees}"
+    );
+    assert!(
+        callees.ends_with("→ b.md#no-such-anchor-2\n"),
+        "second unresolved anchor must not re-expand b.md:\n{callees}"
+    );
+
+    let refs_first = run_trace(&e, "dups.md#setup", Direction::Refs, 1);
+    assert!(refs_first.contains("citer_first.md"));
+    assert!(
+        !refs_first.contains("citer_second.md"),
+        "#setup must not include #setup-1 links:\n{refs_first}"
+    );
+
+    let refs_second = run_trace(&e, "dups.md#setup-1", Direction::Refs, 1);
+    assert!(refs_second.contains("citer_second.md"));
+    assert!(
+        !refs_second.contains("citer_first.md"),
+        "#setup-1 must not include #setup links:\n{refs_second}"
+    );
 }

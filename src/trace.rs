@@ -252,6 +252,20 @@ fn load_outline(e: &Engine, p: &str) -> Result<(Arc<Source>, Arc<Outline>), Stri
     Ok((src, o))
 }
 
+fn parse_line_target(raw: &str) -> Option<(&str, u32)> {
+    let parts: Vec<&str> = raw.rsplitn(3, ':').collect();
+    match parts.as_slice() {
+        [col, line, p] if col.parse::<u32>().is_ok() && line.parse::<u32>().is_ok() => {
+            Some((*p, line.parse::<u32>().unwrap_or(1)))
+        }
+        [line, _, ..] if line.parse::<u32>().is_ok() => Some((
+            &raw[..raw.len() - line.len() - 1],
+            line.parse().unwrap_or(1),
+        )),
+        _ => None,
+    }
+}
+
 /// The traced definition plus other definitions matching the query.
 fn resolve_target(e: &Engine, raw: &str) -> Result<(Def, Vec<Def>), String> {
     let raw = raw.trim().trim_matches('`');
@@ -288,18 +302,7 @@ fn resolve_target(e: &Engine, raw: &str) -> Result<(Def, Vec<Def>), String> {
         return Ok((defs[0].clone(), defs[1..].to_vec()));
     }
     // path:LINE[:COL] → the function enclosing that line.
-    let parts: Vec<&str> = raw.rsplitn(3, ':').collect();
-    let line_spec = match parts.as_slice() {
-        [col, line, p] if col.parse::<u32>().is_ok() && line.parse::<u32>().is_ok() => {
-            Some((*p, line.parse::<u32>().unwrap_or(1)))
-        }
-        [line, ..] if line.parse::<u32>().is_ok() => Some((
-            &raw[..raw.len() - line.len() - 1],
-            line.parse().unwrap_or(1),
-        )),
-        _ => None,
-    };
-    if let Some((p, line)) = line_spec
+    if let Some((p, line)) = parse_line_target(raw)
         && !p.is_empty()
     {
         let (src, o) = load_outline(e, p)?;
@@ -2498,18 +2501,7 @@ fn try_resolve_markdown_target(e: &Engine, raw: &str) -> MdResolve {
             heading: Some(found[0]),
         });
     }
-    let parts: Vec<&str> = raw.rsplitn(3, ':').collect();
-    let line_spec = match parts.as_slice() {
-        [col, line, p] if col.parse::<u32>().is_ok() && line.parse::<u32>().is_ok() => {
-            Some((*p, line.parse::<u32>().unwrap_or(1)))
-        }
-        [line, ..] if line.parse::<u32>().is_ok() => Some((
-            &raw[..raw.len() - line.len() - 1],
-            line.parse().unwrap_or(1),
-        )),
-        _ => None,
-    };
-    if let Some((p, line)) = line_spec
+    if let Some((p, line)) = parse_line_target(&raw)
         && is_markdown_path(p)
     {
         let (src, o) = match load_outline(e, p) {
@@ -2546,11 +2538,14 @@ fn md_callees(
     start0: u32,
     end0: u32,
     depth: usize,
-    visited: &mut HashSet<(PathBuf, Option<String>)>,
+    visited: &mut HashSet<(PathBuf, Option<usize>)>,
 ) -> Vec<MdCallee> {
     let mut nodes: Vec<MdCallee> = Vec::new();
     let mut idx_by_key: HashMap<(PathBuf, Option<String>), usize> = HashMap::new();
     for link in &o.links {
+        if e.limits.expired() {
+            break;
+        }
         if link.line < start0 || link.line > end0 {
             continue;
         }
@@ -2573,9 +2568,8 @@ fn md_callees(
     }
     if depth > 1 {
         for n in nodes.iter_mut().take(MAX_EXPAND) {
-            let key = (n.dest_path.clone(), n.anchor.clone());
-            if !visited.insert(key) {
-                continue;
+            if e.limits.expired() {
+                break;
             }
             let Ok(child_src) = e.load_text(&n.dest_path) else {
                 continue;
@@ -2586,11 +2580,14 @@ fn md_callees(
             let Some(child_o) = e.outline(&child_src) else {
                 continue;
             };
-            let (cs, ce) = match n
+            let child_heading = n
                 .anchor
                 .as_deref()
-                .and_then(|a| child_o.find(a).into_iter().next())
-            {
+                .and_then(|a| child_o.find(a).into_iter().next());
+            if !visited.insert((n.dest_path.clone(), child_heading)) {
+                continue;
+            }
+            let (cs, ce) = match child_heading {
                 Some(i) => (child_o.symbols[i].start, child_o.symbols[i].end),
                 None => (0, child_src.line_count().saturating_sub(1) as u32),
             };
@@ -2704,7 +2701,7 @@ fn find_md_incoming(
                         let Some(anchor) = &link.anchor else {
                             continue;
                         };
-                        if !to.find(anchor).contains(&tidx) {
+                        if to.find(anchor).first() != Some(&tidx) {
                             continue;
                         }
                         if src.path == target_path
@@ -2834,12 +2831,7 @@ fn trace_markdown(
     match req.direction {
         Direction::Callees => {
             let mut visited = HashSet::new();
-            visited.insert((
-                target.src.path.clone(),
-                target
-                    .heading
-                    .map(|i| crate::outline::heading_slug(&target.o.symbols[i].name)),
-            ));
+            visited.insert((target.src.path.clone(), target.heading));
             let nodes = md_callees(e, &target.src, &target.o, start0, end0, depth, &mut visited);
             out.text.push_str(&format!(
                 "{} resolved in the workspace · markdown links\n",
