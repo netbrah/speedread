@@ -20,7 +20,7 @@ def load_hook_module():
 
 
 class TestAntigravityConfigFiles(unittest.TestCase):
-    def test_mcp_config_preserves_launcher_and_eager_subset(self):
+    def test_mcp_config_preserves_launcher_and_eager_tools(self):
         cfg = json.loads((PLUGIN_DIR / "mcp_config.json").read_text())
         srv = cfg["mcpServers"]["speedread"]
         self.assertEqual(srv["command"], "sh")
@@ -35,7 +35,12 @@ class TestAntigravityConfigFiles(unittest.TestCase):
         )
         self.assertEqual(
             srv["tools"],
-            {"read": {"eager": True}, "search": {"eager": True}},
+            {
+                "read": {"eager": True},
+                "search": {"eager": True},
+                "map": {"eager": True},
+                "trace": {"eager": True},
+            },
         )
 
     def test_hooks_json_schema_and_matcher(self):
@@ -56,13 +61,15 @@ class TestAntigravityConfigFiles(unittest.TestCase):
         first_sentence = body_lines[0]
         self.assertIn("mcp_speedread-netbrah_speedread_read", first_sentence)
         self.assertIn("mcp_speedread-netbrah_speedread_search", first_sentence)
-        self.assertNotIn("map", first_sentence)
+        self.assertIn("mcp_speedread-netbrah_speedread_map", first_sentence)
+        self.assertIn("mcp_speedread-netbrah_speedread_trace", first_sentence)
         self.assertIn("edit_file", text)
         self.assertIn('output="matches"', text)
         self.assertIn('output="symbols"', text)
         self.assertNotIn('output="auto"', text)
         self.assertIn("base_dir", text)
         self.assertIn("Never pass `path` alongside `targets`", text)
+        self.assertNotIn("call_mcp_tool", text)
         self.assertNotIn("small files", text.lower())
         self.assertNotIn("tiny configs", text.lower())
 
