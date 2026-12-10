@@ -1673,10 +1673,7 @@ fn starts_with_timestamp(line: &[u8]) -> bool {
         b"Jan ", b"Feb ", b"Mar ", b"Apr ", b"May ", b"Jun ", b"Jul ", b"Aug ", b"Sep ", b"Oct ",
         b"Nov ", b"Dec ",
     ];
-    if t.len() >= 15 && MONTHS.iter().any(|m| t.starts_with(*m)) {
-        return true;
-    }
-    false
+    t.len() >= 15 && MONTHS.iter().any(|m| t.starts_with(*m))
 }
 
 fn contains_log_level_word(line: &[u8]) -> bool {
@@ -1927,12 +1924,10 @@ fn is_negated_kv(line: &[u8], word_start: usize, word_end: usize, word_lower: &[
         for (dst, &src) in vbuf.iter_mut().zip(val) {
             *dst = src.to_ascii_lowercase();
         }
-        if matches!(
+        return matches!(
             &vbuf[..val.len()],
             b"false" | b"null" | b"nil" | b"none" | b"ok" | b"0" | b"0.0"
-        ) {
-            return true;
-        }
+        );
     }
     false
 }
