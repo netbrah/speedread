@@ -153,6 +153,15 @@ class ParseAgyStreamTests(unittest.TestCase):
                     "output": "Tool call denied by PreToolUse hook: use speedread instead",
                 },
             }},
+            {"event": "step_update", "step_update": {
+                "step_index": 6, "step_type": "tool", "state": "DONE",
+                "tool_name": "run_command",
+                "tool_info": {
+                    "name": "run_command",
+                    "parameters": {"CommandLine": "sh skills/speedread/scripts/speedread.sh search MAX_GROUP_BYTES"},
+                    "output": "==> src/search.rs",
+                },
+            }},
         ]
         ndjson = self._ndjson(events)
         parsed = agy_eval.parse_agy_stream(ndjson)
@@ -160,7 +169,7 @@ class ParseAgyStreamTests(unittest.TestCase):
         self.assertEqual(parsed["hook_denials"], 1)
         summary = adoption.summarize_calls(parsed["calls"])
         self.assertEqual(summary["shell_steps"], 1)
-        self.assertEqual(summary["other_steps"], 2)
+        self.assertEqual(summary["other_steps"], 3)
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "t.jsonl"
             p.write_text(ndjson)
@@ -215,6 +224,11 @@ class WorkspaceStagingTests(unittest.TestCase):
             (fake_repo / "target" / "debug").mkdir(parents=True)
             (fake_repo / "target" / "debug" / "bin").write_text("x")
             (fake_repo / "AGENTS.md").write_text("SHOULD NOT BE COPIED")
+            (fake_repo / "GEMINI.md").write_text("SHOULD NOT BE COPIED")
+            (fake_repo / ".gemini").mkdir()
+            (fake_repo / ".gemini" / "settings.json").write_text("{}")
+            (fake_repo / "evals").mkdir()
+            (fake_repo / "evals" / "agy_scoped_tasks.json").write_text('{"reference":"secret"}\n')
             (fake_repo / "src").mkdir()
             (fake_repo / "src" / "lib.rs").write_text("pub fn ok() {}\n")
             plugin_src = fake_repo / "plugins" / "speedread-netbrah"
@@ -244,6 +258,9 @@ class WorkspaceStagingTests(unittest.TestCase):
             self.assertFalse((ws_base / ".git").exists())
             self.assertFalse((ws_base / "target").exists())
             self.assertFalse((ws_base / "AGENTS.md").exists())
+            self.assertFalse((ws_base / "GEMINI.md").exists())
+            self.assertFalse((ws_base / ".gemini").exists())
+            self.assertFalse((ws_base / "evals").exists())
             self.assertTrue((ws_base / "src" / "lib.rs").is_file())
             base_plug = ws_base / ".agents" / "plugins" / "speedread-netbrah"
             meta = json.loads((base_plug / ".antigravity-plugin" / "plugin.json").read_text())
@@ -269,6 +286,25 @@ class WorkspaceStagingTests(unittest.TestCase):
             self.assertTrue((plug_dst / "hooks.json").is_file())
             mode = (plug_dst / "scripts" / "pretool.sh").stat().st_mode
             self.assertTrue(bool(mode & stat.S_IXUSR))
+
+    def test_external_repo_fallback_and_cleanup_on_staging_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            ext_repo = tmp / "external-repo"
+            (ext_repo / "src").mkdir(parents=True)
+            (ext_repo / "src" / "main.py").write_text("print('hi')\n")
+
+            ws_ext = agy_eval.prepare_workspace(ext_repo, "available", root_dir=tmp)
+            plug_dst = ws_ext / ".agents" / "plugins" / "speedread-netbrah"
+            self.assertTrue((plug_dst / "mcp_config.json").is_file())
+            self.assertFalse((plug_dst / "hooks.json").exists())
+
+            before = set(tmp.iterdir())
+            with self.assertRaises(FileNotFoundError):
+                agy_eval.prepare_workspace(
+                    ext_repo, "plugin", overlay_dir=tmp / "missing-overlay", root_dir=tmp
+                )
+            self.assertEqual(set(tmp.iterdir()), before)
 
 
 class TasksAndGradingTests(unittest.TestCase):

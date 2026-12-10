@@ -43,7 +43,6 @@ _HOOK_OVERWRITE_OUT_RE = re.compile(
     r")",
     re.I,
 )
-_SPEEDREAD_SH_RE = re.compile(r"(?:^|[/\s\"'])speedread\.sh(?:\b|[\s\"'])")
 _HOOK_DENIAL_OUT_RE = re.compile(
     r"(?:"
     r"(?:denied|blocked|rejected|disallowed)\s+by\s+(?:pretooluse|pre_tool_use|hook)"
@@ -75,13 +74,15 @@ def _to_text(value):
     return json.dumps(value)
 
 
+def _nested_response(obj):
+    if isinstance(obj, dict):
+        return obj.get("response") or ""
+    return ""
+
+
 def _is_hook_overwrite(tool_name, params, output_text, su, info):
     if su.get("hook_overwrite") or info.get("hook_overwrite"):
         return True
-    if tool_name in adoption.SHELL_TOOLS or str(tool_name).lower() == "bash":
-        cmd = adoption.shell_command(params)
-        if cmd and _SPEEDREAD_SH_RE.search(cmd):
-            return True
     if output_text and _HOOK_OVERWRITE_OUT_RE.search(output_text):
         return True
     return False
@@ -191,8 +192,7 @@ def parse_agy_stream(text):
                 txt = (
                     su.get("text")
                     or su.get("content")
-                    or (su.get("agent_response") or {}).get("response")
-                    or ""
+                    or _nested_response(su.get("agent_response"))
                 )
                 if isinstance(txt, str) and txt.strip():
                     fallback_answer = txt
@@ -200,8 +200,7 @@ def parse_agy_stream(text):
                 txt = (
                     su.get("text")
                     or su.get("content")
-                    or (su.get("planner_response") or {}).get("response")
-                    or ""
+                    or _nested_response(su.get("planner_response"))
                 )
                 if isinstance(txt, str) and txt.strip():
                     fallback_answer = txt
@@ -238,18 +237,15 @@ def parse_agy_stream(text):
 
 
 def copy_repo_snapshot(repo_dir, ws_dir):
-    """Copy a clean repo snapshot into ``ws_dir`` excluding .git, target, AGENTS.md, and .agents."""
+    """Copy a clean repo snapshot into ``ws_dir`` excluding git metadata, build output, evals, and agent configs."""
     repo_root = Path(repo_dir).resolve()
-    evals_dir = (repo_root / "evals").resolve()
     ws_path = Path(ws_dir)
 
     def _ignore(src, names):
         src_path = Path(src).resolve()
         drop = {".git", "target", "__pycache__", ".DS_Store"}
         if src_path == repo_root:
-            drop.update({".agents", "AGENTS.md"})
-        elif src_path == evals_dir:
-            drop.update({"results", "fork"})
+            drop.update({".agents", ".gemini", "AGENTS.md", "GEMINI.md", "evals"})
         return [n for n in names if n in drop]
 
     shutil.copytree(repo_root, ws_path, dirs_exist_ok=True, ignore=_ignore)
@@ -294,6 +290,8 @@ def stage_workspace_plugin(ws_dir, repo_dir, condition, overlay_dir=None):
 
     src_plugin = Path(repo_dir) / "plugins" / PLUGIN_NAME
     if not src_plugin.is_dir():
+        src_plugin = HERE.parent / "plugins" / PLUGIN_NAME
+    if not src_plugin.is_dir():
         raise FileNotFoundError(f"plugin source directory not found: {src_plugin}")
     shutil.copytree(src_plugin, plugin_dst, symlinks=False)
 
@@ -326,8 +324,12 @@ def stage_workspace_plugin(ws_dir, repo_dir, condition, overlay_dir=None):
 def prepare_workspace(repo_dir, condition, overlay_dir=None, root_dir=None):
     """Create a throwaway workspace containing a repo snapshot and staged plugin."""
     ws_dir = Path(tempfile.mkdtemp(prefix=f"agy-ws-{condition}-", dir=root_dir))
-    copy_repo_snapshot(repo_dir, ws_dir)
-    stage_workspace_plugin(ws_dir, repo_dir, condition, overlay_dir=overlay_dir)
+    try:
+        copy_repo_snapshot(repo_dir, ws_dir)
+        stage_workspace_plugin(ws_dir, repo_dir, condition, overlay_dir=overlay_dir)
+    except BaseException:
+        shutil.rmtree(ws_dir, ignore_errors=True)
+        raise
     return ws_dir
 
 
@@ -377,7 +379,12 @@ def run_trial(task, condition, trial, args, out_dir, repo_dir, agy_bin="agy"):
             shutil.rmtree(ws_dir, ignore_errors=True)
 
     wall = time.time() - t0
-    scrubbed = out.replace(str(ws_dir), "<ws>").replace(str(Path.home()), "~")
+    ws_resolved = str(ws_dir.resolve())
+    scrubbed = (
+        out.replace(ws_resolved, "<ws>")
+        .replace(str(ws_dir), "<ws>")
+        .replace(str(Path.home()), "~")
+    )
     tpath = out_dir / "transcripts" / f"{task['id']}__{condition}__{trial}.jsonl"
     tpath.write_text(scrubbed)
 
@@ -565,6 +572,10 @@ def build_arg_parser():
 def main(argv=None):
     args = build_arg_parser().parse_args(argv)
     repo_dir = Path(args.repo).resolve()
+    if not repo_dir.is_dir():
+        raise SystemExit(f"repo directory not found: {repo_dir}")
+    if args.overlay_dir and not Path(args.overlay_dir).is_dir():
+        raise SystemExit(f"overlay directory not found: {args.overlay_dir}")
     suite = json.loads(Path(args.tasks).read_text())
     tasks = list(suite["tasks"])
     if args.max_tasks is not None:
