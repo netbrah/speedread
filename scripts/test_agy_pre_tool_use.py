@@ -37,6 +37,10 @@ class TestAntigravityConfigFiles(unittest.TestCase):
                 "mcp",
                 "--unrestricted",
                 "--no-cwd-root",
+                "--budget",
+                "2800",
+                "--max-budget",
+                "3200",
             ],
         )
         self.assertEqual(
@@ -76,10 +80,9 @@ class TestAntigravityConfigFiles(unittest.TestCase):
         self.assertIn("mcp_speedread-netbrah_speedread_trace", first_sentence)
         self.assertIn("edit_file", body)
         self.assertIn('output="matches"', body)
+        self.assertIn('output="auto"', body)
         self.assertIn('output="symbols"', body)
-        self.assertNotIn('output="auto"', body)
         self.assertIn("base_dir", body)
-        self.assertIn("Never pass `path` alongside `targets`", body)
         self.assertNotIn("call_mcp_tool", body)
         self.assertNotIn("small files", body.lower())
         self.assertNotIn("tiny configs", body.lower())

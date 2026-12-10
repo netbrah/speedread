@@ -12,8 +12,8 @@
 class Speedread < Formula
   desc "Token-efficient code search and navigation for AI coding agents (MCP)"
   homepage "https://github.com/netbrah/speedread"
-  url "https://github.com/netbrah/speedread/archive/refs/tags/v0.2.1-netbrah.1.tar.gz"
-  sha256 "b489eb28e8fc4617219232fd71d96af27eae5a2b7cb0cc53a1b89a75209edff0"
+  url "https://github.com/netbrah/speedread/archive/refs/tags/v0.2.1-netbrah.2.tar.gz"
+  sha256 "0bde8da9fce5ed34691969d3ebbd2ecb63939f3f483b24b8e952ca97d1eb251a"
   license "MIT"
   head "https://github.com/netbrah/speedread.git", branch: "main"
 
