@@ -5,23 +5,30 @@ Trial-level and step-level definitions for the description A/B harness.
 The numbers come from tool-call events, not from the model's own claim
 that it used a tool.
 
-Both runners feed this module:
+Three runners feed this module:
   - GitHub Copilot CLI transcripts name tools ``speedread-read`` (one hyphen).
   - Grok CLI names MCP tools ``speedread__read`` (two underscores), usually
     inside a ``use_tool`` call whose ``tool_name`` is that catalog key.
-  - A later speedread tool counts as soon as its name starts with
-    ``speedread-`` or ``speedread__``.
+  - Antigravity CLI names MCP tools ``mcp_<plugin>_speedread_<leaf>`` (or
+    inside ``call_mcp_tool`` with ``ServerName`` and ``ToolName``).
+  - Only ``read``, ``search``, and ``map`` count toward adoption. Other
+    speedread leaves (such as ``trace`` or ``context``) are classified as
+    ``other`` and recorded separately in ``other_speedread_calls`` and
+    ``other_speedread_tools``.
 
-A trial **used speedread** when any code-reading or other step's effective
-tool is a speedread tool. ``search_tool`` (discovering the catalog) does not
-count. A failed or denied call still counts: the model asked for the tool.
+A trial **used speedread** when any step's effective tool is a counted
+speedread tool (``read``, ``search``, or ``map``). ``search_tool``
+(discovering the catalog) does not count. A failed or denied call still
+counts: the model asked for the tool.
 
 Step-level shares are over **code-reading steps** only. One tool call is one
 step. Classes:
 
-  speedread   a speedread tool (including via ``use_tool``)
+  speedread   a counted speedread tool (``read`` / ``search`` / ``map``,
+              including via ``use_tool`` or ``call_mcp_tool``)
   native      built-in file readers: Copilot ``view`` / ``grep`` / ``glob`` /
-              ``rg``, Grok ``read_file`` / ``grep`` / ``list_dir`` / ``glob``
+              ``rg``, Grok ``read_file`` / ``grep`` / ``list_dir`` / ``glob``,
+              Antigravity ``read_file``
   shell       a shell step whose command is a reader (see below)
   other       not a code-reading step
 
@@ -63,7 +70,6 @@ NATIVE_READ = {
     "read_file", "list_dir", "glob_file_search",
 }
 
-# Grok 1.0.92's live shell id is run_terminal_command (Bash maps to that name).
 # Antigravity's shell tool is run_command (arg CommandLine).
 SHELL_TOOLS = {"bash", "shell", "run_terminal_command", "run_terminal_cmd", "run_command"}
 
@@ -116,7 +122,7 @@ def speedread_leaf(name):
     return None
 
 
-def is_speedread_name(name):
+def is_counted_speedread_tool(name):
     return speedread_leaf(name) in _COUNTED_LEAVES
 
 
@@ -246,7 +252,7 @@ def classify_shell(command):
 def classify_call(tool, args=None):
     """Return ``speedread``, ``native``, ``shell``, or ``other``."""
     name, args = _unwrap_tool_wrapper(tool, args or {})
-    if is_speedread_name(name):
+    if is_counted_speedread_tool(name):
         return "speedread"
     if name in NATIVE_READ:
         return "native"

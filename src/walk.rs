@@ -128,6 +128,12 @@ pub struct Mentions {
     pub code_only: bool,
 }
 
+enum Admit {
+    All,
+    Partial(usize),
+    Stop,
+}
+
 impl Limits {
     /// `max_entries` per walk and `deadline` per request; 0 / `None` disable.
     pub fn new(max_entries: u64, deadline: Option<Duration>) -> Limits {
@@ -251,17 +257,26 @@ impl Limits {
         false
     }
 
-    /// May a walk that has delivered `seen` entries deliver `n` more?
-    fn admit(&self, seen: u64, n: u64) -> bool {
+    fn admit(&self, seen: &AtomicU64, n: usize) -> Admit {
         if self.expired() {
-            return false;
+            return Admit::Stop;
         }
-        if self.max_entries > 0 && seen + n > self.max_entries {
+        if self.max_entries == 0 {
+            self.examined.fetch_add(n as u64, Ordering::Relaxed);
+            return Admit::All;
+        }
+        let prev = seen.fetch_add(n as u64, Ordering::Relaxed);
+        if prev.saturating_add(n as u64) <= self.max_entries {
+            self.examined.fetch_add(n as u64, Ordering::Relaxed);
+            return Admit::All;
+        }
+        let take = self.max_entries.saturating_sub(prev) as usize;
+        if take == 0 {
             self.mark(Stop::Entries);
-            return false;
+            return Admit::Stop;
         }
-        self.examined.fetch_add(n, Ordering::Relaxed);
-        true
+        self.examined.fetch_add(take as u64, Ordering::Relaxed);
+        Admit::Partial(take)
     }
 
     /// Record that a text search stopped in `path` at a line too long to
@@ -387,15 +402,32 @@ where
     }
     // Entries this walk has delivered (the entry limit is per walk).
     let seen = AtomicU64::new(0);
-    let f = |batch: Vec<Entry>| {
-        let n = batch.len() as u64;
-        if let Some(l) = limits
-            && !l.admit(seen.fetch_add(n, Ordering::Relaxed), n)
-        {
+    let f = |mut batch: Vec<Entry>| {
+        if batch.is_empty() {
+            return true;
+        }
+        let mut hit_limit = false;
+        if let Some(l) = limits {
+            match l.admit(&seen, batch.len()) {
+                Admit::All => {}
+                Admit::Partial(take) => {
+                    batch.truncate(take);
+                    hit_limit = true;
+                }
+                Admit::Stop => return false,
+            }
+        }
+        STATS
+            .entries
+            .fetch_add(batch.len() as u64, Ordering::Relaxed);
+        let cont = f(batch);
+        if hit_limit {
+            if cont && let Some(l) = limits {
+                l.mark(Stop::Entries);
+            }
             return false;
         }
-        STATS.entries.fetch_add(n, Ordering::Relaxed);
-        f(batch)
+        cont
     };
     #[cfg(target_os = "macos")]
     if !use_portable() {
@@ -1027,6 +1059,61 @@ mod tests {
         };
         let (files, _) = list_files(&root, &opts, 1000).unwrap();
         assert_eq!(files.len(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn entry_limit_admits_partial_directory_batches() {
+        let dir = std::env::temp_dir().join(format!("speedread-walk-limit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("small")).unwrap();
+        fs::create_dir_all(dir.join("big")).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            fs::write(dir.join("small").join(name), "small\n").unwrap();
+        }
+        for i in 0..20 {
+            fs::write(dir.join("big").join(format!("f{i:02}.txt")), "big\n").unwrap();
+        }
+        let root = dir.canonicalize().unwrap();
+        let walk_with = |path: &Path, max_entries: u64, caller_limit: usize| {
+            let limits = Arc::new(Limits::new(max_entries, None));
+            let opts = WalkOpts {
+                limits: Some(limits.clone()),
+                ..Default::default()
+            };
+            let (files, truncated) = list_files(path, &opts, caller_limit).unwrap();
+            (files, truncated, limits)
+        };
+
+        let (files, truncated, limits) = walk_with(&root.join("big"), 10, 1000);
+        assert_eq!(files.len(), 10);
+        assert!(!truncated);
+        assert_eq!(limits.examined(), 10);
+        assert_eq!(limits.stopped(), Some(Stop::Entries));
+
+        let (files, truncated, limits) = walk_with(&root, 10, 1000);
+        assert_eq!(files.len(), 10);
+        assert!(!truncated);
+        assert_eq!(limits.examined(), 10);
+        assert_eq!(limits.stopped(), Some(Stop::Entries));
+
+        let (files, truncated, limits) = walk_with(&root.join("big"), 20, 1000);
+        assert_eq!(files.len(), 20);
+        assert!(!truncated);
+        assert_eq!(limits.examined(), 20);
+        assert_eq!(limits.stopped(), None);
+
+        let (files, truncated, limits) = walk_with(&root, 21, 1000);
+        assert_eq!(files.len(), 21);
+        assert!(!truncated);
+        assert_eq!(limits.examined(), 21);
+        assert_eq!(limits.stopped(), Some(Stop::Entries));
+
+        let (files, truncated, limits) = walk_with(&root.join("big"), 10, 5);
+        assert_eq!(files.len(), 5);
+        assert!(truncated);
+        assert_eq!(limits.stopped(), None);
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -26,10 +26,13 @@ class AntigravityAdoptionTests(unittest.TestCase):
         for leaf in ("read", "search", "map"):
             name = f"mcp_speedread-netbrah_speedread_{leaf}"
             self.assertEqual(adoption.speedread_leaf(name), leaf)
+            self.assertTrue(adoption.is_counted_speedread_tool(name))
             self.assertEqual(self.kind(name), "speedread")
         self.assertEqual(adoption.speedread_leaf("mcp_custom-plugin_speedread_read"), "read")
+        self.assertTrue(adoption.is_counted_speedread_tool("mcp_custom-plugin_speedread_read"))
         self.assertEqual(self.kind("mcp_custom-plugin_speedread_search"), "speedread")
         self.assertEqual(adoption.speedread_leaf("mcp_speedread-netbrah_speedread_trace"), "trace")
+        self.assertFalse(adoption.is_counted_speedread_tool("mcp_speedread-netbrah_speedread_trace"))
         self.assertEqual(self.kind("mcp_speedread-netbrah_speedread_trace"), "other")
 
     def test_call_mcp_tool_unwrapping(self):
