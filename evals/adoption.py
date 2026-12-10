@@ -50,8 +50,13 @@ import re
 import sys
 from pathlib import Path
 
-# Copilot prefixes the MCP server name with one hyphen. Grok uses two underscores.
-_SPEEDREAD_PREFIXES = ("speedread-", "speedread__")
+_SPEEDREAD_PREFIXES = (
+    "mcp_speedread-netbrah_speedread_",
+    "mcp__speedread__",
+    "mcp_speedread_",
+    "speedread__",
+    "speedread-",
+)
 
 NATIVE_READ = {
     "view", "grep", "glob", "rg",
@@ -59,11 +64,12 @@ NATIVE_READ = {
 }
 
 # Grok 1.0.92's live shell id is run_terminal_command (Bash maps to that name).
-SHELL_TOOLS = {"bash", "shell", "run_terminal_command", "run_terminal_cmd"}
+# Antigravity's shell tool is run_command (arg CommandLine).
+SHELL_TOOLS = {"bash", "shell", "run_terminal_command", "run_terminal_cmd", "run_command"}
 
 EDIT_TOOLS = {
     "edit", "create", "str_replace_editor", "write", "apply_patch", "str_replace",
-    "search_replace",
+    "search_replace", "edit_file", "write_file",
 }
 
 # First token of a shell segment, after env assignments and sudo.
@@ -86,13 +92,14 @@ _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
 def effective_name(tool, args=None):
-    name, _ = _unwrap_use_tool(tool, args or {})
+    name, _ = _unwrap_tool_wrapper(tool, args or {})
     return name
 
 
 # Only these three count as adoption. trace is leaving; context (PR #6) did not land.
 # Any other speedread leaf is recorded, not counted.
 _COUNTED_LEAVES = {"read", "search", "map"}
+_MCP_PLUGIN_SPEEDREAD_RE = re.compile(r"^mcp_.+_speedread_(.+)$")
 
 
 def speedread_leaf(name):
@@ -100,9 +107,12 @@ def speedread_leaf(name):
     if not name or not isinstance(name, str):
         return None
     n = name.strip()
-    for prefix in ("mcp__speedread__", "mcp_speedread_", "speedread__", "speedread-"):
+    for prefix in _SPEEDREAD_PREFIXES:
         if n.startswith(prefix):
             return n[len(prefix):]
+    m = _MCP_PLUGIN_SPEEDREAD_RE.match(n)
+    if m:
+        return m.group(1)
     return None
 
 
@@ -110,28 +120,52 @@ def is_speedread_name(name):
     return speedread_leaf(name) in _COUNTED_LEAVES
 
 
-def _unwrap_use_tool(tool, args):
-    """Grok calls MCP tools through use_tool(tool_name=server__tool, tool_input=…)."""
-    if tool != "use_tool" or not isinstance(args, dict):
-        return tool, args or {}
-    inner = args.get("tool_name") or args.get("toolName") or args.get("name")
-    if not inner or not isinstance(inner, str):
-        return tool, args
-    payload = args.get("tool_input") or args.get("toolInput") or {}
+def _parse_args_dict(payload):
     if isinstance(payload, str):
         try:
             payload = json.loads(payload)
         except json.JSONDecodeError:
             payload = {"_raw": payload}
     if not isinstance(payload, dict):
-        payload = {}
-    return inner, payload
+        return {}
+    return payload
+
+
+def _unwrap_tool_wrapper(tool, args):
+    if not isinstance(args, dict):
+        return tool, args or {}
+    if tool == "use_tool":
+        inner = args.get("tool_name") or args.get("toolName") or args.get("name")
+        if not inner or not isinstance(inner, str):
+            return tool, args
+        payload = _parse_args_dict(args.get("tool_input") or args.get("toolInput") or {})
+        return inner, payload
+    if tool == "call_mcp_tool":
+        inner = args.get("ToolName") or args.get("toolName") or args.get("tool_name") or args.get("name")
+        if not inner or not isinstance(inner, str):
+            return tool, args
+        server = args.get("ServerName") or args.get("serverName") or args.get("server_name") or ""
+        payload = _parse_args_dict(
+            args["Arguments"] if "Arguments" in args else args.get("arguments")
+        )
+        if isinstance(server, str) and server.strip():
+            srv = server.strip()
+            if not (inner.startswith(f"mcp_{srv}_") or speedread_leaf(inner) is not None):
+                inner = f"mcp_{srv}_{inner}"
+        return inner, payload
+    return tool, args
 
 
 def shell_command(args):
     if not isinstance(args, dict):
         return ""
-    cmd = args.get("command") or args.get("cmd") or args.get("cmd_line") or ""
+    cmd = (
+        args.get("command")
+        or args.get("cmd")
+        or args.get("cmd_line")
+        or args.get("CommandLine")
+        or ""
+    )
     return cmd if isinstance(cmd, str) else ""
 
 
@@ -211,7 +245,7 @@ def classify_shell(command):
 
 def classify_call(tool, args=None):
     """Return ``speedread``, ``native``, ``shell``, or ``other``."""
-    name, args = _unwrap_use_tool(tool, args or {})
+    name, args = _unwrap_tool_wrapper(tool, args or {})
     if is_speedread_name(name):
         return "speedread"
     if name in NATIVE_READ:
@@ -234,7 +268,7 @@ def summarize_calls(calls):
         tool = c.get("tool")
         kind = classify_call(tool, c.get("args") or {})
         counts[kind] += 1
-        name, _ = _unwrap_use_tool(tool, c.get("args") or {})
+        name, _ = _unwrap_tool_wrapper(tool, c.get("args") or {})
         tools.append(name)
         leaf = speedread_leaf(name)
         if leaf and leaf not in _COUNTED_LEAVES:
@@ -285,6 +319,8 @@ def check_transcript(path, record):
     text = Path(path).read_text()
     calls = calls_from_copilot(text)
     if calls is None:
+        calls = calls_from_agy(text)
+    if calls is None:
         calls = calls_from_grok_file(text)
     got = summarize_calls(calls)
     bad = []
@@ -312,6 +348,50 @@ def calls_from_copilot(text):
             saw = True
             c = pending.pop(d.get("toolCallId"), {"tool": "?", "args": {}})
             calls.append(c)
+    return calls if saw else None
+
+
+def calls_from_agy(text):
+    """Antigravity ``--output-format stream-json`` NDJSON tool events, or None."""
+    calls, by_id, saw = [], {}, False
+    in_flight = {"PENDING", "RUNNING", "IN_PROGRESS", "WAITING"}
+    for line in text.splitlines():
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(e, dict):
+            continue
+        ev = e.get("event")
+        if ev == "result":
+            saw = True
+            continue
+        if ev != "step_update":
+            continue
+        saw = True
+        su = e.get("step_update") or {}
+        info = su.get("tool_info") or {}
+        if su.get("step_type") != "tool" and not (info.get("name") or su.get("tool_name")):
+            continue
+        state = str(su.get("state") or "").upper()
+        if state in in_flight:
+            continue
+        tool = info.get("name") or su.get("tool_name") or "?"
+        params = info.get("parameters") if "parameters" in info else su.get("parameters")
+        call = {"tool": tool, "args": _parse_args_dict(params)}
+        step_id = (
+            su.get("step_index")
+            if su.get("step_index") is not None
+            else (su.get("step_id") or su.get("id") or info.get("tool_call_id") or info.get("call_id"))
+        )
+        if step_id is not None:
+            if step_id in by_id:
+                calls[by_id[step_id]] = call
+            else:
+                by_id[step_id] = len(calls)
+                calls.append(call)
+        else:
+            calls.append(call)
     return calls if saw else None
 
 
