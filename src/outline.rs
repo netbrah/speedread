@@ -1912,7 +1912,9 @@ impl<'a> Extractor<'a> {
         };
         let is_test = d.kind == Kind::Test || parent_test;
         let container_sig = match d.last.kind() {
-            "class_declaration" | "abstract_class_declaration" | "interface_declaration" => {
+            "class_declaration" | "abstract_class_declaration" | "interface_declaration"
+                if has_child_kind(d.last, &["class_heritage", "extends_type_clause"]) =>
+            {
                 let start = first_child_byte_skipping(d.last, &["decorator"])
                     .unwrap_or_else(|| d.last.start_byte());
                 self.header_sig(start, d.body, d.last.end_byte())
@@ -2023,7 +2025,7 @@ impl<'a> Extractor<'a> {
                 cur = prev;
                 continue;
             }
-            if is_comment_kind(k) && self.is_standalone_line_start(prev) {
+            if is_comment_kind(k) {
                 cur = prev;
                 continue;
             }
@@ -2099,6 +2101,7 @@ impl<'a> Extractor<'a> {
             Emit(usize, usize, SpanKind),
         }
 
+        let mut cursor = root.walk();
         let mut stack: Vec<SpanWork<'_>> = vec![SpanWork::Visit(root)];
         let mut kids: Vec<Node<'_>> = Vec::new();
         let mut holes: Vec<Node<'_>> = Vec::new();
@@ -2114,13 +2117,16 @@ impl<'a> Extractor<'a> {
                         continue;
                     }
                     if let Some(imp_kind) = self.import_or_reexport_kind(node) {
-                        self.handle_import_node(node, imp_kind);
+                        self.handle_import_node(node, imp_kind, &mut cursor);
                         continue;
                     }
                     if is_span_string_kind(self.lang, k) {
+                        if node.named_child_count() == 0 {
+                            self.push_span(node.start_byte(), node.end_byte(), SpanKind::String);
+                            continue;
+                        }
                         holes.clear();
-                        let mut c = node.walk();
-                        for ch in node.named_children(&mut c) {
+                        for ch in node.named_children(&mut cursor) {
                             if is_string_hole_kind(ch.kind()) {
                                 holes.push(ch);
                             }
@@ -2150,12 +2156,14 @@ impl<'a> Extractor<'a> {
                         }
                         continue;
                     }
+                    if node.named_child_count() == 0 {
+                        continue;
+                    }
                     if self.lang == LangId::Python && is_python_docstring_container(node) {
-                        self.record_python_elidable_docstring(node);
+                        self.record_python_elidable_docstring(node, &mut cursor);
                     }
                     kids.clear();
-                    let mut c = node.walk();
-                    kids.extend(node.named_children(&mut c));
+                    kids.extend(node.named_children(&mut cursor));
                     for &ch in kids.iter().rev() {
                         stack.push(SpanWork::Visit(ch));
                     }
@@ -2192,7 +2200,12 @@ impl<'a> Extractor<'a> {
         }
     }
 
-    fn handle_import_node(&mut self, node: Node<'_>, imp_kind: SpanKind) {
+    fn handle_import_node<'t>(
+        &mut self,
+        node: Node<'t>,
+        imp_kind: SpanKind,
+        cursor: &mut tree_sitter::TreeCursor<'t>,
+    ) {
         let mut comments: Vec<Node<'_>> = Vec::new();
         let mut scan: Vec<Node<'_>> = vec![node];
         let mut tmp: Vec<Node<'_>> = Vec::new();
@@ -2201,9 +2214,11 @@ impl<'a> Extractor<'a> {
                 comments.push(cur);
                 continue;
             }
+            if cur.named_child_count() == 0 {
+                continue;
+            }
             tmp.clear();
-            let mut c = cur.walk();
-            tmp.extend(cur.named_children(&mut c));
+            tmp.extend(cur.named_children(cursor));
             for &ch in tmp.iter().rev() {
                 scan.push(ch);
             }
@@ -2270,11 +2285,14 @@ impl<'a> Extractor<'a> {
         }
     }
 
-    fn record_python_elidable_docstring(&mut self, container: Node<'_>) {
-        let mut cursor = container.walk();
+    fn record_python_elidable_docstring<'t>(
+        &mut self,
+        container: Node<'t>,
+        cursor: &mut tree_sitter::TreeCursor<'t>,
+    ) {
         let mut first_stmt: Option<Node<'_>> = None;
         let mut non_comment_count = 0usize;
-        for ch in container.named_children(&mut cursor) {
+        for ch in container.named_children(cursor) {
             if ch.kind() == "comment" {
                 continue;
             }
@@ -2299,11 +2317,11 @@ impl<'a> Extractor<'a> {
     }
 
     fn push_span(&mut self, start: usize, end: usize, kind: SpanKind) {
+        let start = u32::try_from(start).unwrap_or(u32::MAX);
+        let end = u32::try_from(end).unwrap_or(u32::MAX);
         if start >= end {
             return;
         }
-        let start = u32::try_from(start).unwrap_or(u32::MAX);
-        let end = u32::try_from(end).unwrap_or(u32::MAX);
         if let Some(last) = self.spans.last()
             && start < last.end
         {
@@ -2884,13 +2902,20 @@ fn is_directive_comment(lang: LangId, raw: &str) -> bool {
         }
         _ => {
             t.contains("SAFETY:")
-                || t.contains("nolint")
+                || contains_ascii_ci(t, b"nolint")
                 || t.contains("clang-format")
                 || t.contains("rubocop:")
                 || t.contains("shellcheck ")
                 || t.contains("pragma:")
         }
     }
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
 fn is_non_elidable_doc_comment(lang: LangId, raw: &str) -> bool {
@@ -2909,6 +2934,7 @@ fn has_python_directive(raw: &str) -> bool {
         || has_directive_token(&lower, "pragma:")
         || has_directive_token(&lower, "pylint:")
         || has_directive_token(&lower, "pyright:")
+        || has_directive_token(&lower, "mypy:")
         || has_directive_token(&lower, "fmt:")
         || has_directive_token(&lower, "isort:")
 }

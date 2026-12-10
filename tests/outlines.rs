@@ -1147,3 +1147,111 @@ fn heap_bytes_accounts_for_metadata_fields() {
     o.elide_comments.push((0, 3));
     assert!(o.heap_bytes() > base + 100);
 }
+
+#[test]
+fn trailing_comments_on_attrs_and_decorators_preserved() {
+    let rust_src = r#"#[test]
+#[ignore] // slow network test
+fn slow() {}
+
+#[cfg(test)] // unit tests
+mod tests {
+    fn helper() {}
+}
+
+#[macro_export] // crate root
+macro_rules! exported_mac {
+    () => {};
+}
+"#;
+    let ro = outline_of(LangId::Rust, rust_src);
+    let slow = sym(&ro, "slow");
+    assert_eq!(slow.attrs, vec!["test", "ignore"]);
+    assert!(slow.is_test);
+    assert_eq!(sym(&ro, "tests").attrs, vec!["cfg(test)"]);
+    assert!(sym(&ro, "tests").is_test);
+    assert!(sym(&ro, "tests.helper").is_test);
+    let mac = sym(&ro, "exported_mac");
+    assert_eq!(mac.attrs, vec!["macro_export"]);
+    assert_eq!(mac.visibility, Visibility::Public);
+
+    let ts_src = r#"class Api {
+  @Auth()
+  @Get("/h") // probe
+  health() {}
+}
+"#;
+    let to = outline_of(LangId::TypeScript, ts_src);
+    assert_eq!(sym(&to, "Api.health").attrs, vec!["Auth()", "Get(\"/h\")"]);
+}
+
+#[test]
+fn ts_and_js_container_sig_requires_heritage() {
+    let ts_src = r#"export class Plain {}
+export interface PlainIface {
+  id: string;
+}
+export abstract class PlainAbstract {}
+export class ImplOnly implements Runnable {}
+export class Sub extends Base {}
+export interface SubIface extends PlainIface {}
+"#;
+    let to = outline_of(LangId::TypeScript, ts_src);
+    assert_eq!(sym(&to, "Plain").container_sig, None);
+    assert_eq!(sym(&to, "PlainIface").container_sig, None);
+    assert_eq!(sym(&to, "PlainAbstract").container_sig, None);
+    assert_eq!(
+        sym(&to, "ImplOnly").container_sig.as_deref(),
+        Some("class ImplOnly implements Runnable")
+    );
+    assert_eq!(
+        sym(&to, "Sub").container_sig.as_deref(),
+        Some("class Sub extends Base")
+    );
+    assert_eq!(
+        sym(&to, "SubIface").container_sig.as_deref(),
+        Some("interface SubIface extends PlainIface")
+    );
+
+    let js_src = "class JsPlain {}\nclass JsSub extends Base {}\n";
+    let jo = outline_of(LangId::JavaScript, js_src);
+    assert_eq!(sym(&jo, "JsPlain").container_sig, None);
+    assert_eq!(
+        sym(&jo, "JsSub").container_sig.as_deref(),
+        Some("class JsSub extends Base")
+    );
+}
+
+#[test]
+fn mypy_and_case_insensitive_nolint_directives() {
+    let py_src = "# mypy: ignore-errors\n# plain python prose\ndef f():\n    return 1\n";
+    let po = outline_of(LangId::Python, py_src);
+    assert_eq!(
+        po.span_kind_at(offset_of(py_src, "mypy:")),
+        Some(SpanKind::DirectiveComment)
+    );
+    assert_eq!(
+        po.span_kind_at(offset_of(py_src, "plain python prose")),
+        Some(SpanKind::Comment)
+    );
+    assert!(!elided_contains_line(&po.elide_comments, 0));
+    assert!(elided_contains_line(&po.elide_comments, 1));
+
+    let cpp_src = "// NOLINT\n// NOLINTNEXTLINE(modernize-use-auto)\n// regular cpp comment\nint main() { return 0; }\n";
+    let co = outline_of(LangId::Cpp, cpp_src);
+    assert_eq!(
+        co.span_kind_at(offset_of(cpp_src, "NOLINT")),
+        Some(SpanKind::DirectiveComment)
+    );
+    assert_eq!(
+        co.span_kind_at(offset_of(cpp_src, "NOLINTNEXTLINE")),
+        Some(SpanKind::DirectiveComment)
+    );
+    assert_eq!(
+        co.span_kind_at(offset_of(cpp_src, "regular cpp comment")),
+        Some(SpanKind::Comment)
+    );
+    assert!(!elided_contains_line(&co.elide_comments, 0));
+    assert!(!elided_contains_line(&co.elide_comments, 1));
+    assert!(elided_contains_line(&co.elide_comments, 2));
+}
