@@ -225,6 +225,7 @@ fn json(src: &[u8]) -> Vec<Symbol> {
         object: bool,
         expecting_key: bool,
         awaiting_value: bool,
+        is_root_array: bool,
         member: Option<usize>,
         owner_sym: Option<usize>,
         member_value_line: u32,
@@ -256,22 +257,23 @@ fn json(src: &[u8]) -> Vec<Symbol> {
             }
         }
     };
-    let set_json_shape = |syms: &mut Vec<Symbol>, idx: usize, shape: String| {
-        if syms[idx].name == "[]" && syms[idx].parent.is_none() && syms[idx].depth == 0 {
-            syms[idx].label = shape.clone();
-        } else {
-            let key_disp = clip(&syms[idx].name, 80);
-            syms[idx].label = clip(&format!("\"{key_disp}\": {shape}"), 120);
-        }
-        syms[idx].value_shape = Some(shape);
-    };
+    let set_json_shape =
+        |syms: &mut Vec<Symbol>, idx: usize, is_root_array: bool, shape: String| {
+            if is_root_array {
+                syms[idx].label = shape.clone();
+            } else {
+                let key_disp = clip(&syms[idx].name, 80);
+                syms[idx].label = clip(&format!("\"{key_disp}\": {shape}"), 120);
+            }
+            syms[idx].value_shape = Some(shape);
+        };
     let record_scalar = |syms: &mut Vec<Symbol>, stack: &mut [Frame], shape: &str| {
         if let Some(top) = stack.last_mut() {
             if top.object {
                 if top.awaiting_value {
                     top.awaiting_value = false;
                     if let Some(m) = top.member {
-                        set_json_shape(syms, m, shape.to_string());
+                        set_json_shape(syms, m, false, shape.to_string());
                     }
                 }
             } else if !top.in_elem {
@@ -311,6 +313,9 @@ fn json(src: &[u8]) -> Vec<Symbol> {
                 while i < n && src[i] != q {
                     if src[i] == b'\\' {
                         i += 1;
+                        if i < n && src[i] == b'\n' {
+                            line += 1;
+                        }
                     } else if src[i] == b'\n' {
                         line += 1;
                     }
@@ -380,6 +385,7 @@ fn json(src: &[u8]) -> Vec<Symbol> {
                 let is_obj = c == b'{';
                 let mut record_keys_for_parent_array = false;
                 let mut owner_sym = None;
+                let mut is_root_array = false;
                 if let Some(top) = stack.last_mut() {
                     if top.object {
                         if top.awaiting_value {
@@ -397,7 +403,7 @@ fn json(src: &[u8]) -> Vec<Symbol> {
                             top.all_elem_objects = false;
                         }
                     }
-                } else if !is_obj {
+                } else if !is_obj && syms.len() < MAX_JSON_SYMBOLS {
                     syms.push(Symbol {
                         kind: Kind::Key,
                         label: "array".to_string(),
@@ -416,11 +422,13 @@ fn json(src: &[u8]) -> Vec<Symbol> {
                         value_shape: None,
                     });
                     owner_sym = Some(syms.len() - 1);
+                    is_root_array = true;
                 }
                 stack.push(Frame {
                     object: is_obj,
                     expecting_key: is_obj,
                     awaiting_value: false,
+                    is_root_array,
                     member: None,
                     owner_sym,
                     member_value_line: line,
@@ -438,10 +446,7 @@ fn json(src: &[u8]) -> Vec<Symbol> {
                 if let Some(mut f) = stack.pop() {
                     close_member(&mut syms, &mut f, last_sig);
                     if let Some(owner) = f.owner_sym {
-                        if syms[owner].name == "[]"
-                            && syms[owner].parent.is_none()
-                            && syms[owner].depth == 0
-                        {
+                        if f.is_root_array {
                             syms[owner].end = line.max(syms[owner].start);
                         }
                         let shape = if f.object {
@@ -455,7 +460,7 @@ fn json(src: &[u8]) -> Vec<Symbol> {
                         } else {
                             format!("array[{}]", f.count)
                         };
-                        set_json_shape(&mut syms, owner, shape);
+                        set_json_shape(&mut syms, owner, f.is_root_array, shape);
                     }
                 }
                 last_sig = line;
@@ -581,12 +586,50 @@ fn is_yaml_float(s: &str) -> bool {
     s.replace('_', "").parse::<f64>().is_ok()
 }
 
+fn strip_yaml_prefix_props(rest: &str) -> &str {
+    let mut v = strip_unquoted_hash_comment(rest).trim();
+    while v.starts_with('&') || v.starts_with('!') {
+        match v.find(|c: char| c.is_ascii_whitespace()) {
+            Some(pos) => v = v[pos..].trim_start(),
+            None => return "",
+        }
+    }
+    v
+}
+
+fn update_yaml_flow_depth(s: &str, depth: &mut usize) {
+    let b = strip_unquoted_hash_comment(s).as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match quote {
+            Some(q) => {
+                if q == b'"' && c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                b'"' | b'\'' => quote = Some(c),
+                b'[' | b'{' => *depth += 1,
+                b']' | b'}' => *depth = depth.saturating_sub(1),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+}
+
 fn count_flow_items(s: &str, open: u8, close: u8) -> usize {
     let b = s.as_bytes();
-    if b.len() < 2 || b[0] != open || b[b.len() - 1] != close {
+    if b.is_empty() || b[0] != open {
         return 0;
     }
-    let inner = &b[1..b.len() - 1];
+    let inner = &b[1..];
     let mut depth = 0usize;
     let mut quote: Option<u8> = None;
     let mut count = 0usize;
@@ -613,6 +656,7 @@ fn count_flow_items(s: &str, open: u8, close: u8) -> usize {
                     depth += 1;
                     has_token = true;
                 }
+                c if c == close && depth == 0 => break,
                 b']' | b'}' => {
                     depth = depth.saturating_sub(1);
                 }
@@ -636,31 +680,62 @@ fn count_flow_items(s: &str, open: u8, close: u8) -> usize {
     count
 }
 
+fn collect_yaml_flow_span(
+    first_val: &str,
+    start: usize,
+    end: usize,
+    src: &[u8],
+    lines: &[u32],
+) -> String {
+    let mut joined = String::from(first_val);
+    for row in (start + 1)..=end {
+        let l = line(src, lines, row);
+        let s = String::from_utf8_lossy(l);
+        let part = strip_unquoted_hash_comment(&s).trim();
+        if !part.is_empty() {
+            joined.push(' ');
+            joined.push_str(part);
+        }
+    }
+    joined
+}
+
 fn is_yaml_seq_line(t: &[u8]) -> bool {
     t == b"-" || t.starts_with(b"- ") || t.starts_with(b"-\t")
 }
 
-fn infer_yaml_inline(key: &str, rest: &str) -> Option<(String, String)> {
-    let mut v = strip_unquoted_hash_comment(rest).trim();
-    while v.starts_with('&') || v.starts_with('!') {
-        match v.find(|c: char| c.is_ascii_whitespace()) {
-            Some(pos) => v = v[pos..].trim_start(),
-            None => return None,
-        }
-    }
+fn infer_yaml_inline(
+    key: &str,
+    rest: &str,
+    start: usize,
+    end: usize,
+    src: &[u8],
+    lines: &[u32],
+) -> Option<(String, String)> {
+    let v = strip_yaml_prefix_props(rest);
     if v.is_empty() {
         return None;
     }
     if v.starts_with('|') || v.starts_with('>') {
         return Some(("str".to_string(), format!("{key}: str")));
     }
-    if v.starts_with('[') && v.ends_with(']') {
-        let n = count_flow_items(v, b'[', b']');
+    if v.starts_with('[') {
+        let n = if v.ends_with(']') {
+            count_flow_items(v, b'[', b']')
+        } else {
+            let joined = collect_yaml_flow_span(v, start, end, src, lines);
+            count_flow_items(&joined, b'[', b']')
+        };
         let shape = format!("list[{n}]");
         return Some((shape.clone(), format!("{key}: {shape}")));
     }
-    if v.starts_with('{') && v.ends_with('}') {
-        let n = count_flow_items(v, b'{', b'}');
+    if v.starts_with('{') {
+        let n = if v.ends_with('}') {
+            count_flow_items(v, b'{', b'}')
+        } else {
+            let joined = collect_yaml_flow_span(v, start, end, src, lines);
+            count_flow_items(&joined, b'{', b'}')
+        };
         let shape = format!("map({})", count_keys(n));
         return Some((shape.clone(), format!("{key}: {shape}")));
     }
@@ -763,8 +838,8 @@ fn infer_yaml_block(
             let rest_t = t.strip_prefix(b"- ").unwrap_or(t);
             if let Some(colon) = find_yaml_colon(rest_t) {
                 let r = String::from_utf8_lossy(&rest_t[colon + 1..]);
-                let r = r.trim();
-                if r.starts_with('|') || r.starts_with('>') {
+                let rv = strip_yaml_prefix_props(&r);
+                if rv.starts_with('|') || rv.starts_with('>') {
                     block_scalar = Some(ind);
                 }
             }
@@ -796,8 +871,8 @@ fn infer_yaml_block(
             {
                 count += 1;
                 let r = String::from_utf8_lossy(&t[colon + 1..]);
-                let r = r.trim();
-                if r.starts_with('|') || r.starts_with('>') {
+                let rv = strip_yaml_prefix_props(&r);
+                if rv.starts_with('|') || rv.starts_with('>') {
                     block_scalar = Some(ind);
                 }
             }
@@ -814,6 +889,7 @@ fn yaml(src: &[u8], lines: &[u32]) -> Vec<Symbol> {
     let mut meta: Vec<(usize, String)> = Vec::new();
     let mut indents: Vec<usize> = Vec::new();
     let mut block_scalar_indent: Option<usize> = None;
+    let mut flow_depth: usize = 0;
     let n = lines.len();
     for i in 0..n {
         let l = line(src, lines, i);
@@ -831,6 +907,11 @@ fn yaml(src: &[u8], lines: &[u32]) -> Vec<Symbol> {
         if t.starts_with(b"#") || t.starts_with(b"---") || t.starts_with(b"...") {
             continue;
         }
+        if flow_depth > 0 {
+            let s = String::from_utf8_lossy(t);
+            update_yaml_flow_depth(&s, &mut flow_depth);
+            continue;
+        }
         let (t, ind) = if let Some(rest) = t.strip_prefix(b"- ") {
             (rest, ind + 2)
         } else {
@@ -846,8 +927,11 @@ fn yaml(src: &[u8], lines: &[u32]) -> Vec<Symbol> {
         }
         let rest = String::from_utf8_lossy(&t[colon + 1..]);
         let rest = rest.trim();
-        if rest.starts_with('|') || rest.starts_with('>') {
+        let val_head = strip_yaml_prefix_props(rest);
+        if val_head.starts_with('|') || val_head.starts_with('>') {
             block_scalar_indent = Some(ind);
+        } else if val_head.starts_with('[') || val_head.starts_with('{') {
+            update_yaml_flow_depth(val_head, &mut flow_depth);
         }
         while let Some(&top) = indents.last() {
             if top >= ind {
@@ -887,16 +971,18 @@ fn yaml(src: &[u8], lines: &[u32]) -> Vec<Symbol> {
     let last = n.saturating_sub(1) as u32;
     close_by_level(&mut syms, &levels, src, lines, last);
     for (s, (key_ind, rest)) in syms.iter_mut().zip(meta.iter()) {
-        let (shape, label) = infer_yaml_inline(&s.name, rest).unwrap_or_else(|| {
-            infer_yaml_block(
-                &s.name,
-                *key_ind,
-                s.start as usize,
-                s.end as usize,
-                src,
-                lines,
-            )
-        });
+        let (shape, label) =
+            infer_yaml_inline(&s.name, rest, s.start as usize, s.end as usize, src, lines)
+                .unwrap_or_else(|| {
+                    infer_yaml_block(
+                        &s.name,
+                        *key_ind,
+                        s.start as usize,
+                        s.end as usize,
+                        src,
+                        lines,
+                    )
+                });
         s.value_shape = Some(shape);
         s.label = clip(&label, 120);
     }

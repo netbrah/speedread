@@ -1,7 +1,7 @@
 //! The `read` tool: batched, budgeted, symbol-aware reading.
 //!
-//! Every target becomes an item with a ladder of views (full → skeleton →
-//! outline). Items are degraded largest-first — exploratory whole-file reads
+//! Every target becomes an item with a ladder of views (full → collapsed →
+//! skeleton → outline). Items are degraded largest-first — exploratory whole-file reads
 //! before explicitly requested symbols, never explicit line ranges — until
 //! the batch fits the token budget; anything still too large is cut with an
 //! exact continuation target, never silently.
@@ -25,7 +25,7 @@ use crate::workspace::{self, PathError, Workspace};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
-    /// Full content if it fits the budget, else skeleton, else outline.
+    /// Full content if it fits the budget, else collapsed (for logs/large JSON arrays), skeleton, or outline.
     #[default]
     Auto,
     /// Never collapse; paginate with exact continuation targets.
@@ -265,22 +265,16 @@ impl Doc {
             return;
         };
         let bpt = e.bpt_for(&self.src, numbers);
-        let mut max_bytes = ((target_tokens as f32 * bpt) as usize).saturating_sub(HEADER_EST + 40);
-        let mut res = render_collapsed_kind(kind, &self.src, &self.disp, numbers, max_bytes);
-        for _ in 0..2 {
-            let Some(text) = &res else {
-                break;
-            };
-            let est = e.estimate(text.as_bytes()) + e.tokens(HEADER_EST);
-            if est <= target_tokens || target_tokens == 0 {
-                break;
-            }
-            let cur = text.len().min(max_bytes);
-            max_bytes =
-                ((cur as u128 * target_tokens as u128 / est.max(1) as u128) as usize) * 9 / 10;
-            res = render_collapsed_kind(kind, &self.src, &self.disp, numbers, max_bytes);
-        }
-        self.collapsed = Some(res);
+        let max_bytes = ((target_tokens as f32 * bpt) as usize).saturating_sub(HEADER_EST + 40);
+        self.collapsed = Some(collapse_to_budget(
+            e,
+            kind,
+            &self.src,
+            &self.disp,
+            numbers,
+            max_bytes,
+            target_tokens,
+        ));
     }
 
     fn cost_bytes(&mut self, numbers: bool) -> usize {
@@ -407,7 +401,7 @@ impl Item {
                     .collapsed
                     .as_ref()
                     .and_then(|o| o.as_ref())
-                    .is_some_and(|s| s.len() * 10 < before * 9);
+                    .is_some_and(|s| (HEADER_EST + s.len()) * 10 < before * 9);
                 if ok {
                     return;
                 }
@@ -1393,59 +1387,45 @@ fn render_item(
         Body::Doc(d) => {
             d.render_view(numbers);
             e.remember(&d.src);
-            if d.level() == Level::Collapsed {
-                let est_header_len = d.header().len();
-                let max = limit_bytes.map(|m| m.saturating_sub(est_header_len + 90));
-                let rendered = match (max, d.collapsed.as_ref().and_then(|o| o.as_deref())) {
-                    (Some(m), Some(s)) if s.len() <= m => Some(s.to_string()),
-                    (Some(m), _) => d
-                        .collapse_kind
-                        .and_then(|k| render_collapsed_kind(k, &d.src, &d.disp, numbers, m)),
-                    (None, Some(s)) => Some(s.to_string()),
-                    (None, None) => None,
-                };
-                if let Some(text) = rendered {
-                    let header = d.header();
-                    out.push_str(&header);
-                    out.push('\n');
-                    flags.collapsed = true;
-                    out.push_str(&text);
-                } else if let (Some(m), Some(o)) = (max, &d.outline)
-                    && !o.is_empty()
-                {
-                    if let Some(pos) = d.levels.iter().position(|&l| l == Level::Outline) {
-                        d.level = pos;
+            match d.level() {
+                Level::Collapsed => {
+                    let est_header_len = d.header().len();
+                    let max = limit_bytes.map(|m| m.saturating_sub(est_header_len + 90));
+                    let rendered = match (max, d.collapsed.as_ref().and_then(|o| o.as_deref())) {
+                        (Some(m), Some(s)) if s.len() <= m => Some(s.to_string()),
+                        (Some(m), _) => d.collapse_kind.and_then(|k| {
+                            let tok_cap = it.limit.unwrap_or(0);
+                            collapse_to_budget(e, k, &d.src, &d.disp, numbers, m, tok_cap)
+                        }),
+                        (None, Some(s)) => Some(s.to_string()),
+                        (None, None) => None,
+                    };
+                    if let Some(text) = rendered {
+                        let header = d.header();
+                        out.push_str(&header);
+                        out.push('\n');
+                        flags.collapsed = true;
+                        out.push_str(&text);
+                    } else {
+                        d.level = 0;
+                        let header = d.header();
+                        out.push_str(&header);
+                        out.push('\n');
+                        render_full(d, numbers, max, out, flags);
                     }
+                }
+                Level::Full => {
                     let header = d.header();
                     out.push_str(&header);
                     out.push('\n');
-                    flags.outline = true;
-                    let fitted = render::outline_fit(o, d.a, d.b, m);
-                    let (cut, was_cut) = render::cut_lines(&fitted, m);
-                    out.push_str(cut);
-                    if was_cut {
-                        flags.truncated = true;
-                        out.push_str(&format!(
-                            "⋯ truncated; read narrower ranges such as {}:A-B\n",
-                            d.disp
-                        ));
-                    }
-                } else {
-                    d.level = 0;
-                    let header = d.header();
-                    out.push_str(&header);
-                    out.push('\n');
+                    let max = limit_bytes.map(|m| m.saturating_sub(header.len() + 90));
                     render_full(d, numbers, max, out, flags);
                 }
-                return;
-            }
-            let header = d.header();
-            out.push_str(&header);
-            out.push('\n');
-            let max = limit_bytes.map(|m| m.saturating_sub(header.len() + 90));
-            match d.level() {
-                Level::Full | Level::Collapsed => render_full(d, numbers, max, out, flags),
                 Level::Skeleton | Level::Compact | Level::Outline => {
+                    let header = d.header();
+                    out.push_str(&header);
+                    out.push('\n');
+                    let max = limit_bytes.map(|m| m.saturating_sub(header.len() + 90));
                     let is_sk = matches!(d.level(), Level::Skeleton | Level::Compact);
                     if is_sk {
                         flags.skeleton = true;
@@ -1613,6 +1593,34 @@ fn count_unit(n: usize, singular: &str, plural_word: &str) -> String {
     }
 }
 
+fn collapse_to_budget(
+    e: &Engine,
+    kind: CollapseKind,
+    src: &Source,
+    disp: &str,
+    numbers: bool,
+    mut max_bytes: usize,
+    target_tokens: usize,
+) -> Option<String> {
+    let mut res = render_collapsed_kind(kind, src, disp, numbers, max_bytes);
+    for _ in 0..2 {
+        let Some(text) = &res else {
+            break;
+        };
+        if target_tokens == 0 {
+            break;
+        }
+        let est = e.estimate(text.as_bytes()) + e.tokens(HEADER_EST);
+        if est <= target_tokens {
+            break;
+        }
+        let cur = text.len().min(max_bytes);
+        max_bytes = ((cur as u128 * target_tokens as u128 / est.max(1) as u128) as usize) * 9 / 10;
+        res = render_collapsed_kind(kind, src, disp, numbers, max_bytes);
+    }
+    res
+}
+
 fn render_collapsed_kind(
     kind: CollapseKind,
     src: &Source,
@@ -1752,44 +1760,181 @@ enum LogTier {
     Error,
 }
 
-fn is_negated_kv(line: &[u8], after_word: usize) -> bool {
-    let mut i = after_word;
-    while i < line.len() && (line[i] == b' ' || line[i] == b'\t') {
+fn is_duration_or_number(v: &[u8]) -> bool {
+    if v.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    let n = v.len();
+    let mut segments = 0usize;
+    while i < n {
+        let num_start = i;
+        while i < n && v[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < n && v[i] == b'.' {
+            i += 1;
+            let frac_start = i;
+            while i < n && v[i].is_ascii_digit() {
+                i += 1;
+            }
+            if frac_start == i {
+                return false;
+            }
+        }
+        if i == num_start {
+            return false;
+        }
+        segments += 1;
+        if i == n {
+            return segments == 1;
+        }
+        let unit_start = i;
+        while i < n && (v[i].is_ascii_alphabetic() || v[i] >= 0x80) {
+            i += 1;
+        }
+        let unit = &v[unit_start..i];
+        let mut lbuf = [0u8; 8];
+        if unit.is_empty() || unit.len() > lbuf.len() {
+            return false;
+        }
+        let valid_unit = if unit == "µs".as_bytes() {
+            true
+        } else {
+            for (dst, &src) in lbuf.iter_mut().zip(unit) {
+                *dst = src.to_ascii_lowercase();
+            }
+            matches!(
+                &lbuf[..unit.len()],
+                b"ns"
+                    | b"us"
+                    | b"ms"
+                    | b"s"
+                    | b"sec"
+                    | b"secs"
+                    | b"m"
+                    | b"min"
+                    | b"mins"
+                    | b"h"
+                    | b"hr"
+                    | b"hrs"
+                    | b"d"
+            )
+        };
+        if !valid_unit {
+            return false;
+        }
+    }
+    segments > 0
+}
+
+fn is_negated_kv(line: &[u8], word_start: usize, word_end: usize, word_lower: &[u8]) -> bool {
+    let n = line.len();
+    let mut key_start = word_start;
+    while key_start > 0
+        && (line[key_start - 1].is_ascii_alphanumeric()
+            || matches!(line[key_start - 1], b'_' | b'-'))
+    {
+        key_start -= 1;
+    }
+    let mut key_end = word_end;
+    while key_end < n
+        && (line[key_end].is_ascii_alphanumeric() || matches!(line[key_end], b'_' | b'-'))
+    {
+        key_end += 1;
+    }
+    let key_quoted = key_start > 0
+        && matches!(line[key_start - 1], b'"' | b'\'')
+        && key_end < n
+        && line[key_end] == line[key_start - 1];
+    let mut i = if key_quoted { key_end + 1 } else { key_end };
+    while i < n && (line[i] == b' ' || line[i] == b'\t') {
         i += 1;
     }
-    if i >= line.len() || (line[i] != b'=' && line[i] != b':') {
+    if i >= n || (line[i] != b'=' && line[i] != b':') {
+        return false;
+    }
+    let sep = line[i];
+    let raw_word = &line[word_start..word_end];
+    if sep == b':'
+        && !key_quoted
+        && key_start == word_start
+        && key_end == word_end
+        && (raw_word.iter().all(|b| b.is_ascii_uppercase())
+            || matches!(
+                word_lower,
+                b"panic" | b"panicked" | b"fatal" | b"critical" | b"traceback"
+            ))
+    {
         return false;
     }
     i += 1;
-    while i < line.len() && (line[i] == b' ' || line[i] == b'\t') {
+    while i < n && (line[i] == b' ' || line[i] == b'\t') {
         i += 1;
     }
-    if i >= line.len() {
+    if i >= n {
         return false;
     }
-    if line[i..].starts_with(b"\"\"") || line[i..].starts_with(b"''") {
-        return true;
-    }
-    let rest = &line[i..];
-    if rest.first() == Some(&b'0')
-        && rest
-            .get(1)
-            .is_none_or(|&b| !b.is_ascii_alphanumeric() && b != b'.')
+    let (val, after_val) = if matches!(line[i], b'"' | b'\'') {
+        let q = line[i];
+        let v_start = i + 1;
+        let mut j = v_start;
+        while j < n && line[j] != q {
+            if q == b'"' && line[j] == b'\\' {
+                j += 1;
+            }
+            j += 1;
+        }
+        if j >= n {
+            return false;
+        }
+        (&line[v_start..j], j + 1)
+    } else {
+        let v_start = i;
+        let mut j = v_start;
+        while j < n
+            && !line[j].is_ascii_whitespace()
+            && !matches!(line[j], b',' | b'}' | b']' | b';' | b')')
+        {
+            j += 1;
+        }
+        (&line[v_start..j], j)
+    };
+    if after_val < n
+        && !line[after_val].is_ascii_whitespace()
+        && !matches!(line[after_val], b',' | b'}' | b']' | b';' | b')')
     {
-        return true;
-    }
-    let end = rest
-        .iter()
-        .take_while(|&&b| b.is_ascii_alphanumeric())
-        .count();
-    if end == 0 || end > 8 {
         return false;
     }
-    let mut buf = [0u8; 8];
-    for (dst, &src) in buf.iter_mut().zip(&rest[..end]) {
-        *dst = src.to_ascii_lowercase();
+    if sep == b':' && !key_quoted {
+        let mut next = after_val;
+        while next < n && (line[next] == b' ' || line[next] == b'\t') {
+            next += 1;
+        }
+        if next < n && !matches!(line[next], b',' | b'}' | b']' | b';' | b')') {
+            return false;
+        }
     }
-    matches!(&buf[..end], b"false" | b"null" | b"nil" | b"none" | b"ok")
+    let val = val.trim_ascii();
+    if val.is_empty() || val == b"{}" || val == b"[]" {
+        return true;
+    }
+    if matches!(word_lower, b"timeout" | b"timedout") && is_duration_or_number(val) {
+        return true;
+    }
+    if val.len() <= 8 {
+        let mut vbuf = [0u8; 8];
+        for (dst, &src) in vbuf.iter_mut().zip(val) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if matches!(
+            &vbuf[..val.len()],
+            b"false" | b"null" | b"nil" | b"none" | b"ok" | b"0" | b"0.0"
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 fn classify_log_line(line: &[u8]) -> LogTier {
@@ -1855,10 +2000,10 @@ fn classify_log_line(line: &[u8]) -> LogTier {
                         | b"timeout"
                         | b"timedout"
                 );
-                if is_err && !is_negated_kv(line, i) {
+                if is_err && !is_negated_kv(line, start, i, lw) {
                     return LogTier::Error;
                 }
-                if matches!(lw, b"warn" | b"warning") && !is_negated_kv(line, i) {
+                if matches!(lw, b"warn" | b"warning") && !is_negated_kv(line, start, i, lw) {
                     found_warn = true;
                 }
                 prev_caused = lw == b"caused";
@@ -2181,7 +2326,7 @@ fn scan_json_large_arrays(src: &[u8]) -> Vec<LargeJsonArray> {
     }
     let mut arrays: Vec<LargeJsonArray> = Vec::new();
     let mut containers: Vec<bool> = Vec::new();
-    let mut active: Option<ActiveArray> = None;
+    let mut active: Vec<ActiveArray> = Vec::new();
     let mut line = 0usize;
     let mut i = 0usize;
     let n = src.len();
@@ -2210,7 +2355,7 @@ fn scan_json_large_arrays(src: &[u8]) -> Vec<LargeJsonArray> {
             b'"' | b'\'' => {
                 let start_byte = i;
                 let start_line = line;
-                if let Some(a) = active.as_mut()
+                if let Some(a) = active.last_mut()
                     && containers.len() == a.depth
                     && a.cur_start.is_none()
                 {
@@ -2220,19 +2365,22 @@ fn scan_json_large_arrays(src: &[u8]) -> Vec<LargeJsonArray> {
                 while i < n && src[i] != c {
                     if src[i] == b'\\' {
                         i += 1;
+                        if i < n && src[i] == b'\n' {
+                            line += 1;
+                        }
                     } else if src[i] == b'\n' {
                         line += 1;
                     }
                     i += 1;
                 }
-                if let Some(a) = active.as_mut()
+                if let Some(a) = active.last_mut()
                     && containers.len() == a.depth
                 {
                     a.last_end = ((i + 1).min(n), line);
                 }
             }
             b'{' => {
-                if let Some(a) = active.as_mut()
+                if let Some(a) = active.last_mut()
                     && containers.len() == a.depth
                     && a.cur_start.is_none()
                 {
@@ -2241,9 +2389,19 @@ fn scan_json_large_arrays(src: &[u8]) -> Vec<LargeJsonArray> {
                 containers.push(true);
             }
             b'[' => {
-                if active.is_none() && containers.len() <= 3 {
-                    containers.push(false);
-                    active = Some(ActiveArray {
+                if let Some(a) = active.last_mut()
+                    && containers.len() == a.depth
+                    && a.cur_start.is_none()
+                {
+                    a.cur_start = Some((i, line));
+                }
+                containers.push(false);
+                if containers.len() <= 8
+                    && !active
+                        .iter()
+                        .any(|a| a.elems.len() >= MIN_COLLAPSE_JSON_ITEMS)
+                {
+                    active.push(ActiveArray {
                         depth: containers.len(),
                         open_byte: i,
                         open_line: line,
@@ -2251,55 +2409,48 @@ fn scan_json_large_arrays(src: &[u8]) -> Vec<LargeJsonArray> {
                         cur_start: None,
                         last_end: (i + 1, line),
                     });
-                } else {
-                    if let Some(a) = active.as_mut()
-                        && containers.len() == a.depth
-                        && a.cur_start.is_none()
-                    {
-                        a.cur_start = Some((i, line));
-                    }
-                    containers.push(false);
                 }
             }
             b'}' => {
                 containers.pop();
-                if let Some(a) = active.as_mut()
+                if let Some(a) = active.last_mut()
                     && containers.len() == a.depth
                 {
                     a.last_end = (i + 1, line);
                 }
             }
             b']' => {
-                let closing_active = active.as_ref().is_some_and(|a| containers.len() == a.depth);
+                let closing_active = active.last().is_some_and(|a| containers.len() == a.depth);
                 containers.pop();
-                if closing_active {
-                    if let Some(mut a) = active.take() {
-                        if let Some((bs, ls)) = a.cur_start.take() {
-                            a.elems.push(JsonElemSpan {
-                                byte_start: bs,
-                                byte_end: a.last_end.0.max(bs),
-                                line_start: ls,
-                                line_end: a.last_end.1.max(ls),
-                            });
-                        }
-                        if a.elems.len() >= MIN_COLLAPSE_JSON_ITEMS {
-                            arrays.push(LargeJsonArray {
-                                open_byte: a.open_byte,
-                                close_byte: i,
-                                open_line: a.open_line,
-                                close_line: line,
-                                elems: a.elems,
-                            });
-                        }
+                if closing_active && let Some(mut a) = active.pop() {
+                    if let Some((bs, ls)) = a.cur_start.take() {
+                        a.elems.push(JsonElemSpan {
+                            byte_start: bs,
+                            byte_end: a.last_end.0.max(bs),
+                            line_start: ls,
+                            line_end: a.last_end.1.max(ls),
+                        });
                     }
-                } else if let Some(a) = active.as_mut()
+                    if a.elems.len() >= MIN_COLLAPSE_JSON_ITEMS {
+                        arrays
+                            .retain(|inner| inner.open_byte < a.open_byte || inner.close_byte > i);
+                        arrays.push(LargeJsonArray {
+                            open_byte: a.open_byte,
+                            close_byte: i,
+                            open_line: a.open_line,
+                            close_line: line,
+                            elems: a.elems,
+                        });
+                    }
+                }
+                if let Some(a) = active.last_mut()
                     && containers.len() == a.depth
                 {
                     a.last_end = (i + 1, line);
                 }
             }
             b',' => {
-                if let Some(a) = active.as_mut()
+                if let Some(a) = active.last_mut()
                     && containers.len() == a.depth
                     && let Some((bs, ls)) = a.cur_start.take()
                 {
@@ -2312,7 +2463,7 @@ fn scan_json_large_arrays(src: &[u8]) -> Vec<LargeJsonArray> {
                 }
             }
             b't' | b'f' | b'n' | b'-' | b'+' | b'0'..=b'9' | b'.' => {
-                if let Some(a) = active.as_mut()
+                if let Some(a) = active.last_mut()
                     && containers.len() == a.depth
                     && a.cur_start.is_none()
                 {
@@ -2324,7 +2475,7 @@ fn scan_json_large_arrays(src: &[u8]) -> Vec<LargeJsonArray> {
                 {
                     i += 1;
                 }
-                if let Some(a) = active.as_mut()
+                if let Some(a) = active.last_mut()
                     && containers.len() == a.depth
                 {
                     a.last_end = (i + 1, line);
@@ -2334,6 +2485,7 @@ fn scan_json_large_arrays(src: &[u8]) -> Vec<LargeJsonArray> {
         }
         i += 1;
     }
+    arrays.sort_by_key(|a| a.open_byte);
     arrays
 }
 
@@ -2400,7 +2552,13 @@ fn bytes_have_json_signal_word(bytes: &[u8]) -> bool {
     false
 }
 
-fn classify_json_signal_key(key: &[u8]) -> Option<bool> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignalKeyKind {
+    Error,
+    Timeout,
+}
+
+fn classify_json_signal_key(key: &[u8]) -> Option<SignalKeyKind> {
     let mut i = 0;
     let n = key.len();
     let mut buf = [0u8; 32];
@@ -2409,7 +2567,17 @@ fn classify_json_signal_key(key: &[u8]) -> Option<bool> {
     while i < n {
         if key[i].is_ascii_alphanumeric() {
             let start = i;
+            i += 1;
             while i < n && key[i].is_ascii_alphanumeric() {
+                let prev = key[i - 1];
+                let cur = key[i];
+                let next_lower = i + 1 < n && key[i + 1].is_ascii_lowercase();
+                if ((prev.is_ascii_lowercase() || prev.is_ascii_digit())
+                    && cur.is_ascii_uppercase())
+                    || (prev.is_ascii_uppercase() && cur.is_ascii_uppercase() && next_lower)
+                {
+                    break;
+                }
                 i += 1;
             }
             let w = &key[start..i];
@@ -2432,14 +2600,23 @@ fn classify_json_signal_key(key: &[u8]) -> Option<bool> {
                         | b"denied"
                         | b"rejected"
                 ) {
-                    return Some(false);
+                    return Some(SignalKeyKind::Error);
                 }
                 if matches!(lw, b"timeout" | b"timedout") {
                     has_timeout = true;
                 }
                 if matches!(
                     lw,
-                    b"ms" | b"sec" | b"secs" | b"seconds" | b"s" | b"ns" | b"us"
+                    b"ms"
+                        | b"sec"
+                        | b"secs"
+                        | b"seconds"
+                        | b"s"
+                        | b"ns"
+                        | b"us"
+                        | b"min"
+                        | b"mins"
+                        | b"duration"
                 ) {
                     has_unit = true;
                 }
@@ -2449,7 +2626,7 @@ fn classify_json_signal_key(key: &[u8]) -> Option<bool> {
         }
     }
     if has_timeout && !has_unit {
-        Some(true)
+        Some(SignalKeyKind::Timeout)
     } else {
         None
     }
@@ -2469,7 +2646,7 @@ fn is_falsy_json_string(val: &[u8]) -> bool {
 fn json_elem_has_signal(raw: &[u8]) -> bool {
     let mut i = 0;
     let n = raw.len();
-    let mut signal_key: Option<bool> = None;
+    let mut signal_key: Option<SignalKeyKind> = None;
     while i < n {
         let c = raw[i];
         match c {
@@ -2491,8 +2668,15 @@ fn json_elem_has_signal(raw: &[u8]) -> bool {
                 if peek < n && raw[peek] == b':' {
                     signal_key = classify_json_signal_key(text);
                 } else {
-                    if signal_key.take().is_some() && !is_falsy_json_string(text) {
-                        return true;
+                    match signal_key.take() {
+                        Some(SignalKeyKind::Error) if !is_falsy_json_string(text) => return true,
+                        Some(SignalKeyKind::Timeout)
+                            if !is_falsy_json_string(text)
+                                && !is_duration_or_number(text.trim_ascii()) =>
+                        {
+                            return true;
+                        }
+                        _ => {}
                     }
                     if bytes_have_json_signal_word(text) {
                         return true;
@@ -2518,21 +2702,20 @@ fn json_elem_has_signal(raw: &[u8]) -> bool {
                     i += 1;
                 }
                 let num = &raw[start..=i];
-                if let Some(is_timeout_key) = signal_key.take()
-                    && !is_timeout_key
+                if signal_key.take() == Some(SignalKeyKind::Error)
                     && num.iter().any(|&b| matches!(b, b'1'..=b'9'))
                 {
                     return true;
                 }
             }
             b'{' | b'[' => {
-                if let Some(is_timeout_key) = signal_key.take() {
+                if signal_key.take() == Some(SignalKeyKind::Error) {
                     let close = if c == b'{' { b'}' } else { b']' };
                     let mut peek = i + 1;
                     while peek < n && raw[peek].is_ascii_whitespace() {
                         peek += 1;
                     }
-                    if !is_timeout_key && peek < n && raw[peek] != close {
+                    if peek < n && raw[peek] != close {
                         return true;
                     }
                 }
@@ -2772,6 +2955,21 @@ fn collapse_json_line_clean(
     Some(out)
 }
 
+fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &s[..end]
+}
+
 fn collapse_json_compact(
     src: &Source,
     disp: &str,
@@ -2781,6 +2979,10 @@ fn collapse_json_compact(
 ) -> Option<String> {
     let arr = arrays.iter().max_by_key(|a| a.elems.len())?;
     let len = arr.elems.len();
+    let n_lines = src.line_count();
+    if n_lines == 0 {
+        return None;
+    }
     let line_cap = MAX_LINE.min(max / 3).max(80);
     let marker_est = disp.len() + 88;
     let footer_reserve = 96;
@@ -2788,44 +2990,65 @@ fn collapse_json_compact(
     if budget_cap < 180 {
         return None;
     }
-    let open_line_start = src.offset_of_line(arr.open_line);
+    let arr_open_line = arr.open_line.min(n_lines - 1);
+    let arr_close_line = arr.close_line.min(n_lines - 1);
+    let open_line_start = src.offset_of_line(arr_open_line).min(arr.open_byte);
     let prefix_slice = &src.data[open_line_start..=arr.open_byte];
-    let close_line_end = if arr.close_line + 1 < src.line_count() {
-        src.offset_of_line(arr.close_line + 1)
+    let close_line_end = if arr_close_line + 1 < n_lines {
+        src.offset_of_line(arr_close_line + 1)
     } else {
         src.data.len()
     };
-    let mut suffix_end = close_line_end;
+    let mut suffix_end = close_line_end.max(arr.close_byte);
     while suffix_end > arr.close_byte && matches!(src.data[suffix_end - 1], b'\n' | b'\r') {
         suffix_end -= 1;
     }
     let suffix_slice = &src.data[arr.close_byte..suffix_end];
     let mut prefix_line = String::new();
     let p_cap = 200.min(line_cap);
-    if arr.open_line > 0 {
-        for li in 0..arr.open_line.min(6) {
+    if arr_open_line > 0 {
+        let head_lines = arr_open_line.min(6);
+        for li in 0..head_lines {
             render::push_line(&mut prefix_line, li + 1, src.line(li), numbers, p_cap);
+        }
+        if arr_open_line > head_lines {
+            let omitted = arr_open_line - head_lines;
+            prefix_line.push_str(&format!(
+                "⋯ {} elided (read {}:{}-{} for full lines)\n",
+                count_unit(omitted, "line", "lines"),
+                disp,
+                head_lines + 1,
+                arr_open_line
+            ));
         }
     }
     if prefix_slice.len() <= p_cap {
         render::push_line(
             &mut prefix_line,
-            arr.open_line + 1,
+            arr_open_line + 1,
             prefix_slice,
             numbers,
             p_cap,
         );
     } else {
-        let mut p_buf = Vec::with_capacity(p_cap);
-        p_buf.extend_from_slice(&prefix_slice[..p_cap.saturating_sub(4)]);
-        p_buf.extend_from_slice(b"...[");
-        render::push_line(&mut prefix_line, arr.open_line + 1, &p_buf, numbers, p_cap);
+        let lossy = String::from_utf8_lossy(prefix_slice);
+        let head = utf8_prefix(&lossy, p_cap.saturating_sub(4));
+        let mut p_buf = String::with_capacity(head.len() + 4);
+        p_buf.push_str(head);
+        p_buf.push_str("...[");
+        render::push_line(
+            &mut prefix_line,
+            arr_open_line + 1,
+            p_buf.as_bytes(),
+            numbers,
+            p_cap,
+        );
     }
     let mut suffix_line = String::new();
     if suffix_slice.len() <= p_cap {
         render::push_line(
             &mut suffix_line,
-            arr.close_line + 1,
+            arr_close_line + 1,
             suffix_slice,
             numbers,
             p_cap,
@@ -2833,11 +3056,28 @@ fn collapse_json_compact(
     } else {
         render::push_line(
             &mut suffix_line,
-            arr.close_line + 1,
+            arr_close_line + 1,
             b"]...",
             numbers,
             p_cap,
         );
+    }
+    let after_start = arr_close_line + 1;
+    if after_start < n_lines {
+        let tail_end = (after_start + 4).min(n_lines);
+        for li in after_start..tail_end {
+            render::push_line(&mut suffix_line, li + 1, src.line(li), numbers, p_cap);
+        }
+        if n_lines > tail_end {
+            let omitted = n_lines - tail_end;
+            suffix_line.push_str(&format!(
+                "⋯ {} elided (read {}:{}-{} for full lines)\n",
+                count_unit(omitted, "line", "lines"),
+                disp,
+                tail_end + 1,
+                n_lines
+            ));
+        }
     }
     let push_elem_compact = |out: &mut String, e: &JsonElemSpan| {
         let raw = &src.data[e.byte_start..e.byte_end];
@@ -3167,13 +3407,50 @@ mod tests {
             classify_log_line(b"  ---> src/main.rs:19:5"),
             LogTier::Frame
         );
+        assert_eq!(
+            classify_log_line(b"ERROR: null pointer dereference"),
+            LogTier::Error
+        );
+        assert_eq!(
+            classify_log_line(b"panic: nil pointer dereference"),
+            LogTier::Error
+        );
+        assert_eq!(
+            classify_log_line(b"ERROR: 0 healthy backends"),
+            LogTier::Error
+        );
+        assert_eq!(
+            classify_log_line(b"ERROR: none of the replicas responded"),
+            LogTier::Error
+        );
+        assert_eq!(
+            classify_log_line(br#"{"level":"info","error":null,"failed":false,"timeout_ms":5000}"#),
+            LogTier::None
+        );
+        assert_eq!(
+            classify_log_line(b"2026-11-18 INFO error_count=0 timeout=\"30s\" error=\"null\""),
+            LogTier::None
+        );
+        assert_eq!(
+            classify_log_line(br#"{"level":"info","error":"connection refused","failed":false}"#),
+            LogTier::Error
+        );
     }
 
     #[test]
     fn json_signal_detection_ignores_falsy_error_keys() {
         assert!(!json_elem_has_signal(
-            br#"{"id":1,"level":"info","error":null,"failed":false,"error_count":0,"timeout_ms":5000}"#
+            br#"{"id":1,"level":"info","error":null,"failed":false,"error_count":0,"timeout_ms":5000,"timeout":"30s"}"#
         ));
+        assert!(!json_elem_has_signal(
+            br#"{"id":10,"hasError":false,"isFailed":false,"errorCount":0,"lastError":"","timeout":"500ms"}"#
+        ));
+        assert!(json_elem_has_signal(
+            br#"{"id":11,"hasError":true,"msg":"ok"}"#
+        ));
+        assert!(json_elem_has_signal(br#"{"id":12,"isFailed":true}"#));
+        assert!(json_elem_has_signal(br#"{"id":13,"errorCount":2}"#));
+        assert!(json_elem_has_signal(br#"{"id":14,"lastError":"boom"}"#));
         assert!(json_elem_has_signal(
             br#"{"id":2,"level":"error","msg":"charge declined"}"#
         ));

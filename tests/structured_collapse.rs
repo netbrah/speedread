@@ -825,3 +825,228 @@ line four
         let _ = parse_outline(LangId::Toml, bad.as_bytes(), &ls);
     }
 }
+
+#[test]
+fn log_prose_errors_after_colon_are_never_elided_as_negated_kv() {
+    let dir = TempDir::new("log-colon-prose");
+    let mut log = String::new();
+    for i in 1..=1200 {
+        match i {
+            300 => log.push_str("ERROR: null pointer dereference\n"),
+            500 => log.push_str("panic: nil pointer dereference\n"),
+            700 => log.push_str("ERROR: 0 healthy backends\n"),
+            900 => log.push_str("ERROR: none of the replicas responded\n"),
+            _ => {
+                let _ = writeln!(log, "2026-11-18T10:00:00Z INFO heartbeat seq={i}");
+            }
+        }
+    }
+    std::fs::write(dir.path().join("crash.log"), &log).unwrap();
+    let e = engine_for(dir.path());
+    let out = run_read(&e, "crash.log", Mode::Auto, Some(1500));
+    assert!(out.contains("[collapsed]"), "{out}");
+    assert!(
+        out.contains("300\tERROR: null pointer dereference"),
+        "{out}"
+    );
+    assert!(out.contains("500\tpanic: nil pointer dereference"), "{out}");
+    assert!(out.contains("700\tERROR: 0 healthy backends"), "{out}");
+    assert!(
+        out.contains("900\tERROR: none of the replicas responded"),
+        "{out}"
+    );
+}
+
+#[test]
+fn jsonl_and_kv_log_ignore_falsy_error_fields_and_keep_real_buried_errors() {
+    let dir = TempDir::new("jsonl-log");
+    let mut log = String::new();
+    for i in 1..=1200 {
+        match i {
+            420 => {
+                let _ = writeln!(
+                    log,
+                    "{{\"ts\":\"2026-11-18T10:07:00Z\",\"level\":\"error\",\"error\":\"upstream refused\",\"failed\":true}}"
+                );
+            }
+            840 => {
+                let _ = writeln!(
+                    log,
+                    "2026-11-18T10:14:00Z INFO error_count=3 timeout=\"30s\" msg=\"batch failed\""
+                );
+            }
+            _ if i % 2 == 0 => {
+                let _ = writeln!(
+                    log,
+                    "{{\"ts\":\"2026-11-18T10:00:00Z\",\"level\":\"info\",\"error\":null,\"failed\":false,\"timeout_ms\":5000,\"seq\":{i}}}"
+                );
+            }
+            _ => {
+                let _ = writeln!(
+                    log,
+                    "2026-11-18T10:00:00Z INFO error_count=0 timeout=\"30s\" error=\"null\" seq={i}"
+                );
+            }
+        }
+    }
+    std::fs::write(dir.path().join("service.log"), &log).unwrap();
+    let e = engine_for(dir.path());
+    let out = run_read(&e, "service.log", Mode::Auto, Some(1500));
+    assert!(out.contains("[collapsed]"), "{out}");
+    assert!(
+        out.contains("420\t{\"ts\":\"2026-11-18T10:07:00Z\",\"level\":\"error\",\"error\":\"upstream refused\",\"failed\":true}"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "840\t2026-11-18T10:14:00Z INFO error_count=3 timeout=\"30s\" msg=\"batch failed\""
+        ),
+        "{out}"
+    );
+    assert!(
+        !out.contains("more error lines elided"),
+        "falsy kv/jsonl lines should not flood errors:\n{out}"
+    );
+}
+
+#[test]
+fn json5_escaped_newline_and_utf8_prefix_before_large_array_never_panic() {
+    let dir = TempDir::new("json-edge");
+
+    let mut json5 = String::from("{\n  \"note\": \"line1\\\nline2\\\nline3\",\n  \"events\": [\n");
+    for i in 1..=200 {
+        let comma = if i < 200 { "," } else { "" };
+        if i == 111 {
+            let _ = writeln!(json5, "    {{\"id\": {i}, \"level\": \"error\"}}{comma}");
+        } else {
+            let _ = writeln!(json5, "    {{\"id\": {i}, \"level\": \"info\"}}{comma}");
+        }
+    }
+    json5.push_str("  ]\n}\n");
+    std::fs::write(dir.path().join("escaped.json5"), &json5).unwrap();
+
+    let ls = line_starts(json5.as_bytes());
+    let o = parse_outline(LangId::Json, json5.as_bytes(), &ls).unwrap();
+    let ev = o.symbols.iter().find(|s| s.name == "events").unwrap();
+    assert_eq!(ev.start + 1, 5);
+
+    let utf8_pad = "é".repeat(120);
+    let mut utf8_compact = format!("{{\"label\":\"{utf8_pad}\",\"events\":[");
+    for i in 1..=250 {
+        if i > 1 {
+            utf8_compact.push(',');
+        }
+        if i == 150 {
+            let _ = write!(utf8_compact, "{{\"id\":{i},\"level\":\"panic\"}}");
+        } else {
+            let _ = write!(utf8_compact, "{{\"id\":{i},\"level\":\"info\"}}");
+        }
+    }
+    utf8_compact.push_str("]}\n");
+    std::fs::write(dir.path().join("utf8.json"), &utf8_compact).unwrap();
+
+    let e = engine_for(dir.path());
+    let esc_out = run_read(&e, "escaped.json5", Mode::Auto, Some(900));
+    assert!(esc_out.contains("[collapsed]"), "{esc_out}");
+    assert!(
+        esc_out.contains("116\t    {\"id\": 111, \"level\": \"error\"},"),
+        "{esc_out}"
+    );
+
+    let utf8_out = run_read(&e, "utf8.json", Mode::Auto, Some(900));
+    assert!(utf8_out.contains("[collapsed]"), "{utf8_out}");
+    assert!(
+        utf8_out.contains("{\"id\":150,\"level\":\"panic\"}"),
+        "{utf8_out}"
+    );
+    assert!(utf8_out.contains("...["), "{utf8_out}");
+}
+
+#[test]
+fn nested_large_json_array_and_camelcase_error_keys_collapse_cleanly() {
+    let dir = TempDir::new("json-nested");
+    let mut wrapped = String::from("[\n  {\n    \"batch\": 1,\n    \"events\": [\n");
+    for i in 1..=300 {
+        let comma = if i < 300 { "," } else { "" };
+        match i {
+            120 => {
+                let _ = writeln!(
+                    wrapped,
+                    "      {{\"id\": {i}, \"hasError\": true, \"timeout\": \"30s\"}}{comma}"
+                );
+            }
+            210 => {
+                let _ = writeln!(
+                    wrapped,
+                    "      {{\"id\": {i}, \"lastError\": \"boom\", \"timeout\": \"30s\"}}{comma}"
+                );
+            }
+            _ => {
+                let _ = writeln!(
+                    wrapped,
+                    "      {{\"id\": {i}, \"hasError\": false, \"errorCount\": 0, \"lastError\": \"\", \"timeout\": \"30s\"}}{comma}"
+                );
+            }
+        }
+    }
+    wrapped.push_str("    ]\n  }\n]\n");
+    std::fs::write(dir.path().join("nested.json"), &wrapped).unwrap();
+
+    let e = engine_for(dir.path());
+    let out = run_read(&e, "nested.json", Mode::Auto, Some(1200));
+    assert!(out.contains("[collapsed]"), "{out}");
+    assert!(out.contains("\"id\": 120, \"hasError\": true"), "{out}");
+    assert!(
+        out.contains("\"id\": 210, \"lastError\": \"boom\""),
+        "{out}"
+    );
+    assert!(out.contains("items elided (lines "), "{out}");
+    assert!(
+        !out.contains("more matching items elided"),
+        "timeout=30s and falsy camelCase fields should not match:\n{out}"
+    );
+}
+
+#[test]
+fn json_literal_bracket_key_and_yaml_multiline_flow_and_anchored_block_scalar() {
+    let json = "{\n  \"[]\": [1, 2],\n  \"name\": \"ok\"\n}\n";
+    let jls = line_starts(json.as_bytes());
+    let jo = parse_outline(LangId::Json, json.as_bytes(), &jls).unwrap();
+    assert_eq!(jo.symbols.len(), 2);
+    assert_eq!(jo.symbols[0].name, "[]");
+    assert_eq!(jo.symbols[0].label, "\"[]\": array[2]");
+    assert_eq!(jo.symbols[0].value_shape.as_deref(), Some("array[2]"));
+    assert_eq!(jo.symbols[0].start + 1, 2);
+    assert_eq!(jo.symbols[0].end + 1, 2);
+    assert_eq!(jo.symbols[1].label, "\"name\": str");
+
+    let yaml = r#"regions: [
+  us-east-1,
+  eu-west-1
+]
+cfg: {
+  a: 1,
+  b: 2
+}
+script: &deploy_script |
+  fake_nested: should_not_appear
+  another_key: also_hidden
+after: true
+"#;
+    let yls = line_starts(yaml.as_bytes());
+    let yo = parse_outline(LangId::Yaml, yaml.as_bytes(), &yls).unwrap();
+    let rows: Vec<(&str, Option<&str>, &str)> = yo
+        .symbols
+        .iter()
+        .map(|s| (s.name.as_str(), s.value_shape.as_deref(), s.label.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("regions", Some("list[2]"), "regions: list[2]"),
+            ("cfg", Some("map(2 keys)"), "cfg: map(2 keys)"),
+            ("script", Some("str"), "script: str"),
+            ("after", Some("bool"), "after: bool = true"),
+        ]
+    );
+}
