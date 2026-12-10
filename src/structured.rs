@@ -5,7 +5,7 @@
 //! `package.json#scripts` or `Cargo.toml#dependencies` work like code symbols.
 
 use crate::lang::LangId;
-use crate::outline::{Kind, Outline, Symbol, clip, squash};
+use crate::outline::{Kind, Outline, Symbol, Visibility, clip, squash};
 
 pub fn outline(lang: LangId, src: &[u8], lines: &[u32]) -> Outline {
     let symbols = match lang {
@@ -178,6 +178,11 @@ fn push_heading(
         collapse: None,
         parent: None,
         depth: 0,
+        visibility: Visibility::Unknown,
+        is_test: false,
+        attrs: Vec::new(),
+        container_sig: None,
+        value_shape: None,
     });
     levels.push(level);
 }
@@ -280,6 +285,11 @@ fn json(src: &[u8]) -> Vec<Symbol> {
                             collapse: None,
                             parent: parent.map(|p| p as u32),
                             depth: (depth - 1) as u16,
+                            visibility: Visibility::Unknown,
+                            is_test: false,
+                            attrs: Vec::new(),
+                            container_sig: None,
+                            value_shape: None,
                         });
                         if let Some(f) = stack.last_mut() {
                             f.member = Some(syms.len() - 1);
@@ -406,6 +416,11 @@ fn yaml(src: &[u8], lines: &[u32]) -> Vec<Symbol> {
             collapse: None,
             parent: None,
             depth: 0,
+            visibility: Visibility::Unknown,
+            is_test: false,
+            attrs: Vec::new(),
+            container_sig: None,
+            value_shape: None,
         });
         levels.push(level);
     }
@@ -499,6 +514,11 @@ fn toml(src: &[u8], lines: &[u32]) -> Vec<Symbol> {
             collapse: None,
             parent: None,
             depth: 0,
+            visibility: Visibility::Unknown,
+            is_test: false,
+            attrs: Vec::new(),
+            container_sig: None,
+            value_shape: None,
         });
         levels.push(0);
     }
