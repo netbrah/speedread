@@ -252,6 +252,20 @@ fn load_outline(e: &Engine, p: &str) -> Result<(Arc<Source>, Arc<Outline>), Stri
     Ok((src, o))
 }
 
+fn parse_line_target(raw: &str) -> Option<(&str, u32)> {
+    let parts: Vec<&str> = raw.rsplitn(3, ':').collect();
+    match parts.as_slice() {
+        [col, line, p] if col.parse::<u32>().is_ok() && line.parse::<u32>().is_ok() => {
+            Some((*p, line.parse::<u32>().unwrap_or(1)))
+        }
+        [line, _, ..] if line.parse::<u32>().is_ok() => Some((
+            &raw[..raw.len() - line.len() - 1],
+            line.parse().unwrap_or(1),
+        )),
+        _ => None,
+    }
+}
+
 /// The traced definition plus other definitions matching the query.
 fn resolve_target(e: &Engine, raw: &str) -> Result<(Def, Vec<Def>), String> {
     let raw = raw.trim().trim_matches('`');
@@ -288,18 +302,7 @@ fn resolve_target(e: &Engine, raw: &str) -> Result<(Def, Vec<Def>), String> {
         return Ok((defs[0].clone(), defs[1..].to_vec()));
     }
     // path:LINE[:COL] → the function enclosing that line.
-    let parts: Vec<&str> = raw.rsplitn(3, ':').collect();
-    let line_spec = match parts.as_slice() {
-        [col, line, p] if col.parse::<u32>().is_ok() && line.parse::<u32>().is_ok() => {
-            Some((*p, line.parse::<u32>().unwrap_or(1)))
-        }
-        [line, ..] if line.parse::<u32>().is_ok() => Some((
-            &raw[..raw.len() - line.len() - 1],
-            line.parse().unwrap_or(1),
-        )),
-        _ => None,
-    };
-    if let Some((p, line)) = line_spec
+    if let Some((p, line)) = parse_line_target(raw)
         && !p.is_empty()
     {
         let (src, o) = load_outline(e, p)?;
@@ -2414,6 +2417,492 @@ fn finish(out: &mut Out<'_>, hint: &str) {
     }
 }
 
+struct MdTarget {
+    src: Arc<Source>,
+    o: Arc<Outline>,
+    heading: Option<usize>,
+}
+
+enum MdResolve {
+    Hit(MdTarget),
+    Err(String),
+    NotMarkdown,
+}
+
+struct MdCallee {
+    line0: u32,
+    count: usize,
+    dest_path: PathBuf,
+    anchor: Option<String>,
+    children: Vec<MdCallee>,
+}
+
+fn is_markdown_path(p: &str) -> bool {
+    !p.is_empty() && crate::lang::detect(Path::new(p), &[]) == Some(LangId::Markdown)
+}
+
+fn suggest_headings(o: &Outline, query: &str, limit: usize) -> Vec<String> {
+    let q = crate::outline::heading_slug(query);
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(usize, String)> = o
+        .symbols
+        .iter()
+        .filter(|s| s.kind == Kind::Heading)
+        .map(|s| {
+            let slug = crate::outline::heading_slug(&s.name);
+            let d = if slug.contains(&q) || q.contains(&slug) {
+                0
+            } else {
+                crate::util::levenshtein(&slug, &q)
+            };
+            (d, s.name.clone())
+        })
+        .filter(|(d, _)| *d <= (q.len() / 3).max(2))
+        .collect();
+    scored.sort();
+    scored.dedup_by(|a, b| a.1 == b.1);
+    scored.into_iter().take(limit).map(|(_, n)| n).collect()
+}
+
+fn try_resolve_markdown_target(e: &Engine, raw: &str) -> MdResolve {
+    let raw = crate::workspace::Workspace::clean(raw);
+    if let Some(h) = raw.rfind('#') {
+        let (p, frag) = (&raw[..h], &raw[h + 1..]);
+        if !is_markdown_path(p) {
+            return MdResolve::NotMarkdown;
+        }
+        if frag.is_empty() {
+            return MdResolve::Err("Empty symbol name after #".into());
+        }
+        let (src, o) = match load_outline(e, p) {
+            Ok(v) => v,
+            Err(msg) => return MdResolve::Err(msg),
+        };
+        if src.lang != Some(LangId::Markdown) {
+            return MdResolve::NotMarkdown;
+        }
+        let found = o.find(frag);
+        if found.is_empty() {
+            let sugg = suggest_headings(&o, frag, 5);
+            return MdResolve::Err(if sugg.is_empty() {
+                format!("No heading `{frag}` in {p}")
+            } else {
+                format!(
+                    "No heading `{frag}` in {p}. Did you mean: {}",
+                    sugg.join(", ")
+                )
+            });
+        }
+        return MdResolve::Hit(MdTarget {
+            src,
+            o,
+            heading: Some(found[0]),
+        });
+    }
+    if let Some((p, line)) = parse_line_target(&raw)
+        && is_markdown_path(p)
+    {
+        let (src, o) = match load_outline(e, p) {
+            Ok(v) => v,
+            Err(msg) => return MdResolve::Err(msg),
+        };
+        if src.lang != Some(LangId::Markdown) {
+            return MdResolve::NotMarkdown;
+        }
+        let heading = o.innermost_at(line.saturating_sub(1));
+        return MdResolve::Hit(MdTarget { src, o, heading });
+    }
+    if is_markdown_path(&raw) {
+        let (src, o) = match load_outline(e, &raw) {
+            Ok(v) => v,
+            Err(msg) => return MdResolve::Err(msg),
+        };
+        if src.lang != Some(LangId::Markdown) {
+            return MdResolve::NotMarkdown;
+        }
+        return MdResolve::Hit(MdTarget {
+            src,
+            o,
+            heading: None,
+        });
+    }
+    MdResolve::NotMarkdown
+}
+
+fn md_callees(
+    e: &Engine,
+    src: &Source,
+    o: &Outline,
+    start0: u32,
+    end0: u32,
+    depth: usize,
+    visited: &mut HashSet<(PathBuf, Option<usize>)>,
+) -> Vec<MdCallee> {
+    let mut nodes: Vec<MdCallee> = Vec::new();
+    let mut idx_by_key: HashMap<(PathBuf, Option<String>), usize> = HashMap::new();
+    for link in &o.links {
+        if e.limits.expired() {
+            break;
+        }
+        if link.line < start0 || link.line > end0 {
+            continue;
+        }
+        let Some(dest_path) = e.ws.resolve_relative_file(&src.path, &link.target) else {
+            continue;
+        };
+        let key = (dest_path, link.anchor.clone());
+        if let Some(&i) = idx_by_key.get(&key) {
+            nodes[i].count += 1;
+        } else {
+            idx_by_key.insert(key.clone(), nodes.len());
+            nodes.push(MdCallee {
+                line0: link.line,
+                count: 1,
+                dest_path: key.0,
+                anchor: key.1,
+                children: Vec::new(),
+            });
+        }
+    }
+    if depth > 1 {
+        for n in nodes.iter_mut().take(MAX_EXPAND) {
+            if e.limits.expired() {
+                break;
+            }
+            let Ok(child_src) = e.load_text(&n.dest_path) else {
+                continue;
+            };
+            if child_src.lang != Some(LangId::Markdown) {
+                continue;
+            }
+            let Some(child_o) = e.outline(&child_src) else {
+                continue;
+            };
+            let child_heading = n
+                .anchor
+                .as_deref()
+                .and_then(|a| child_o.find(a).into_iter().next());
+            if !visited.insert((n.dest_path.clone(), child_heading)) {
+                continue;
+            }
+            let (cs, ce) = match child_heading {
+                Some(i) => (child_o.symbols[i].start, child_o.symbols[i].end),
+                None => (0, child_src.line_count().saturating_sub(1) as u32),
+            };
+            n.children = md_callees(e, &child_src, &child_o, cs, ce, depth - 1, visited);
+        }
+    }
+    nodes
+}
+
+fn render_md_callee(out: &mut Out<'_>, caller: &Source, n: &MdCallee, depth: usize) {
+    let pad = "  ".repeat(depth * 2 + 1);
+    let mut block = String::new();
+    let line = caller.line(n.line0 as usize);
+    block.push_str(&format!("{pad}{}\t", n.line0 + 1));
+    crate::render::push_text(&mut block, trim_ascii_start(line), 160);
+    if n.count > 1 {
+        block.push_str(&format!("  (×{})", n.count));
+    }
+    block.push('\n');
+    let mut dest_disp = out.e.ws.display(&n.dest_path);
+    if let Some(a) = &n.anchor {
+        dest_disp.push('#');
+        dest_disp.push_str(a);
+    }
+    block.push_str(&format!("{pad}  → {dest_disp}\n"));
+    if !out.push_block(&block, &n.dest_path) {
+        return;
+    }
+    if !n.children.is_empty()
+        && let Ok(child_src) = out.e.load_text(&n.dest_path)
+    {
+        for c in &n.children {
+            render_md_callee(out, &child_src, c, depth + 1);
+        }
+    }
+}
+
+fn walk_markdown_files(e: &Engine, root: &Path, near: &Path) -> Vec<PathBuf> {
+    let mut opts = e.walk_opts();
+    opts.globs = vec![
+        "*.md".into(),
+        "*.MD".into(),
+        "*.markdown".into(),
+        "*.mdx".into(),
+        "*.mdc".into(),
+    ];
+    let paths = parking_lot::Mutex::new(Vec::<PathBuf>::new());
+    let _ = walk::walk(root, &opts, |entry| {
+        if e.limits.expired() {
+            return false;
+        }
+        if !entry.is_dir
+            && !entry.dataless
+            && entry.size <= crate::source::MAX_PARSE as u64
+            && e.ws.allowed(&entry.path)
+        {
+            paths.lock().push(entry.path);
+        }
+        true
+    });
+    let mut files = paths.into_inner();
+    files.sort_by(|a, b| {
+        let k = |p: &Path| {
+            let disp = p.to_string_lossy();
+            (
+                is_test_path(&disp),
+                std::cmp::Reverse(proximity(p, near)),
+                p.to_path_buf(),
+            )
+        };
+        k(a).cmp(&k(b))
+    });
+    files
+}
+
+fn find_md_incoming(
+    e: &Engine,
+    md_files: &[PathBuf],
+    target_path: &Path,
+    target_heading: Option<(&Outline, usize)>,
+    target_range: (u32, u32),
+) -> Vec<Group> {
+    let mut groups: Vec<Group> = md_files
+        .par_iter()
+        .flat_map(|p| {
+            if e.limits.expired() {
+                return Vec::new();
+            }
+            let Ok(src) = e.load_text(p) else {
+                return Vec::new();
+            };
+            if src.lang != Some(LangId::Markdown) {
+                return Vec::new();
+            }
+            let Some(o) = e.outline(&src) else {
+                return Vec::new();
+            };
+            if o.links.is_empty() {
+                return Vec::new();
+            }
+            let mut by_sym: HashMap<Option<usize>, Vec<u32>> = HashMap::new();
+            for link in &o.links {
+                let Some(resolved) = e.ws.resolve_relative_file(&src.path, &link.target) else {
+                    continue;
+                };
+                if resolved != target_path {
+                    continue;
+                }
+                match target_heading {
+                    Some((to, tidx)) => {
+                        let Some(anchor) = &link.anchor else {
+                            continue;
+                        };
+                        if to.find(anchor).first() != Some(&tidx) {
+                            continue;
+                        }
+                        if src.path == target_path
+                            && link.line >= target_range.0
+                            && link.line <= target_range.1
+                        {
+                            continue;
+                        }
+                    }
+                    None => {
+                        if src.path == target_path {
+                            continue;
+                        }
+                    }
+                }
+                let sym = o.innermost_at(link.line);
+                let lines = by_sym.entry(sym).or_default();
+                if !lines.contains(&link.line) {
+                    lines.push(link.line);
+                }
+            }
+            let mut file_groups: Vec<Group> = by_sym
+                .into_iter()
+                .map(|(sym, mut lines)| {
+                    lines.sort_unstable();
+                    Group {
+                        src: src.clone(),
+                        o: Some(o.clone()),
+                        sym,
+                        sites: lines
+                            .into_iter()
+                            .map(|line0| Site {
+                                line0,
+                                kind: OccKind::Ref,
+                                attr: Attr::Target,
+                                in_closure: false,
+                                value: None,
+                            })
+                            .collect(),
+                        children: Vec::new(),
+                    }
+                })
+                .collect();
+            file_groups
+                .sort_by_key(|g| g.sym.and_then(|i| g.o.as_ref().map(|o| o.symbols[i].start)));
+            file_groups
+        })
+        .collect();
+    groups.sort_by(|a, b| {
+        let k = |g: &Group| {
+            let disp = g.src.path.to_string_lossy();
+            (
+                is_test_path(&disp),
+                std::cmp::Reverse(proximity(&g.src.path, target_path)),
+                g.src.path.clone(),
+                g.sym.and_then(|i| g.o.as_ref().map(|o| o.symbols[i].start)),
+            )
+        };
+        k(a).cmp(&k(b))
+    });
+    groups
+}
+
+fn expand_md_incoming(
+    e: &Engine,
+    md_files: &[PathBuf],
+    groups: &mut [Group],
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+) {
+    if depth <= 1 {
+        return;
+    }
+    for g in groups.iter_mut().take(MAX_EXPAND) {
+        if e.limits.expired() || !visited.insert(g.src.path.clone()) {
+            continue;
+        }
+        let end0 = g.src.line_count().saturating_sub(1) as u32;
+        g.children = find_md_incoming(e, md_files, &g.src.path, None, (0, end0));
+        expand_md_incoming(e, md_files, &mut g.children, depth - 1, visited);
+    }
+}
+
+fn trace_markdown(
+    e: &Engine,
+    req: &TraceRequest,
+    target: MdTarget,
+    max: usize,
+    depth: usize,
+) -> String {
+    let disp = e.ws.display(&target.src.path);
+    let (start0, end0) = match target.heading {
+        Some(i) => (target.o.symbols[i].start, target.o.symbols[i].end),
+        None => (0, target.src.line_count().saturating_sub(1) as u32),
+    };
+    let mut out = Out {
+        e,
+        text: String::new(),
+        max,
+        omitted: 0,
+        omitted_tests: 0,
+        omitted_files: Vec::new(),
+    };
+    match target.heading {
+        Some(i) => {
+            let s = &target.o.symbols[i];
+            out.text.push_str(&format!(
+                "==> {} of {} ({}:{}-{})\n{}\n",
+                req.direction.noun(),
+                target.o.qualified_name(i),
+                disp,
+                s.start + 1,
+                s.end + 1,
+                s.label
+            ));
+        }
+        None => {
+            out.text.push_str(&format!(
+                "==> {} of {} ({}-{})\n",
+                req.direction.noun(),
+                disp,
+                start0 + 1,
+                end0 + 1
+            ));
+        }
+    }
+    match req.direction {
+        Direction::Callees => {
+            let mut visited = HashSet::new();
+            visited.insert((target.src.path.clone(), target.heading));
+            let nodes = md_callees(e, &target.src, &target.o, start0, end0, depth, &mut visited);
+            out.text.push_str(&format!(
+                "{} resolved in the workspace · markdown links\n",
+                plural(nodes.len(), "link")
+            ));
+            if nodes.is_empty() {
+                out.text.push_str("No outgoing links found.\n");
+                return out.text;
+            }
+            for n in &nodes {
+                if out.full() {
+                    out.omit(&n.dest_path);
+                    continue;
+                }
+                render_md_callee(&mut out, &target.src, n, 0);
+            }
+            finish(&mut out, "Raise budget or lower depth.");
+        }
+        Direction::Refs | Direction::Callers => {
+            let searched = e.ws.lookup_root(&target.src.path);
+            if e.ws.base().as_deref() != Some(searched.as_path()) {
+                out.text
+                    .push_str(&format!("(searched {})\n", e.ws.display(&searched)));
+            }
+            let md_files = walk_markdown_files(e, &searched, &target.src.path);
+            let target_heading = target.heading.map(|i| (target.o.as_ref(), i));
+            let mut groups = find_md_incoming(
+                e,
+                &md_files,
+                &target.src.path,
+                target_heading,
+                (start0, end0),
+            );
+            if depth > 1 {
+                let mut visited = HashSet::new();
+                visited.insert(target.src.path.clone());
+                expand_md_incoming(e, &md_files, &mut groups, depth, &mut visited);
+            }
+            let (n_sites, n_groups) = count_groups(&groups);
+            let files_count: HashSet<&Path> = groups.iter().map(|g| g.src.path.as_path()).collect();
+            out.text.push_str(&format!(
+                "{} in {} ({}) · markdown links\n",
+                plural(n_sites, "link"),
+                plural(n_groups, "section"),
+                plural(files_count.len(), "file")
+            ));
+            if groups.is_empty() {
+                out.text.push_str(
+                    if matches!(
+                        e.limits.stopped(),
+                        Some(walk::Stop::Deadline | walk::Stop::Cancelled)
+                    ) {
+                        "None found in the files examined before the trace stopped.\n"
+                    } else {
+                        "No incoming links found.\n"
+                    },
+                );
+                return out.text;
+            }
+            render_groups(&mut out, &groups);
+            finish(&mut out, "Raise budget or trace a narrower target.");
+        }
+        Direction::Impls => {
+            out.text.push_str(
+                "Not applicable to Markdown documents (try direction=callees or direction=refs).\n",
+            );
+        }
+    }
+    out.text
+}
+
 // ---------------------------------------------------------------------------
 
 pub fn trace(e: &Engine, req: &TraceRequest) -> String {
@@ -2434,6 +2923,11 @@ fn trace_request(e: &Engine, req: &TraceRequest) -> String {
     ));
     let max = e.bytes_for(budget);
     let depth = req.depth.clamp(1, 3);
+    match try_resolve_markdown_target(e, &req.target) {
+        MdResolve::Hit(md) => return trace_markdown(e, req, md, max, depth),
+        MdResolve::Err(msg) => return format!("{msg}\n"),
+        MdResolve::NotMarkdown => {}
+    }
     // Files parsed per level: enough to fill the budget, not the whole repo.
     let max_files = (max / 90).clamp(24, 800);
     let (target, alts) = match resolve_target(e, &req.target) {

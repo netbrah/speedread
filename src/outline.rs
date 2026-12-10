@@ -239,10 +239,54 @@ impl Outline {
     pub fn find(&self, query: &str) -> Vec<usize> {
         let query = query.trim().trim_end_matches("()");
         let hits = self.find_segments(&split_segments(query));
-        if hits.is_empty() && lua_method_query(query) {
-            return self.find_segments(&split_segments(&query.replace(':', ".")));
+        if !hits.is_empty() {
+            return hits;
         }
-        hits
+        if lua_method_query(query) {
+            let hits = self.find_segments(&split_segments(&query.replace(':', ".")));
+            if !hits.is_empty() {
+                return hits;
+            }
+        }
+        if self.symbols.iter().any(|s| s.kind == Kind::Heading) {
+            return self.find_heading_slug(query);
+        }
+        Vec::new()
+    }
+
+    fn find_heading_slug(&self, query: &str) -> Vec<usize> {
+        let q_slug = heading_slug(query);
+        if q_slug.is_empty() {
+            return Vec::new();
+        }
+        let hits: Vec<usize> = self
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.kind == Kind::Heading && heading_slug(&s.name) == q_slug)
+            .map(|(i, _)| i)
+            .collect();
+        if !hits.is_empty() {
+            return hits;
+        }
+        let mut counts = std::collections::HashMap::<String, usize>::new();
+        for (i, s) in self.symbols.iter().enumerate() {
+            if s.kind != Kind::Heading {
+                continue;
+            }
+            let base = heading_slug(&s.name);
+            let n = counts.entry(base.clone()).or_insert(0);
+            let slug = if *n == 0 {
+                base
+            } else {
+                format!("{base}-{}", *n)
+            };
+            *n += 1;
+            if slug == q_slug {
+                return vec![i];
+            }
+        }
+        Vec::new()
     }
 
     fn find_segments(&self, q: &[&str]) -> Vec<usize> {
@@ -321,6 +365,23 @@ pub fn split_segments(s: &str) -> Vec<&str> {
 /// Objective-C selectors such as `initWithFrame:style:`.
 pub fn lua_method_query(q: &str) -> bool {
     q.contains(':') && !q.contains("::") && !q.ends_with(':')
+}
+
+pub(crate) fn heading_slug(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut pending_dash = false;
+    for c in s.to_lowercase().chars() {
+        if c.is_alphanumeric() || c == '_' {
+            if pending_dash && !out.is_empty() {
+                out.push('-');
+            }
+            pending_dash = false;
+            out.push(c);
+        } else if (c.is_whitespace() || c == '-') && !out.is_empty() {
+            pending_dash = true;
+        }
+    }
+    out
 }
 
 /// `initWithFrame:style:` → `initWithFrame` (Objective-C selectors).

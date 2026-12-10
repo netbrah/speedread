@@ -5,13 +5,14 @@
 //! `package.json#scripts` or `Cargo.toml#dependencies` work like code symbols.
 
 use crate::lang::LangId;
-use crate::outline::{Kind, Outline, Symbol, Visibility, clip, squash};
+use crate::outline::{DocLink, Kind, Outline, Symbol, Visibility, clip, squash};
 
 const MAX_JSON_SYMBOLS: usize = 2000;
 const MAX_TOML_KEYS_PER_SECTION: usize = 128;
 const MAX_TOML_KEYS_TOTAL: usize = 2000;
 const MAX_SAMPLE_KEYS: usize = 4;
 const SHORT_SCALAR_MAX: usize = 24;
+const MAX_MD_LINKS: usize = 256;
 
 fn count_keys(n: usize) -> String {
     if n == 1 {
@@ -22,8 +23,10 @@ fn count_keys(n: usize) -> String {
 }
 
 pub fn outline(lang: LangId, src: &[u8], lines: &[u32]) -> Outline {
+    if lang == LangId::Markdown {
+        return markdown(src, lines);
+    }
     let symbols = match lang {
-        LangId::Markdown => markdown(src, lines),
         LangId::Json => json(src),
         LangId::Yaml => yaml(src, lines),
         LangId::Toml => toml(src, lines),
@@ -84,9 +87,10 @@ fn close_by_level(syms: &mut [Symbol], levels: &[usize], src: &[u8], lines: &[u3
     }
 }
 
-fn markdown(src: &[u8], lines: &[u32]) -> Vec<Symbol> {
+fn markdown(src: &[u8], lines: &[u32]) -> Outline {
     let mut syms = Vec::new();
     let mut levels = Vec::new();
+    let mut links = Vec::new();
     let mut fence: Option<(u8, usize)> = None;
     let mut i = 0;
     let n = lines.len();
@@ -106,16 +110,29 @@ fn markdown(src: &[u8], lines: &[u32]) -> Vec<Symbol> {
             let ch = t[0];
             let len = t.iter().take_while(|&&b| b == ch).count();
             match fence {
-                None => fence = Some((ch, len)),
-                Some((c, fl)) if c == ch && len >= fl && is_blank(&t[len..]) => fence = None,
-                _ => {}
+                None if ch == b'~' || !t[len..].contains(&b'`') => {
+                    fence = Some((ch, len));
+                    i += 1;
+                    continue;
+                }
+                Some((c, fl)) if c == ch && len >= fl && is_blank(&t[len..]) => {
+                    fence = None;
+                    i += 1;
+                    continue;
+                }
+                Some(_) => {
+                    i += 1;
+                    continue;
+                }
+                None => {}
             }
-            i += 1;
-            continue;
         }
         if fence.is_some() {
             i += 1;
             continue;
+        }
+        if links.len() < MAX_MD_LINKS {
+            extract_md_links(l, ind, i as u32, &mut links);
         }
         if ind <= 3 && t.first() == Some(&b'#') {
             let level = t.iter().take_while(|&&b| b == b'#').count();
@@ -170,7 +187,315 @@ fn markdown(src: &[u8], lines: &[u32]) -> Vec<Symbol> {
             s.collapse = None;
         }
     }
-    syms
+    Outline {
+        symbols: syms,
+        links,
+        ..Default::default()
+    }
+}
+
+fn extract_md_links(l: &[u8], ind: usize, line_no: u32, out: &mut Vec<DocLink>) {
+    let t = &l[ind.min(l.len())..];
+    if ind <= 3 && t.starts_with(b"[") && !t.starts_with(b"[^") && try_md_ref_def(t, line_no, out) {
+        return;
+    }
+    let mut p = 0;
+    while p < l.len() && out.len() < MAX_MD_LINKS {
+        match l[p] {
+            b'\\' => p += 2,
+            b'`' => {
+                let ticks = count_byte(l, p, b'`');
+                if let Some(end) = find_closing_backticks(l, p + ticks, ticks) {
+                    p = end;
+                } else {
+                    p += ticks;
+                }
+            }
+            b'[' if !is_image_bracket(l, p) => {
+                if let Some((label_end, dest_bytes, next_p)) = parse_inline_link(l, p) {
+                    push_md_link(&l[p + 1..label_end], dest_bytes, line_no, out);
+                    p = next_p;
+                } else {
+                    p += 1;
+                }
+            }
+            _ => p += 1,
+        }
+    }
+}
+
+fn try_md_ref_def(t: &[u8], line_no: u32, out: &mut Vec<DocLink>) -> bool {
+    let mut q = 1;
+    while q < t.len() {
+        match t[q] {
+            b'\\' => q += 2,
+            b'[' => return false,
+            b']' => break,
+            _ => q += 1,
+        }
+    }
+    if q >= t.len() || t[q] != b']' || is_blank(&t[1..q]) {
+        return false;
+    }
+    let label = &t[1..q];
+    let mut pos = q + 1;
+    if t.get(pos) != Some(&b':') {
+        return false;
+    }
+    pos += 1;
+    while pos < t.len() && matches!(t[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos >= t.len() {
+        return false;
+    }
+    let dest = if t[pos] == b'<' {
+        let start = pos + 1;
+        pos += 1;
+        while pos < t.len() {
+            match t[pos] {
+                b'\\' if pos + 1 < t.len() => pos += 2,
+                b'<' => return false,
+                b'>' => break,
+                _ => pos += 1,
+            }
+        }
+        if pos >= t.len() || t[pos] != b'>' {
+            return false;
+        }
+        let d = &t[start..pos];
+        pos += 1;
+        d
+    } else {
+        let start = pos;
+        while pos < t.len() && !t[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        &t[start..pos]
+    };
+    while pos < t.len() && matches!(t[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos < t.len() {
+        let Some(end) = skip_md_title(t, pos) else {
+            return false;
+        };
+        if !is_blank(&t[end..]) {
+            return false;
+        }
+    }
+    push_md_link(label, dest, line_no, out);
+    true
+}
+
+fn count_byte(l: &[u8], start: usize, ch: u8) -> usize {
+    l[start..].iter().take_while(|&&b| b == ch).count()
+}
+
+fn find_closing_backticks(l: &[u8], mut q: usize, ticks: usize) -> Option<usize> {
+    while q < l.len() {
+        if l[q] == b'`' {
+            let run = count_byte(l, q, b'`');
+            if run == ticks {
+                return Some(q + run);
+            }
+            q += run;
+        } else {
+            q += 1;
+        }
+    }
+    None
+}
+
+fn is_image_bracket(l: &[u8], p: usize) -> bool {
+    if p == 0 || l[p - 1] != b'!' {
+        return false;
+    }
+    let mut bs = 0usize;
+    let mut k = p - 1;
+    while k > 0 && l[k - 1] == b'\\' {
+        bs += 1;
+        k -= 1;
+    }
+    bs.is_multiple_of(2)
+}
+
+fn parse_inline_link(l: &[u8], open_bracket: usize) -> Option<(usize, &[u8], usize)> {
+    let mut q = open_bracket + 1;
+    let mut depth = 1usize;
+    while q < l.len() {
+        match l[q] {
+            b'\\' => q += 2,
+            b'`' => {
+                let ticks = count_byte(l, q, b'`');
+                if let Some(end) = find_closing_backticks(l, q + ticks, ticks) {
+                    q = end;
+                } else {
+                    q += ticks;
+                }
+            }
+            b'[' => {
+                depth += 1;
+                q += 1;
+            }
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                q += 1;
+            }
+            _ => q += 1,
+        }
+    }
+    if depth != 0 || l.get(q + 1) != Some(&b'(') {
+        return None;
+    }
+    let label_end = q;
+    let mut pos = q + 2;
+    while pos < l.len() && matches!(l[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos >= l.len() {
+        return None;
+    }
+    let dest = if l[pos] == b'<' {
+        let start = pos + 1;
+        pos += 1;
+        while pos < l.len() {
+            match l[pos] {
+                b'\\' if pos + 1 < l.len() => pos += 2,
+                b'<' => return None,
+                b'>' => break,
+                _ => pos += 1,
+            }
+        }
+        if pos >= l.len() || l[pos] != b'>' {
+            return None;
+        }
+        let d = &l[start..pos];
+        pos += 1;
+        d
+    } else {
+        let start = pos;
+        let mut parens = 0usize;
+        while pos < l.len() {
+            match l[pos] {
+                b'\\' if pos + 1 < l.len() => pos += 2,
+                b'(' => {
+                    parens += 1;
+                    pos += 1;
+                }
+                b')' => {
+                    if parens == 0 {
+                        break;
+                    }
+                    parens -= 1;
+                    pos += 1;
+                }
+                b' ' | b'\t' => break,
+                _ => pos += 1,
+            }
+        }
+        &l[start..pos]
+    };
+    while pos < l.len() && matches!(l[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos < l.len() && matches!(l[pos], b'"' | b'\'' | b'(') {
+        pos = skip_md_title(l, pos)?;
+        while pos < l.len() && matches!(l[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+    }
+    if l.get(pos) != Some(&b')') {
+        return None;
+    }
+    Some((label_end, dest, pos + 1))
+}
+
+fn skip_md_title(l: &[u8], start: usize) -> Option<usize> {
+    let close = match l.get(start).copied()? {
+        b'"' => b'"',
+        b'\'' => b'\'',
+        b'(' => b')',
+        _ => return None,
+    };
+    let mut p = start + 1;
+    while p < l.len() {
+        if l[p] == b'\\' && p + 1 < l.len() {
+            p += 2;
+            continue;
+        }
+        if l[p] == close {
+            return Some(p + 1);
+        }
+        p += 1;
+    }
+    None
+}
+
+fn unescape_md_dest(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(&next) = chars.peek()
+            && (next.is_ascii_punctuation() || next == ' ')
+        {
+            out.push(next);
+            chars.next();
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn is_external_scheme(dest: &str) -> bool {
+    let lower = dest.to_ascii_lowercase();
+    lower.starts_with("//")
+        || [
+            "http://",
+            "https://",
+            "mailto:",
+            "ftp://",
+            "tel:",
+            "data:",
+            "javascript:",
+            "file://",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p))
+}
+
+fn push_md_link(label_bytes: &[u8], dest_bytes: &[u8], line_no: u32, out: &mut Vec<DocLink>) {
+    if out.len() >= MAX_MD_LINKS {
+        return;
+    }
+    let raw = String::from_utf8_lossy(dest_bytes);
+    let dest = unescape_md_dest(raw.trim());
+    if dest.is_empty() || is_external_scheme(&dest) {
+        return;
+    }
+    let (path_part, anchor) = match dest.split_once('#') {
+        Some((p, a)) => (p, (!a.is_empty()).then(|| a.to_string())),
+        None => (dest.as_str(), None),
+    };
+    if path_part.is_empty() {
+        return;
+    }
+    let target = path_part.replace("%20", " ");
+    let label = clip(&squash(&String::from_utf8_lossy(label_bytes)), 120);
+    out.push(DocLink {
+        label,
+        target,
+        anchor,
+        line: line_no,
+    });
 }
 
 fn push_heading(
@@ -1734,6 +2059,75 @@ mod tests {
                 ("Setext".into(), 12, 14, 1),
             ]
         );
+    }
+
+    #[test]
+    fn markdown_link_extraction() {
+        let md = "\
+---
+see: [frontmatter](fm.md)
+---
+# Guide
+
+Read [SLA](../policies/sla.md#escalation-tiers \"SLA doc\") and [`skill`](../skills/SKILL.md).
+Also [spaced](<docs/my file.md#part-1> 'Title') and [pct](docs/a%20b.md#sec).
+Skip ![img](diagram.png), `[inline](code.md)`, `` ` [dbl](code2.md) ` ``, and [same](#local).
+Skip [web](https://example.com/a.md), [http](HTTP://x.io), [mail](mailto:a@b.c), [file](file:///etc/passwd), [js](javascript:void(0)), [data](data:text/plain,hi), [ftp](ftp://x/y), [tel](tel:123).
+Badge [![ci](badge.svg)](docs/ci.md) and paren [fn](dir/a(1).md).
+```markdown
+[fenced-bt](fenced1.md)
+```
+~~~
+[fenced-tilde](fenced2.md)
+~~~
+[ref1]: ./sub/guide.md \"Sub Guide\"
+[ref2]: <./sub/my%20doc.md#h2> 'H2'
+[ref-ext]: https://example.com
+[^1]: footnote citing [foot](foot.md)
+[NOTE]: prose citing [note](note.md) here
+";
+        let ls = line_starts(md.as_bytes());
+        let o = outline(LangId::Markdown, md.as_bytes(), &ls);
+        let got: Vec<(&str, &str, Option<&str>, u32)> = o
+            .links
+            .iter()
+            .map(|l| {
+                (
+                    l.label.as_str(),
+                    l.target.as_str(),
+                    l.anchor.as_deref(),
+                    l.line,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("SLA", "../policies/sla.md", Some("escalation-tiers"), 5),
+                ("`skill`", "../skills/SKILL.md", None, 5),
+                ("spaced", "docs/my file.md", Some("part-1"), 6),
+                ("pct", "docs/a b.md", Some("sec"), 6),
+                ("![ci](badge.svg)", "docs/ci.md", None, 9),
+                ("fn", "dir/a(1).md", None, 9),
+                ("ref1", "./sub/guide.md", None, 16),
+                ("ref2", "./sub/my doc.md", Some("h2"), 17),
+                ("foot", "foot.md", None, 19),
+                ("note", "note.md", None, 20),
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_links_bounded_at_cap() {
+        let mut md = String::from("# Many\n");
+        for i in 0..300 {
+            md.push_str(&format!("[l{i}](f{i}.md)\n"));
+        }
+        let ls = line_starts(md.as_bytes());
+        let o = outline(LangId::Markdown, md.as_bytes(), &ls);
+        assert_eq!(o.links.len(), MAX_MD_LINKS);
+        assert_eq!(o.links[0].target, "f0.md");
+        assert_eq!(o.links[MAX_MD_LINKS - 1].target, "f255.md");
     }
 
     #[test]

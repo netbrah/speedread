@@ -344,6 +344,21 @@ impl Workspace {
             || self.deps.iter().any(|r| canon.starts_with(r))
     }
 
+    pub fn resolve_relative_file(&self, from_file: &Path, target: &str) -> Option<PathBuf> {
+        if target.is_empty() || Path::new(target).is_absolute() {
+            return None;
+        }
+        let joined = normalize(&from_file.parent()?.join(target));
+        let canon = joined.canonicalize().ok()?;
+        if !self.allowed(&canon) {
+            return None;
+        }
+        if !std::fs::metadata(&canon).ok()?.is_file() {
+            return None;
+        }
+        Some(canon)
+    }
+
     /// Shortest unambiguous display form: base-relative, `~/…`, or absolute.
     /// Whatever is shown resolves back to the same file under the same base.
     pub fn display(&self, p: &Path) -> String {
