@@ -1365,6 +1365,7 @@ fn render_item(
         Body::Doc(d) => e.bpt_for(&d.src, numbers),
         _ => e.bytes_for(1000) as f32 / 1000.0,
     };
+    let raw_budget_bytes = budget_bytes;
     let limit_bytes = it.limit.map(|l| (l as f32 * bpt) as usize);
     let budget_bytes = match &it.body {
         Body::Doc(_) => {
@@ -1385,6 +1386,7 @@ fn render_item(
             None => out.push_str(s),
         },
         Body::Doc(d) => {
+            let item_start = out.len();
             d.render_view(numbers);
             e.remember(&d.src);
             match d.level() {
@@ -1465,6 +1467,20 @@ fn render_item(
                     }
                 }
             }
+            if d.src.lang == Some(LangId::Markdown)
+                && d.header_override.is_none()
+                && matches!(
+                    d.level(),
+                    Level::Full | Level::Skeleton | Level::Compact | Level::Outline
+                )
+            {
+                let total_rem = budget_bytes.min(raw_budget_bytes).saturating_sub(out.len());
+                let avail = match limit_bytes {
+                    Some(m) => m.saturating_sub(out.len() - item_start).min(total_rem),
+                    None => total_rem,
+                };
+                push_markdown_links(e, d, avail, out);
+            }
         }
         Body::Big(b) => render_big(
             b,
@@ -1474,6 +1490,73 @@ fn render_item(
             flags,
         ),
     }
+}
+
+const MAX_TRAILER_LINKS: usize = 12;
+
+fn push_markdown_links(e: &Engine, d: &mut Doc, max_bytes: usize, out: &mut String) {
+    if max_bytes == 0 {
+        return;
+    }
+    ensure_outline(e, d);
+    let Some(outline) = d.outline.as_ref() else {
+        return;
+    };
+    if outline.links.is_empty() {
+        return;
+    }
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for link in &outline.links {
+        let line = link.line as usize;
+        if line < d.a || line > d.b {
+            continue;
+        }
+        let Some(resolved) = e.ws.resolve_relative_file(&d.src.path, &link.target) else {
+            continue;
+        };
+        let mut disp = e.ws.display(&resolved);
+        if let Some(anchor) = &link.anchor {
+            disp.push('#');
+            disp.push_str(anchor);
+        }
+        if seen.insert(disp.clone()) {
+            targets.push(disp);
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let Some(trailer) = format_links_trailer(&targets, max_bytes) else {
+        return;
+    };
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&trailer);
+}
+
+fn format_links_trailer(targets: &[String], max_bytes: usize) -> Option<String> {
+    let total = targets.len();
+    let cap = total.min(MAX_TRAILER_LINKS);
+    for show in (1..=cap).rev() {
+        let mut line = String::from("links: ");
+        for (i, t) in targets[..show].iter().enumerate() {
+            if i > 0 {
+                line.push_str(", ");
+            }
+            line.push_str(t);
+        }
+        let more = total - show;
+        if more > 0 {
+            line.push_str(&format!(", +{more}"));
+        }
+        line.push('\n');
+        if line.len() <= max_bytes {
+            return Some(line);
+        }
+    }
+    None
 }
 
 fn render_full(d: &Doc, numbers: bool, max: Option<usize>, out: &mut String, flags: &mut Flags) {
