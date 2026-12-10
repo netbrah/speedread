@@ -17,7 +17,10 @@ changed since the last read. What the fork changes is in [docs/FORK.md](https://
 | `.claude-plugin/plugin.json` | Claude Code, Claude Cowork, Grok Build (fallback) | manifest |
 | `.cursor-plugin/plugin.json` | Cursor | manifest |
 | `plugin.json` | Perplexity Computer, Grok Build, Agent Plugins clients | manifest |
-| `mcp_config.json` | Google Antigravity | starts the local server |
+| `mcp_config.json` | Google Antigravity | starts the local server (eager `read` and `search`) |
+| `rules/AGENTS.md` | Google Antigravity | always-on code-reading rule |
+| `hooks.json` | Google Antigravity | guards oversized full-file `read_file` calls |
+| `scripts/agy_pre_tool_use.py` | Google Antigravity | `PreToolUse` handler (`SPEEDREAD_HOOK_DISABLE=1` disables) |
 | `.mcp.json` | Claude Code, Claude Cowork, Grok Build | starts the local server |
 | `mcp.json` | Cursor | starts the local server |
 | `skills/speedread/SKILL.md` | every host | when and how to use the tools or the CLI |
