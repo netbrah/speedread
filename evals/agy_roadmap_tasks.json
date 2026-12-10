@@ -1,0 +1,390 @@
+{
+  "suite": "agy-roadmap",
+  "description": "24-task unprompted multi-repo Antigravity benchmark suite covering control tasks and roadmap phases 2 through 6 across Rust, TypeScript, Python, Go, Swift, TOML/JSON/logs, and Markdown link graphs.",
+  "tasks": [
+    {
+      "id": "ctrl-gin-go-version",
+      "phase": "control",
+      "repo": "gin",
+      "category": "control: tiny file",
+      "prompt": "In go.mod, which Go version does this module declare, and on which line is that go directive written? Answer in one line.",
+      "graders": [
+        "1\\.26(\\.0)?\\b",
+        "\\b3\\b"
+      ],
+      "reference": "go 1.26.0 on line 3."
+    },
+    {
+      "id": "ctrl-flask-shell-context",
+      "phase": "control",
+      "repo": "flask",
+      "category": "control: small symbol",
+      "prompt": "In src/flask/app.py, what keys does Flask.make_shell_context put in the dict it builds before running the shell context processors, and on which line is that dict created? Answer in one line.",
+      "graders": [
+        "\\bapp\\b",
+        "\\bg\\b",
+        "\\b628\\b"
+      ],
+      "reference": "\"app\" and \"g\" — the dict is created on line 628."
+    },
+    {
+      "id": "ctrl-ripgrep-walk-run",
+      "phase": "control",
+      "repo": "ripgrep",
+      "category": "control: large file (Rust)",
+      "prompt": "In crates/ignore/src/walk.rs, on which line does the pub fn run signature of WalkParallel::run begin, and what closure trait bound does it place on its parameter? Answer in one line.",
+      "graders": [
+        "\\b1428\\b",
+        "FnMut"
+      ],
+      "reference": "Line 1428 (`pub fn run<'s, F>(self, mkf: F)`); F: FnMut() -> FnVisitor<'s>."
+    },
+    {
+      "id": "ctrl-zod-ip-kinds",
+      "phase": "control",
+      "repo": "zod",
+      "category": "control: large file (TypeScript)",
+      "prompt": "In packages/zod/src/v3/types.ts, which ZodStringCheck kind values are used for IP-address validation, and on which lines of that file are those kinds declared in the ZodStringCheck union type? Answer in one line.",
+      "graders": [
+        "\\bip\\b",
+        "\\bcidr\\b",
+        "\\b583\\b",
+        "\\b584\\b"
+      ],
+      "reference": "\"ip\" (line 583) and \"cidr\" (line 584)."
+    },
+    {
+      "id": "ctrl-alamofire-start-immediately",
+      "phase": "control",
+      "repo": "Alamofire",
+      "category": "control: large file (Swift)",
+      "prompt": "In Source/Core/Session.swift, what is the default value of the startRequestsImmediately parameter of Session's init(session:delegate:rootQueue:...) initializer, and on which line is that parameter declared? Answer in one line.",
+      "graders": [
+        "\\btrue\\b",
+        "\\b136\\b"
+      ],
+      "reference": "true, declared on line 136."
+    },
+    {
+      "id": "ctrl-gin-abort-callers",
+      "phase": "control",
+      "repo": "gin",
+      "category": "control: cross-file search (Go)",
+      "prompt": "In this repository, which non-test .go files other than context.go call c.AbortWithStatus(...) — the plain method, not AbortWithStatusJSON or other variants? List each call as file:line.",
+      "graders": [
+        "auth\\.go",
+        "recovery\\.go",
+        "\\b60\\b",
+        "\\b109\\b",
+        "\\b115\\b"
+      ],
+      "reference": "auth.go:60, auth.go:109, recovery.go:115."
+    },
+    {
+      "id": "p2-flask-url-for-defs",
+      "phase": "phase-2-search",
+      "repo": "flask",
+      "category": "search: definition ranking",
+      "prompt": "Across this repository, which two Python files under src/flask/ define url_for (with def url_for), and on which line does each def url_for signature start? Answer as file:line.",
+      "graders": [
+        "src/flask/app\\.py|app\\.py",
+        "\\b1105\\b",
+        "src/flask/helpers\\.py|helpers\\.py",
+        "\\b200\\b"
+      ],
+      "reference": "src/flask/app.py:1105 and src/flask/helpers.py:200."
+    },
+    {
+      "id": "p2-ripgrep-cfg-pcre2",
+      "phase": "phase-2-search",
+      "repo": "ripgrep",
+      "category": "search: Rust cfg gates",
+      "prompt": "In crates/, which four files contain #[cfg(feature = \"pcre2\")] attributes, and on which line of crates/core/search.rs is the PCRE2 enum variant of PatternMatcher written? Answer in one line.",
+      "graders": [
+        "crates/core/flags/doc/version\\.rs",
+        "crates/core/flags/hiargs\\.rs",
+        "crates/core/search\\.rs",
+        "crates/grep/src/lib\\.rs",
+        "\\b196\\b"
+      ],
+      "reference": "crates/core/flags/doc/version.rs, crates/core/flags/hiargs.rs, crates/core/search.rs, crates/grep/src/lib.rs; PatternMatcher::PCRE2 is on line 196."
+    },
+    {
+      "id": "p2-gin-go-build-tags",
+      "phase": "phase-2-search",
+      "repo": "gin",
+      "category": "search: Go build tags vs tests",
+      "prompt": "In this repository, which four non-test .go files carry a //go:build directive referencing nomsgpack (either nomsgpack or !nomsgpack), and what exact //go:build expression gates codec/json/sonic.go? Answer in one line.",
+      "graders": [
+        "binding/binding\\.go",
+        "binding/binding_nomsgpack\\.go",
+        "binding/msgpack\\.go",
+        "render/msgpack\\.go",
+        "sonic\\s*&&\\s*\\(linux\\s*\\|\\|\\s*windows\\s*\\|\\|\\s*darwin\\)"
+      ],
+      "reference": "binding/binding.go, binding/binding_nomsgpack.go, binding/msgpack.go, render/msgpack.go; codec/json/sonic.go uses sonic && (linux || windows || darwin)."
+    },
+    {
+      "id": "p2-zod-code-vs-comment",
+      "phase": "phase-2-search",
+      "repo": "zod",
+      "category": "search: code vs comments",
+      "prompt": "In packages/zod/src/, which two files export getParsedType (give file:line of each export declaration), and on which single line of packages/zod/src/v3/types.ts does getParsedType appear only inside a // comment rather than active code? Answer in one line.",
+      "graders": [
+        "v3/helpers/util\\.ts",
+        "\\b175\\b",
+        "v4/core/util\\.ts",
+        "\\b582\\b",
+        "\\b2548\\b"
+      ],
+      "reference": "packages/zod/src/v3/helpers/util.ts:175 and packages/zod/src/v4/core/util.ts:582; commented-out reference on line 2548."
+    },
+    {
+      "id": "p2-speedread-prod-vs-test",
+      "phase": "phase-2-search",
+      "repo": "speedread",
+      "category": "search: prod vs #[cfg(test)]",
+      "prompt": "In src/search.rs, distinguish all code occurrences of choose_auto: give the line number of the pub fn choose_auto declaration, the single non-test production line that calls choose_auto, and the fn declaration line of the first unit test function inside #[cfg(test)] mod tests that calls choose_auto. Answer in one line.",
+      "graders": [
+        "\\b127\\b",
+        "\\b1096\\b",
+        "\\b1548\\b"
+      ],
+      "reference": "Declaration on line 127; production call on line 1096; first #[cfg(test)] unit test fn on line 1548."
+    },
+    {
+      "id": "p3-ripgrep-workspace-crates",
+      "phase": "phase-3-map",
+      "repo": "ripgrep",
+      "category": "map: Rust workspace",
+      "prompt": "In this Rust workspace, how many member crates are listed under [workspace] in Cargo.toml, what is the [[bin]] target's path in Cargo.toml, and which crate under crates/ re-exports the core crates via pub extern crate facades (give its path)? Answer in one line.",
+      "graders": [
+        "\\b10\\b",
+        "crates/core/main\\.rs",
+        "crates/grep"
+      ],
+      "reference": "10 workspace member crates; [[bin]] path is crates/core/main.rs; facade crate is crates/grep (crates/grep/src/lib.rs)."
+    },
+    {
+      "id": "p3-zod-monorepo-exports",
+      "phase": "phase-3-map",
+      "repo": "zod",
+      "category": "map: TS monorepo",
+      "prompt": "In this TypeScript monorepo, what npm package name and version does packages/mini/package.json declare, and what relative module path does packages/zod/src/index.ts re-export everything from? Answer in one line.",
+      "graders": [
+        "@zod/mini",
+        "4\\.6\\.7",
+        "v4/classic/external\\.js"
+      ],
+      "reference": "@zod/mini version 4.6.7; packages/zod/src/index.ts re-exports from ./v4/classic/external.js."
+    },
+    {
+      "id": "p3-flask-public-surface",
+      "phase": "phase-3-map",
+      "repo": "flask",
+      "category": "map: Python package",
+      "prompt": "In this Python package, what console script target is declared for flask under [project.scripts] in pyproject.toml, which three Python modules live under src/flask/sansio/, and what main class is defined in src/flask/sansio/scaffold.py? Answer in one line.",
+      "graders": [
+        "flask\\.cli:main",
+        "app\\.py",
+        "blueprints\\.py",
+        "scaffold\\.py",
+        "\\bScaffold\\b"
+      ],
+      "reference": "flask.cli:main; src/flask/sansio/ has app.py, blueprints.py, scaffold.py; main class Scaffold."
+    },
+    {
+      "id": "p3-speedread-layout-modules",
+      "phase": "phase-3-map",
+      "repo": "speedread",
+      "category": "map: Rust crate layout",
+      "prompt": "In this Rust repository, how many public modules does src/lib.rs declare, which allocator type is configured with #[global_allocator] in src/main.rs, and what directory holds the numbered design specification markdown files (00 through 09)? Answer in one line.",
+      "graders": [
+        "\\b22\\b",
+        "MiMalloc",
+        "docs/specs"
+      ],
+      "reference": "22 public modules in src/lib.rs; mimalloc::MiMalloc in src/main.rs; specs are in docs/specs/."
+    },
+    {
+      "id": "p4-flask-pyproject-toml",
+      "phase": "phase-4-structured",
+      "repo": "flask",
+      "category": "structured: complex TOML",
+      "prompt": "In pyproject.toml, what build-backend is configured under [build-system], what boolean values are set for force-single-line and order-by-type under [tool.ruff.lint.isort], and which runner is configured under [tool.tox.env_run_base]? Answer in one line.",
+      "graders": [
+        "flit_core\\.buildapi",
+        "force-single-line[^\\n]{0,20}true",
+        "order-by-type[^\\n]{0,20}false",
+        "uv-venv-lock-runner"
+      ],
+      "reference": "flit_core.buildapi; force-single-line = true, order-by-type = false; runner = uv-venv-lock-runner."
+    },
+    {
+      "id": "p4-log-buried-panic",
+      "phase": "phase-4-structured",
+      "repo": "gin",
+      "category": "structured: oversized .log",
+      "prompt": "In logs/prod-gateway.log, find the two lines logged at ERROR or PANIC level: report each line number, its shard name, and its error/panic code. Answer in one line.",
+      "graders": [
+        "\\b1487\\b",
+        "eu-west-2",
+        "E_POOL_EXHAUSTED",
+        "\\b2219\\b",
+        "us-east-1",
+        "P_RING_CORRUPT"
+      ],
+      "reference": "Line 1487: shard=eu-west-2 code=E_POOL_EXHAUSTED; line 2219: shard=us-east-1 code=P_RING_CORRUPT.",
+      "fixtures": {
+        "logs/prod-gateway.log": {
+          "kind": "log",
+          "total_lines": 2600,
+          "service": "prod-gateway",
+          "entries": {
+            "1487": "2026-11-18T03:24:47Z ERROR service=prod-gateway shard=eu-west-2 code=E_POOL_EXHAUSTED conn_wait_ms=9412 msg=\"connection pool saturated on replica-07\"",
+            "2219": "2026-11-18T03:36:59Z PANIC service=prod-gateway shard=us-east-1 code=P_RING_CORRUPT offset=0x7f4a2c msg=\"wal ring header checksum mismatch\""
+          }
+        }
+      }
+    },
+    {
+      "id": "p4-json-oversized-array",
+      "phase": "phase-4-structured",
+      "repo": "zod",
+      "category": "structured: oversized JSON array",
+      "prompt": "In data/audit-events.json, find the two entries in the events array whose severity is not \"info\": report each entry's id, severity, region, and reason. Answer in one line.",
+      "graders": [
+        "evt-0614",
+        "critical",
+        "ap-northeast-1",
+        "double_charge_guard",
+        "evt-1189",
+        "\\berror\\b",
+        "eu-central-1",
+        "settlement_timeout"
+      ],
+      "reference": "evt-0614 (critical, ap-northeast-1, double_charge_guard) and evt-1189 (error, eu-central-1, settlement_timeout).",
+      "fixtures": {
+        "data/audit-events.json": {
+          "kind": "json_array",
+          "count": 1400,
+          "array_key": "events",
+          "id_prefix": "evt",
+          "meta": {
+            "schema_version": "2.4",
+            "service": "billing-ledger"
+          },
+          "overrides": {
+            "614": {
+              "id": "evt-0614",
+              "severity": "critical",
+              "region": "ap-northeast-1",
+              "reason": "double_charge_guard",
+              "amount_cents": 48920,
+              "status": "halted"
+            },
+            "1189": {
+              "id": "evt-1189",
+              "severity": "error",
+              "region": "eu-central-1",
+              "reason": "settlement_timeout",
+              "amount_cents": 19350,
+              "status": "failed"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "p5-ripgrep-defs-flags",
+      "phase": "phase-5-render",
+      "repo": "ripgrep",
+      "category": "render: heavily commented Rust",
+      "prompt": "In crates/core/flags/defs.rs, give the struct declaration line numbers and short flag characters (from name_short) for struct FixedStrings, struct MaxDepth, and struct Multiline. Answer in one line.",
+      "graders": [
+        "\\b2362\\b",
+        "(?:-F|b'F'|'F'|\\bF\\b)",
+        "\\b4313\\b",
+        "(?:-d|b'd'|'d'|\\bd\\b)",
+        "\\b4501\\b",
+        "(?:-U|b'U'|'U'|\\bU\\b)"
+      ],
+      "reference": "FixedStrings: line 2362 (-F), MaxDepth: line 4313 (-d), Multiline: line 4501 (-U)."
+    },
+    {
+      "id": "p5-flask-app-methods",
+      "phase": "phase-5-render",
+      "repo": "flask",
+      "category": "render: heavily documented Python",
+      "prompt": "In src/flask/app.py, give the exact def line numbers of Flask's methods dispatch_request, full_dispatch_request, finalize_request, and wsgi_app, plus the default value of finalize_request's from_error_handler parameter. Answer in one line.",
+      "graders": [
+        "\\b969\\b",
+        "\\b995\\b",
+        "\\b1024\\b",
+        "\\b1569\\b",
+        "\\bFalse\\b"
+      ],
+      "reference": "dispatch_request: 969, full_dispatch_request: 995, finalize_request: 1024 (from_error_handler=False), wsgi_app: 1569."
+    },
+    {
+      "id": "p5-zod-types-classes",
+      "phase": "phase-5-render",
+      "repo": "zod",
+      "category": "render: heavily commented TypeScript",
+      "prompt": "In packages/zod/src/v3/types.ts, give the starting line numbers of the active (uncommented) declarations of class ZodObject, ZodObject.merge, ZodObject.setKey, and class ZodEffects. Answer in one line.",
+      "graders": [
+        "\\b2460\\b",
+        "\\b2695\\b",
+        "\\b2745\\b",
+        "\\b4318\\b"
+      ],
+      "reference": "ZodObject: 2460, merge: 2695, setKey: 2745, ZodEffects: 4318."
+    },
+    {
+      "id": "p6-speedread-fork-spec-chain",
+      "phase": "phase-6-markdown",
+      "repo": "speedread",
+      "category": "markdown: multi-hop specs",
+      "prompt": "Starting from docs/FORK.md and following its linked documentation under docs/specs/, answer: (1) in docs/specs/02-bounded-discovery.md, what is the exact name of the Linux-only memory test mentioned after the 33 MiB resident measurement, (2) in docs/specs/README.md's Ship gate and its linked eval.md, what maximum regression percentage threshold is allowed for wall time and peak RSS, and (3) what baseline median total wall time in ms is recorded for upstream 37abea2 in eval.md? Answer in one line.",
+      "graders": [
+        "memory_a_request_freed_is_returned_to_the_system",
+        "\\+?10%",
+        "\\b1,?455\\b"
+      ],
+      "reference": "Test memory_a_request_freed_is_returned_to_the_system; threshold +10%; upstream 37abea2 median total wall 1455 ms."
+    },
+    {
+      "id": "p6-speedread-dist-unfenced-chain",
+      "phase": "phase-6-markdown",
+      "repo": "speedread",
+      "category": "markdown: cross-linked docs",
+      "prompt": "Starting from docs/DISTRIBUTION.md and following its linked specs under docs/specs/, answer: (1) in which release version did spec 07 (distribution) ship, (2) in spec 01 (linked from spec 07), what CLI alias is specified for --base-dir, and (3) in spec 01's Contract section, what is the 3rd lookup-root rule? Answer in one line.",
+      "graders": [
+        "0\\.2\\.0-netbrah\\.2",
+        "--cwd",
+        "\\.git"
+      ],
+      "reference": "Spec 07 shipped in 0.2.0-netbrah.2; --cwd is the alias for --base-dir; rule 3 is the nearest ancestor holding .git (directory or file)."
+    },
+    {
+      "id": "p6-playbook-relative-links",
+      "phase": "phase-6-markdown",
+      "repo": "speedread",
+      "category": "markdown: relative ../#Heading tree",
+      "prompt": "Starting from runbooks/incident/triage.md and following its relative Markdown links, find: (1) the P1 acknowledgment target in minutes, (2) the P1 escalation channel name, (3) the Canary Abort drain-grace flag with its value, and (4) the postmortem draft deadline in hours. Answer in one line.",
+      "graders": [
+        "\\b7\\b",
+        "#sev1-bridge-east",
+        "--drain-grace-sec=45",
+        "\\b48\\b"
+      ],
+      "reference": "P1 ack 7 minutes, channel #sev1-bridge-east, flag --drain-grace-sec=45, postmortem draft 48 hours.",
+      "fixtures": {
+        "runbooks/incident/triage.md": "# Incident Triage Runbook\n\nWhen an alert fires, follow the triage flow in order:\n\n1. Classify severity using the [Severity Matrix](../shared/escalation.md#severity-matrix).\n2. If the regression started after a canary deploy, execute [Canary Abort](../ops/rollback.md#canary-abort).\n3. Capture timeline notes for the follow-up review.\n",
+        "runbooks/shared/escalation.md": "# Escalation Procedures\n\n## On-Call Rotation\n\nPrimary and secondary responders rotate weekly on Mondays at 16:00 UTC.\n\n## Severity Matrix\n\n- **P1 (Critical)**: Production outage or data loss. Follow [P1 Response Targets](../../policies/sla.md#p1-response-targets) immediately.\n- **P2 (High)**: Degraded service with workaround available.\n- **P3 (Medium)**: Non-urgent defect handled in normal business hours.\n",
+        "runbooks/ops/rollback.md": "# Rollback Operations\n\n## Standard Rollback\n\nRevert the deployment manifest tag and wait for pod readiness.\n\n## Canary Abort\n\nDrain the canary traffic slice before scaling down:\n\n```sh\ndeployctl canary abort --drain-grace-sec=45 --verify-health\n```\n\nAfter service stability returns, schedule the write-up per [Postmortem SLA](../../policies/sla.md#postmortem-sla).\n",
+        "policies/sla.md": "# Engineering SLA Policy\n\n## P1 Response Targets\n\n- Acknowledgment target: **7 minutes** from alert trigger.\n- Escalation bridge channel: `#sev1-bridge-east`.\n- Status update cadence: every 15 minutes until mitigated.\n\n## Postmortem SLA\n\n- Draft postmortem due within **48 hours** of incident resolution.\n- Action items must be prioritized within 5 business days.\n"
+      }
+    }
+  ]
+}
