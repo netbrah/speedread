@@ -1,7 +1,7 @@
 //! The `read` tool: batched, budgeted, symbol-aware reading.
 //!
-//! Every target becomes an item with a ladder of views (full → skeleton →
-//! outline). Items are degraded largest-first — exploratory whole-file reads
+//! Every target becomes an item with a ladder of views (full → collapsed →
+//! skeleton → outline). Items are degraded largest-first — exploratory whole-file reads
 //! before explicitly requested symbols, never explicit line ranges — until
 //! the batch fits the token budget; anything still too large is cut with an
 //! exact continuation target, never silently.
@@ -14,6 +14,7 @@ use std::sync::Arc;
 use rayon::prelude::*;
 
 use crate::engine::{Engine, Loaded};
+use crate::lang::LangId;
 use crate::outline::Outline;
 use crate::render::{self, MAX_LINE, MAX_LINE_FULL, numbered_bytes, push_lines};
 use crate::source::{BigFile, Source, describe_binary};
@@ -24,7 +25,7 @@ use crate::workspace::{self, PathError, Workspace};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
-    /// Full content if it fits the budget, else skeleton, else outline.
+    /// Full content if it fits the budget, else collapsed (for logs/large JSON arrays), skeleton, or outline.
     #[default]
     Auto,
     /// Never collapse; paginate with exact continuation targets.
@@ -161,10 +162,16 @@ fn is_glob(p: &str) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CollapseKind {
+    Log,
+    JsonArray,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Level {
     Full,
+    Collapsed,
     Skeleton,
-    /// Skeleton with long comment blocks and import runs collapsed too.
     Compact,
     Outline,
 }
@@ -181,6 +188,8 @@ struct Doc {
     levels: Vec<Level>,
     level: usize,
     outline: Option<Arc<Outline>>,
+    collapse_kind: Option<CollapseKind>,
+    collapsed: Option<Option<String>>,
     skeleton: Option<String>,
     compact: Option<String>,
     outline_text: Option<String>,
@@ -213,6 +222,7 @@ struct Item {
 struct Flags {
     skeleton: bool,
     outline: bool,
+    collapsed: bool,
     truncated: bool,
 }
 
@@ -246,11 +256,37 @@ impl Doc {
         }
     }
 
+    fn prepare_collapsed(&mut self, e: &Engine, numbers: bool, target_tokens: usize) {
+        if self.collapsed.is_some() {
+            return;
+        }
+        let Some(kind) = self.collapse_kind else {
+            self.collapsed = Some(None);
+            return;
+        };
+        let bpt = e.bpt_for(&self.src, numbers);
+        let max_bytes = ((target_tokens as f32 * bpt) as usize).saturating_sub(HEADER_EST + 40);
+        self.collapsed = Some(collapse_to_budget(
+            e,
+            kind,
+            &self.src,
+            &self.disp,
+            numbers,
+            max_bytes,
+            target_tokens,
+        ));
+    }
+
     fn cost_bytes(&mut self, numbers: bool) -> usize {
         self.render_view(numbers);
         HEADER_EST
             + match self.level() {
                 Level::Full => numbered_bytes(&self.src, self.a, self.b, numbers),
+                Level::Collapsed => self
+                    .collapsed
+                    .as_ref()
+                    .and_then(|o| o.as_ref())
+                    .map_or(usize::MAX / 4, |s| s.len()),
                 Level::Skeleton => self.skeleton.as_ref().map_or(0, |s| s.len()),
                 Level::Compact => self.compact.as_ref().map_or(0, |s| s.len()),
                 Level::Outline => self.outline_text.as_ref().map_or(0, |s| s.len()),
@@ -290,6 +326,7 @@ impl Doc {
         }
         h.push(')');
         match self.level() {
+            Level::Collapsed => h.push_str(" [collapsed]"),
             Level::Skeleton | Level::Compact => h.push_str(" [skeleton]"),
             Level::Outline => h.push_str(" [outline]"),
             Level::Full => {}
@@ -320,8 +357,14 @@ impl Item {
         match &mut self.body {
             Body::Text(s) => e.estimate(s.as_bytes()),
             Body::Doc(d) => {
-                let bpt = e.bpt_for(&d.src, numbers);
-                (d.cost_bytes(numbers) as f32 / bpt).ceil() as usize
+                if d.level() == Level::Collapsed
+                    && let Some(Some(text)) = &d.collapsed
+                {
+                    e.estimate(text.as_bytes()) + e.tokens(HEADER_EST)
+                } else {
+                    let bpt = e.bpt_for(&d.src, numbers);
+                    (d.cost_bytes(numbers) as f32 / bpt).ceil() as usize
+                }
             }
             Body::Big(b) => {
                 let span = b.b.saturating_sub(b.a) + 1;
@@ -351,8 +394,25 @@ impl Item {
     fn degrade(&mut self, numbers: bool) {
         if let Body::Doc(d) = &mut self.body {
             let before = d.cost_bytes(numbers);
+            let prev = d.level;
             d.level += 1;
-            // A view that barely saves anything isn't worth the lost detail.
+            if d.level() == Level::Collapsed {
+                let ok = d
+                    .collapsed
+                    .as_ref()
+                    .and_then(|o| o.as_ref())
+                    .is_some_and(|s| (HEADER_EST + s.len()) * 10 < before * 9);
+                if ok {
+                    return;
+                }
+                if d.level + 1 < d.levels.len() {
+                    d.level += 1;
+                } else {
+                    d.level = prev;
+                    d.levels.truncate(prev + 1);
+                    return;
+                }
+            }
             while matches!(d.level(), Level::Skeleton | Level::Compact)
                 && d.level + 1 < d.levels.len()
             {
@@ -372,17 +432,37 @@ fn ensure_outline(e: &Engine, d: &mut Doc) {
     }
 }
 
-fn whole_levels(mode: Mode, has_outline: bool) -> Vec<Level> {
-    match (mode, has_outline) {
-        (Mode::Auto, true) => vec![Level::Full, Level::Skeleton, Level::Compact, Level::Outline],
-        (Mode::Skeleton, true) => vec![Level::Skeleton, Level::Compact, Level::Outline],
-        (Mode::Outline, true) => vec![Level::Outline],
+fn whole_levels(mode: Mode, has_outline: bool, collapse: Option<CollapseKind>) -> Vec<Level> {
+    match (mode, has_outline, collapse) {
+        (Mode::Auto, true, Some(_)) => vec![
+            Level::Full,
+            Level::Collapsed,
+            Level::Skeleton,
+            Level::Compact,
+            Level::Outline,
+        ],
+        (Mode::Auto, false, Some(_)) => vec![Level::Full, Level::Collapsed],
+        (Mode::Auto, true, None) => {
+            vec![Level::Full, Level::Skeleton, Level::Compact, Level::Outline]
+        }
+        (Mode::Skeleton, true, _) => vec![Level::Skeleton, Level::Compact, Level::Outline],
+        (Mode::Outline, true, _) => vec![Level::Outline],
         _ => vec![Level::Full],
     }
 }
 
 fn is_texty_log(src: &Source) -> bool {
     src.lang.is_none()
+}
+
+fn detect_collapse_kind(src: &Source) -> Option<CollapseKind> {
+    if is_collapsible_log(src) {
+        Some(CollapseKind::Log)
+    } else if src.lang == Some(LangId::Json) {
+        Some(CollapseKind::JsonArray)
+    } else {
+        None
+    }
 }
 
 struct Ctx<'a> {
@@ -405,6 +485,8 @@ impl Ctx<'_> {
             levels: vec![Level::Full],
             level: 0,
             outline: None,
+            collapse_kind: None,
+            collapsed: None,
             skeleton: None,
             compact: None,
             outline_text: None,
@@ -422,8 +504,11 @@ impl Ctx<'_> {
         if self.mode != Mode::Full {
             ensure_outline(self.e, &mut d);
         }
+        if self.mode == Mode::Auto {
+            d.collapse_kind = detect_collapse_kind(&d.src);
+        }
         let has = d.outline.as_ref().is_some_and(|o| !o.is_empty());
-        d.levels = whole_levels(self.mode, has);
+        d.levels = whole_levels(self.mode, has, d.collapse_kind);
         if self.mode == Mode::Outline && !has {
             d.note = Some(match d.note.take() {
                 Some(n) => format!("{n}; no outline for this file type"),
@@ -1129,6 +1214,11 @@ fn read_request(e: &Engine, req: &ReadRequest) -> String {
             crate::util::plural(omitted.len(), "target")
         ));
     }
+    if flags.collapsed {
+        out.push_str(
+            "[collapsed]: signal-preserving summary; elided ranges show exact read targets.\n",
+        );
+    }
     if flags.skeleton {
         out.push_str("[skeleton]: bodies collapsed; each `A-B ⋯` line marks elided lines. Expand with path#Name or path:A-B.\n");
     }
@@ -1201,9 +1291,10 @@ fn workspace_symbol(ctx: &Ctx<'_>, name: &str) -> Vec<Item> {
 }
 
 fn fit(e: &Engine, items: &mut [Item], budget: usize, numbers: bool) {
-    for _ in 0..items.len() * 4 + 4 {
+    for _ in 0..items.len() * 5 + 5 {
         let costs: Vec<usize> = items.iter_mut().map(|it| it.cost(e, numbers)).collect();
-        if costs.iter().sum::<usize>() <= budget {
+        let total: usize = costs.iter().sum();
+        if total <= budget {
             return;
         }
         let pick = (0..items.len())
@@ -1211,11 +1302,21 @@ fn fit(e: &Engine, items: &mut [Item], budget: usize, numbers: bool) {
             .max_by_key(|&i| (Reverse(items[i].tier), costs[i]));
         match pick {
             Some(i) => {
+                let item_count = items.len().max(1);
                 if let Body::Doc(d) = &mut items[i].body {
-                    ensure_outline(e, d);
-                    if d.outline.as_ref().is_none_or(|o| o.is_empty()) {
-                        d.levels.truncate(1);
-                        continue;
+                    let next = d.levels.get(d.level + 1).copied();
+                    if matches!(next, Some(Level::Collapsed)) {
+                        let others = total.saturating_sub(costs[i]);
+                        let fair = budget / item_count;
+                        let avail = budget.saturating_sub(others.min(budget.saturating_sub(fair)));
+                        let target_tokens = avail.saturating_sub(110).max(avail * 3 / 4);
+                        d.prepare_collapsed(e, numbers, target_tokens);
+                    } else {
+                        ensure_outline(e, d);
+                        if d.outline.as_ref().is_none_or(|o| o.is_empty()) {
+                            d.levels.truncate(d.level + 1);
+                            continue;
+                        }
                     }
                 }
                 items[i].degrade(numbers)
@@ -1285,14 +1386,46 @@ fn render_item(
         },
         Body::Doc(d) => {
             d.render_view(numbers);
-            let header = d.header();
-            out.push_str(&header);
-            out.push('\n');
             e.remember(&d.src);
-            let max = limit_bytes.map(|m| m.saturating_sub(header.len() + 90));
             match d.level() {
-                Level::Full => render_full(d, numbers, max, out, flags),
+                Level::Collapsed => {
+                    let est_header_len = d.header().len();
+                    let max = limit_bytes.map(|m| m.saturating_sub(est_header_len + 90));
+                    let rendered = match (max, d.collapsed.as_ref().and_then(|o| o.as_deref())) {
+                        (Some(m), Some(s)) if s.len() <= m => Some(s.to_string()),
+                        (Some(m), _) => d.collapse_kind.and_then(|k| {
+                            let tok_cap = it.limit.unwrap_or(0);
+                            collapse_to_budget(e, k, &d.src, &d.disp, numbers, m, tok_cap)
+                        }),
+                        (None, Some(s)) => Some(s.to_string()),
+                        (None, None) => None,
+                    };
+                    if let Some(text) = rendered {
+                        let header = d.header();
+                        out.push_str(&header);
+                        out.push('\n');
+                        flags.collapsed = true;
+                        out.push_str(&text);
+                    } else {
+                        d.level = 0;
+                        let header = d.header();
+                        out.push_str(&header);
+                        out.push('\n');
+                        render_full(d, numbers, max, out, flags);
+                    }
+                }
+                Level::Full => {
+                    let header = d.header();
+                    out.push_str(&header);
+                    out.push('\n');
+                    let max = limit_bytes.map(|m| m.saturating_sub(header.len() + 90));
+                    render_full(d, numbers, max, out, flags);
+                }
                 Level::Skeleton | Level::Compact | Level::Outline => {
+                    let header = d.header();
+                    out.push_str(&header);
+                    out.push('\n');
+                    let max = limit_bytes.map(|m| m.saturating_sub(header.len() + 90));
                     let is_sk = matches!(d.level(), Level::Skeleton | Level::Compact);
                     if is_sk {
                         flags.skeleton = true;
@@ -1443,6 +1576,1593 @@ fn render_big(
         ));
     }
     push(out, t0, &tail[keep..]);
+}
+
+const MIN_COLLAPSE_LOG_LINES: usize = 25;
+const MIN_COLLAPSE_JSON_ITEMS: usize = 20;
+const LOG_HEAD_LINES: usize = 10;
+const LOG_TAIL_LINES: usize = 10;
+const JSON_HEAD_ITEMS: usize = 3;
+const JSON_TAIL_ITEMS: usize = 2;
+
+fn count_unit(n: usize, singular: &str, plural_word: &str) -> String {
+    if n == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{n} {plural_word}")
+    }
+}
+
+fn collapse_to_budget(
+    e: &Engine,
+    kind: CollapseKind,
+    src: &Source,
+    disp: &str,
+    numbers: bool,
+    mut max_bytes: usize,
+    target_tokens: usize,
+) -> Option<String> {
+    let mut res = render_collapsed_kind(kind, src, disp, numbers, max_bytes);
+    for _ in 0..2 {
+        let Some(text) = &res else {
+            break;
+        };
+        if target_tokens == 0 {
+            break;
+        }
+        let est = e.estimate(text.as_bytes()) + e.tokens(HEADER_EST);
+        if est <= target_tokens {
+            break;
+        }
+        let cur = text.len().min(max_bytes);
+        max_bytes = ((cur as u128 * target_tokens as u128 / est.max(1) as u128) as usize) * 9 / 10;
+        res = render_collapsed_kind(kind, src, disp, numbers, max_bytes);
+    }
+    res
+}
+
+fn render_collapsed_kind(
+    kind: CollapseKind,
+    src: &Source,
+    disp: &str,
+    numbers: bool,
+    max: usize,
+) -> Option<String> {
+    match kind {
+        CollapseKind::Log => collapse_log(src, disp, numbers, max),
+        CollapseKind::JsonArray => collapse_json_arrays(src, disp, numbers, max),
+    }
+}
+
+fn has_log_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("log") || e.eq_ignore_ascii_case("out"))
+}
+
+fn starts_with_timestamp(line: &[u8]) -> bool {
+    let t = line.strip_prefix(b"[").unwrap_or(line);
+    if t.len() >= 10
+        && t[0..4].iter().all(|b| b.is_ascii_digit())
+        && (t[4] == b'-' || t[4] == b'/')
+        && t[5..7].iter().all(|b| b.is_ascii_digit())
+        && (t[7] == b'-' || t[7] == b'/')
+        && t[8..10].iter().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    if t.len() >= 8
+        && t[0..2].iter().all(|b| b.is_ascii_digit())
+        && t[2] == b':'
+        && t[3..5].iter().all(|b| b.is_ascii_digit())
+        && t[5] == b':'
+        && t[6..8].iter().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    if line.starts_with(b"[") {
+        let mut i = 1;
+        while i < line.len() && (line[i].is_ascii_digit() || line[i] == b' ') {
+            i += 1;
+        }
+        if i > 1 && i + 2 < line.len() && line[i] == b'.' && line[i + 1].is_ascii_digit() {
+            return true;
+        }
+    }
+    const MONTHS: [&[u8; 4]; 12] = [
+        b"Jan ", b"Feb ", b"Mar ", b"Apr ", b"May ", b"Jun ", b"Jul ", b"Aug ", b"Sep ", b"Oct ",
+        b"Nov ", b"Dec ",
+    ];
+    t.len() >= 15 && MONTHS.iter().any(|m| t.starts_with(*m))
+}
+
+fn contains_log_level_word(line: &[u8]) -> bool {
+    let mut i = 0;
+    let n = line.len();
+    let mut buf = [0u8; 16];
+    while i < n {
+        if line[i].is_ascii_alphanumeric() {
+            let start = i;
+            while i < n && line[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let w = &line[start..i];
+            if w.len() <= buf.len() {
+                for (dst, &src) in buf.iter_mut().zip(w) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                if matches!(
+                    &buf[..w.len()],
+                    b"info"
+                        | b"debug"
+                        | b"trace"
+                        | b"warn"
+                        | b"warning"
+                        | b"error"
+                        | b"fatal"
+                        | b"panic"
+                        | b"critical"
+                        | b"notice"
+                        | b"severe"
+                ) {
+                    return true;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn looks_like_log_content(src: &Source) -> bool {
+    let n = src.line_count();
+    let mut sampled = 0usize;
+    let mut matched = 0usize;
+    let mut check = |idx: usize| {
+        let l = src.line(idx);
+        let ws = l.iter().take_while(|&&b| b == b' ' || b == b'\t').count();
+        let trimmed = &l[ws..];
+        if trimmed.is_empty() {
+            return;
+        }
+        sampled += 1;
+        if starts_with_timestamp(trimmed) || contains_log_level_word(trimmed) {
+            matched += 1;
+        }
+    };
+    for i in 0..n.min(40) {
+        check(i);
+    }
+    if n > 80 {
+        let mid = n / 2;
+        for i in mid..(mid + 10).min(n) {
+            check(i);
+        }
+    }
+    sampled > 0 && matched >= 3 && matched * 10 >= sampled * 3
+}
+
+fn is_collapsible_log(src: &Source) -> bool {
+    src.lang.is_none()
+        && src.line_count() >= MIN_COLLAPSE_LOG_LINES
+        && (has_log_extension(&src.path) || looks_like_log_content(src))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LogTier {
+    None,
+    Warn,
+    Frame,
+    Error,
+}
+
+fn is_duration_or_number(v: &[u8]) -> bool {
+    if v.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    let n = v.len();
+    let mut segments = 0usize;
+    while i < n {
+        let num_start = i;
+        while i < n && v[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < n && v[i] == b'.' {
+            i += 1;
+            let frac_start = i;
+            while i < n && v[i].is_ascii_digit() {
+                i += 1;
+            }
+            if frac_start == i {
+                return false;
+            }
+        }
+        if i == num_start {
+            return false;
+        }
+        segments += 1;
+        if i == n {
+            return segments == 1;
+        }
+        let unit_start = i;
+        while i < n && (v[i].is_ascii_alphabetic() || v[i] >= 0x80) {
+            i += 1;
+        }
+        let unit = &v[unit_start..i];
+        let mut lbuf = [0u8; 8];
+        if unit.is_empty() || unit.len() > lbuf.len() {
+            return false;
+        }
+        let valid_unit = if unit == "µs".as_bytes() {
+            true
+        } else {
+            for (dst, &src) in lbuf.iter_mut().zip(unit) {
+                *dst = src.to_ascii_lowercase();
+            }
+            matches!(
+                &lbuf[..unit.len()],
+                b"ns"
+                    | b"us"
+                    | b"ms"
+                    | b"s"
+                    | b"sec"
+                    | b"secs"
+                    | b"m"
+                    | b"min"
+                    | b"mins"
+                    | b"h"
+                    | b"hr"
+                    | b"hrs"
+                    | b"d"
+            )
+        };
+        if !valid_unit {
+            return false;
+        }
+    }
+    segments > 0
+}
+
+fn is_negated_kv(line: &[u8], word_start: usize, word_end: usize, word_lower: &[u8]) -> bool {
+    let n = line.len();
+    let mut key_start = word_start;
+    while key_start > 0
+        && (line[key_start - 1].is_ascii_alphanumeric()
+            || matches!(line[key_start - 1], b'_' | b'-'))
+    {
+        key_start -= 1;
+    }
+    let mut key_end = word_end;
+    while key_end < n
+        && (line[key_end].is_ascii_alphanumeric() || matches!(line[key_end], b'_' | b'-'))
+    {
+        key_end += 1;
+    }
+    let key_quoted = key_start > 0
+        && matches!(line[key_start - 1], b'"' | b'\'')
+        && key_end < n
+        && line[key_end] == line[key_start - 1];
+    let mut i = if key_quoted { key_end + 1 } else { key_end };
+    while i < n && (line[i] == b' ' || line[i] == b'\t') {
+        i += 1;
+    }
+    if i >= n || (line[i] != b'=' && line[i] != b':') {
+        return false;
+    }
+    let sep = line[i];
+    let raw_word = &line[word_start..word_end];
+    if sep == b':'
+        && !key_quoted
+        && key_start == word_start
+        && key_end == word_end
+        && (raw_word.iter().all(|b| b.is_ascii_uppercase())
+            || matches!(
+                word_lower,
+                b"panic" | b"panicked" | b"fatal" | b"critical" | b"traceback"
+            ))
+    {
+        return false;
+    }
+    i += 1;
+    while i < n && (line[i] == b' ' || line[i] == b'\t') {
+        i += 1;
+    }
+    if i >= n {
+        return false;
+    }
+    let (val, after_val) = if matches!(line[i], b'"' | b'\'') {
+        let q = line[i];
+        let v_start = i + 1;
+        let mut j = v_start;
+        while j < n && line[j] != q {
+            if q == b'"' && line[j] == b'\\' {
+                j += 1;
+            }
+            j += 1;
+        }
+        if j >= n {
+            return false;
+        }
+        (&line[v_start..j], j + 1)
+    } else {
+        let v_start = i;
+        let mut j = v_start;
+        while j < n
+            && !line[j].is_ascii_whitespace()
+            && !matches!(line[j], b',' | b'}' | b']' | b';' | b')')
+        {
+            j += 1;
+        }
+        (&line[v_start..j], j)
+    };
+    if after_val < n
+        && !line[after_val].is_ascii_whitespace()
+        && !matches!(line[after_val], b',' | b'}' | b']' | b';' | b')')
+    {
+        return false;
+    }
+    if sep == b':' && !key_quoted {
+        let mut next = after_val;
+        while next < n && (line[next] == b' ' || line[next] == b'\t') {
+            next += 1;
+        }
+        if next < n && !matches!(line[next], b',' | b'}' | b']' | b';' | b')') {
+            return false;
+        }
+    }
+    let val = val.trim_ascii();
+    if val.is_empty() || val == b"{}" || val == b"[]" {
+        return true;
+    }
+    if matches!(word_lower, b"timeout" | b"timedout") && is_duration_or_number(val) {
+        return true;
+    }
+    if val.len() <= 8 {
+        let mut vbuf = [0u8; 8];
+        for (dst, &src) in vbuf.iter_mut().zip(val) {
+            *dst = src.to_ascii_lowercase();
+        }
+        return matches!(
+            &vbuf[..val.len()],
+            b"false" | b"null" | b"nil" | b"none" | b"ok" | b"0" | b"0.0"
+        );
+    }
+    false
+}
+
+fn classify_log_line(line: &[u8]) -> LogTier {
+    let ws = line
+        .iter()
+        .take_while(|&&b| b == b' ' || b == b'\t')
+        .count();
+    if ws > 0 {
+        let rest = &line[ws..];
+        if rest.starts_with(b"at ")
+            || rest.starts_with(b"at\t")
+            || rest.starts_with(b"File \"")
+            || rest.starts_with(b"--->")
+        {
+            return LogTier::Frame;
+        }
+    }
+    let mut i = 0;
+    let n = line.len();
+    let mut buf = [0u8; 32];
+    let mut found_warn = false;
+    let mut prev_caused = false;
+    let mut prev_timed = false;
+    let mut prev_end = 0usize;
+    while i < n {
+        if line[i].is_ascii_alphanumeric() {
+            let start = i;
+            while i < n && line[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let gap_ws_only = start > prev_end
+                && line[prev_end..start]
+                    .iter()
+                    .all(|&b| b == b' ' || b == b'\t');
+            let w = &line[start..i];
+            if w.len() >= 6
+                && w[0].is_ascii_uppercase()
+                && (w.ends_with(b"Error") || w.ends_with(b"Exception"))
+                && (i == n || matches!(line[i], b':' | b'(' | b' ' | b'\t'))
+            {
+                return LogTier::Error;
+            }
+            if w.len() <= buf.len() {
+                for (dst, &src) in buf.iter_mut().zip(w) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                let lw = &buf[..w.len()];
+                if gap_ws_only && ((prev_caused && lw == b"by") || (prev_timed && lw == b"out")) {
+                    return LogTier::Error;
+                }
+                let is_err = matches!(
+                    lw,
+                    b"error"
+                        | b"fatal"
+                        | b"panic"
+                        | b"panicked"
+                        | b"critical"
+                        | b"exception"
+                        | b"traceback"
+                        | b"fail"
+                        | b"failed"
+                        | b"failure"
+                        | b"timeout"
+                        | b"timedout"
+                );
+                if is_err && !is_negated_kv(line, start, i, lw) {
+                    return LogTier::Error;
+                }
+                if matches!(lw, b"warn" | b"warning") && !is_negated_kv(line, start, i, lw) {
+                    found_warn = true;
+                }
+                prev_caused = lw == b"caused";
+                prev_timed = lw == b"timed";
+            } else {
+                prev_caused = false;
+                prev_timed = false;
+            }
+            prev_end = i;
+        } else {
+            i += 1;
+        }
+    }
+    if found_warn {
+        LogTier::Warn
+    } else {
+        LogTier::None
+    }
+}
+
+fn normalize_sig(bytes: &[u8]) -> u64 {
+    let mut norm = [0u8; 160];
+    let mut out_len = 0usize;
+    let mut i = 0;
+    let n = bytes.len();
+    while i < n && out_len < norm.len() {
+        if bytes[i].is_ascii_alphabetic() {
+            let start = i;
+            while i < n && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let wlen = i - start;
+            if wlen >= 2 {
+                if out_len > 0 && out_len < norm.len() {
+                    norm[out_len] = b' ';
+                    out_len += 1;
+                }
+                for &b in &bytes[start..i] {
+                    if out_len >= norm.len() {
+                        break;
+                    }
+                    norm[out_len] = b.to_ascii_lowercase();
+                    out_len += 1;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    xxhash_rust::xxh3::xxh3_64(&norm[..out_len])
+}
+
+fn rendered_line_bytes(
+    src: &Source,
+    idx: usize,
+    numbers: bool,
+    line_cap: usize,
+    scratch: &mut String,
+) -> usize {
+    scratch.clear();
+    render::push_line(scratch, idx + 1, src.line(idx), numbers, line_cap);
+    scratch.len()
+}
+
+struct GapSelect {
+    kept: Vec<bool>,
+    used: usize,
+    gaps: usize,
+    marker_est: usize,
+    budget_cap: usize,
+}
+
+impl GapSelect {
+    fn new(len: usize, base_used: usize, marker_est: usize, budget_cap: usize) -> Self {
+        Self {
+            kept: vec![false; len],
+            used: base_used,
+            gaps: usize::from(len > 0),
+            marker_est,
+            budget_cap,
+        }
+    }
+
+    fn try_keep(&mut self, idx: usize, item_bytes: usize) -> Option<usize> {
+        if self.kept[idx] {
+            return None;
+        }
+        let n = self.kept.len();
+        let left_false = idx > 0 && !self.kept[idx - 1];
+        let right_false = idx + 1 < n && !self.kept[idx + 1];
+        let new_gaps = match (left_false, right_false) {
+            (true, true) => self.gaps + 1,
+            (false, false) => self.gaps.saturating_sub(1),
+            _ => self.gaps,
+        };
+        if self.used + item_bytes + new_gaps * self.marker_est > self.budget_cap {
+            return None;
+        }
+        self.kept[idx] = true;
+        self.used += item_bytes;
+        self.gaps = new_gaps;
+        Some(item_bytes)
+    }
+}
+
+fn collapse_log(src: &Source, disp: &str, numbers: bool, max: usize) -> Option<String> {
+    let n = src.line_count();
+    if n < MIN_COLLAPSE_LOG_LINES || max < 160 {
+        return None;
+    }
+    let line_cap = MAX_LINE.min(max / 2).max(80);
+    let tiers: Vec<LogTier> = (0..n).map(|i| classify_log_line(src.line(i))).collect();
+    let total_errors = tiers.iter().filter(|&&t| t == LogTier::Error).count();
+    let total_warns = tiers.iter().filter(|&&t| t == LogTier::Warn).count();
+    let has_signals = total_errors > 0 || total_warns > 0;
+    let marker_est = disp.len() + 72;
+    let footer_reserve = 96;
+    let budget_cap = max.saturating_sub(footer_reserve);
+    if budget_cap < 120 {
+        return None;
+    }
+    let mut sel = GapSelect::new(n, 0, marker_est, budget_cap);
+    let mut scratch = String::with_capacity(256);
+    let head_cap = if has_signals {
+        budget_cap / 4
+    } else {
+        budget_cap * 4 / 10
+    };
+    let mut head_used = 0usize;
+    for i in 0..LOG_HEAD_LINES.min(n) {
+        if i > 0 && head_used >= head_cap {
+            break;
+        }
+        let lb = rendered_line_bytes(src, i, numbers, line_cap, &mut scratch);
+        if let Some(added) = sel.try_keep(i, lb) {
+            head_used += added;
+        } else {
+            break;
+        }
+    }
+    let tail_cap = if has_signals {
+        budget_cap / 4
+    } else {
+        budget_cap * 4 / 10
+    };
+    let mut tail_used = 0usize;
+    let tail_start = n.saturating_sub(LOG_TAIL_LINES);
+    for (k, i) in (tail_start..n).rev().enumerate() {
+        if k > 0 && tail_used >= tail_cap {
+            break;
+        }
+        let lb = rendered_line_bytes(src, i, numbers, line_cap, &mut scratch);
+        if let Some(added) = sel.try_keep(i, lb) {
+            tail_used += added;
+        } else {
+            break;
+        }
+    }
+    let mut seen_err_sigs = HashSet::new();
+    for (i, &tier) in tiers.iter().enumerate() {
+        if tier == LogTier::Error && !sel.kept[i] {
+            let sig = normalize_sig(src.line(i));
+            if seen_err_sigs.insert(sig) {
+                let lb = rendered_line_bytes(src, i, numbers, line_cap, &mut scratch);
+                let _ = sel.try_keep(i, lb);
+            }
+        }
+    }
+    let kept_err_first: Vec<usize> = (0..n)
+        .filter(|&i| sel.kept[i] && tiers[i] == LogTier::Error)
+        .collect();
+    for err_i in kept_err_first {
+        let mut j = err_i + 1;
+        let mut count = 0;
+        while j < n && tiers[j] == LogTier::Frame && count < 6 {
+            if !sel.kept[j] {
+                let lb = rendered_line_bytes(src, j, numbers, line_cap, &mut scratch);
+                if sel.try_keep(j, lb).is_none() {
+                    break;
+                }
+            }
+            j += 1;
+            count += 1;
+        }
+    }
+    for (i, &tier) in tiers.iter().enumerate() {
+        if tier == LogTier::Error && !sel.kept[i] {
+            let lb = rendered_line_bytes(src, i, numbers, line_cap, &mut scratch);
+            if sel.try_keep(i, lb).is_some() {
+                let mut j = i + 1;
+                let mut count = 0;
+                while j < n && tiers[j] == LogTier::Frame && count < 4 {
+                    if !sel.kept[j] {
+                        let fb = rendered_line_bytes(src, j, numbers, line_cap, &mut scratch);
+                        if sel.try_keep(j, fb).is_none() {
+                            break;
+                        }
+                    }
+                    j += 1;
+                    count += 1;
+                }
+            }
+        }
+    }
+    let mut seen_frame_sigs = HashSet::new();
+    for (i, &tier) in tiers.iter().enumerate() {
+        if tier == LogTier::Frame && !sel.kept[i] {
+            let sig = normalize_sig(src.line(i));
+            if seen_frame_sigs.insert(sig) {
+                let lb = rendered_line_bytes(src, i, numbers, line_cap, &mut scratch);
+                let _ = sel.try_keep(i, lb);
+            }
+        }
+    }
+    let mut seen_warn_sigs = HashSet::new();
+    for (i, &tier) in tiers.iter().enumerate() {
+        if tier == LogTier::Warn && !sel.kept[i] {
+            let sig = normalize_sig(src.line(i));
+            if seen_warn_sigs.insert(sig) {
+                let lb = rendered_line_bytes(src, i, numbers, line_cap, &mut scratch);
+                let _ = sel.try_keep(i, lb);
+            }
+        }
+    }
+    for (i, &tier) in tiers.iter().enumerate() {
+        if tier == LogTier::Warn && !sel.kept[i] {
+            let lb = rendered_line_bytes(src, i, numbers, line_cap, &mut scratch);
+            let _ = sel.try_keep(i, lb);
+        }
+    }
+    let kept_err_all: Vec<usize> = (0..n)
+        .filter(|&i| sel.kept[i] && tiers[i] == LogTier::Error)
+        .collect();
+    for err_i in kept_err_all {
+        if err_i > 0 && !sel.kept[err_i - 1] {
+            let lb = rendered_line_bytes(src, err_i - 1, numbers, line_cap, &mut scratch);
+            let _ = sel.try_keep(err_i - 1, lb);
+        }
+        if err_i + 1 < n && !sel.kept[err_i + 1] {
+            let lb = rendered_line_bytes(src, err_i + 1, numbers, line_cap, &mut scratch);
+            let _ = sel.try_keep(err_i + 1, lb);
+        }
+    }
+    for i in 1..n.saturating_sub(1) {
+        if !sel.kept[i] && sel.kept[i - 1] && sel.kept[i + 1] {
+            let lb = rendered_line_bytes(src, i, numbers, line_cap, &mut scratch);
+            if lb <= marker_est {
+                let _ = sel.try_keep(i, lb);
+            }
+        }
+    }
+    if sel.kept.iter().all(|&k| k) || sel.kept.iter().all(|&k| !k) {
+        return None;
+    }
+    let mut out = String::with_capacity(sel.used + sel.gaps * marker_est + 64);
+    let mut i = 0;
+    while i < n {
+        if sel.kept[i] {
+            render::push_line(&mut out, i + 1, src.line(i), numbers, line_cap);
+            i += 1;
+        } else {
+            let start = i;
+            while i < n && !sel.kept[i] {
+                i += 1;
+            }
+            let count = i - start;
+            out.push_str(&format!(
+                "⋯ {} elided (read {}:{}-{} for full lines)\n",
+                count_unit(count, "line", "lines"),
+                disp,
+                start + 1,
+                i
+            ));
+        }
+    }
+    let omitted_errors = (0..n)
+        .filter(|&idx| tiers[idx] == LogTier::Error && !sel.kept[idx])
+        .count();
+    let omitted_warns = (0..n)
+        .filter(|&idx| tiers[idx] == LogTier::Warn && !sel.kept[idx])
+        .count();
+    if omitted_errors > 0 {
+        out.push_str(&format!(
+            "⋯ {omitted_errors} more error lines elided to fit budget (use search for full error listing)\n"
+        ));
+    } else if omitted_warns > 0 {
+        out.push_str(&format!(
+            "⋯ {omitted_warns} more warning lines elided to fit budget (use search for full listing)\n"
+        ));
+    }
+    if out.len() > max {
+        return None;
+    }
+    Some(out)
+}
+
+struct JsonElemSpan {
+    byte_start: usize,
+    byte_end: usize,
+    line_start: usize,
+    line_end: usize,
+}
+
+struct LargeJsonArray {
+    open_byte: usize,
+    close_byte: usize,
+    open_line: usize,
+    close_line: usize,
+    elems: Vec<JsonElemSpan>,
+}
+
+fn scan_json_large_arrays(src: &[u8]) -> Vec<LargeJsonArray> {
+    struct ActiveArray {
+        depth: usize,
+        open_byte: usize,
+        open_line: usize,
+        elems: Vec<JsonElemSpan>,
+        cur_start: Option<(usize, usize)>,
+        last_end: (usize, usize),
+    }
+    let mut arrays: Vec<LargeJsonArray> = Vec::new();
+    let mut containers: Vec<bool> = Vec::new();
+    let mut active: Vec<ActiveArray> = Vec::new();
+    let mut line = 0usize;
+    let mut i = 0usize;
+    let n = src.len();
+    while i < n {
+        let c = src[i];
+        match c {
+            b'\n' => line += 1,
+            b' ' | b'\t' | b'\r' => {}
+            b'/' if i + 1 < n && src[i + 1] == b'/' => {
+                while i < n && src[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if i + 1 < n && src[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < n && !(src[i] == b'*' && src[i + 1] == b'/') {
+                    if src[i] == b'\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+                i += 2;
+                continue;
+            }
+            b'"' | b'\'' => {
+                let start_byte = i;
+                let start_line = line;
+                if let Some(a) = active.last_mut()
+                    && containers.len() == a.depth
+                    && a.cur_start.is_none()
+                {
+                    a.cur_start = Some((start_byte, start_line));
+                }
+                i += 1;
+                while i < n && src[i] != c {
+                    if src[i] == b'\\' {
+                        i += 1;
+                        if i < n && src[i] == b'\n' {
+                            line += 1;
+                        }
+                    } else if src[i] == b'\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+                if let Some(a) = active.last_mut()
+                    && containers.len() == a.depth
+                {
+                    a.last_end = ((i + 1).min(n), line);
+                }
+            }
+            b'{' => {
+                if let Some(a) = active.last_mut()
+                    && containers.len() == a.depth
+                    && a.cur_start.is_none()
+                {
+                    a.cur_start = Some((i, line));
+                }
+                containers.push(true);
+            }
+            b'[' => {
+                if let Some(a) = active.last_mut()
+                    && containers.len() == a.depth
+                    && a.cur_start.is_none()
+                {
+                    a.cur_start = Some((i, line));
+                }
+                containers.push(false);
+                if containers.len() <= 8
+                    && !active
+                        .iter()
+                        .any(|a| a.elems.len() >= MIN_COLLAPSE_JSON_ITEMS)
+                {
+                    active.push(ActiveArray {
+                        depth: containers.len(),
+                        open_byte: i,
+                        open_line: line,
+                        elems: Vec::new(),
+                        cur_start: None,
+                        last_end: (i + 1, line),
+                    });
+                }
+            }
+            b'}' => {
+                containers.pop();
+                if let Some(a) = active.last_mut()
+                    && containers.len() == a.depth
+                {
+                    a.last_end = (i + 1, line);
+                }
+            }
+            b']' => {
+                let closing_active = active.last().is_some_and(|a| containers.len() == a.depth);
+                containers.pop();
+                if closing_active && let Some(mut a) = active.pop() {
+                    if let Some((bs, ls)) = a.cur_start.take() {
+                        a.elems.push(JsonElemSpan {
+                            byte_start: bs,
+                            byte_end: a.last_end.0.max(bs),
+                            line_start: ls,
+                            line_end: a.last_end.1.max(ls),
+                        });
+                    }
+                    if a.elems.len() >= MIN_COLLAPSE_JSON_ITEMS {
+                        arrays
+                            .retain(|inner| inner.open_byte < a.open_byte || inner.close_byte > i);
+                        arrays.push(LargeJsonArray {
+                            open_byte: a.open_byte,
+                            close_byte: i,
+                            open_line: a.open_line,
+                            close_line: line,
+                            elems: a.elems,
+                        });
+                    }
+                }
+                if let Some(a) = active.last_mut()
+                    && containers.len() == a.depth
+                {
+                    a.last_end = (i + 1, line);
+                }
+            }
+            b',' => {
+                if let Some(a) = active.last_mut()
+                    && containers.len() == a.depth
+                    && let Some((bs, ls)) = a.cur_start.take()
+                {
+                    a.elems.push(JsonElemSpan {
+                        byte_start: bs,
+                        byte_end: a.last_end.0.max(bs),
+                        line_start: ls,
+                        line_end: a.last_end.1.max(ls),
+                    });
+                }
+            }
+            b't' | b'f' | b'n' | b'-' | b'+' | b'0'..=b'9' | b'.' => {
+                if let Some(a) = active.last_mut()
+                    && containers.len() == a.depth
+                    && a.cur_start.is_none()
+                {
+                    a.cur_start = Some((i, line));
+                }
+                while i + 1 < n
+                    && (src[i + 1].is_ascii_alphanumeric()
+                        || matches!(src[i + 1], b'.' | b'+' | b'-' | b'_'))
+                {
+                    i += 1;
+                }
+                if let Some(a) = active.last_mut()
+                    && containers.len() == a.depth
+                {
+                    a.last_end = (i + 1, line);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    arrays.sort_by_key(|a| a.open_byte);
+    arrays
+}
+
+fn bytes_have_json_signal_word(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    let n = bytes.len();
+    let mut buf = [0u8; 32];
+    let mut prev_caused = false;
+    let mut prev_timed = false;
+    let mut prev_end = 0usize;
+    while i < n {
+        if bytes[i].is_ascii_alphanumeric() {
+            let start = i;
+            while i < n && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let gap_ws = start > prev_end
+                && bytes[prev_end..start]
+                    .iter()
+                    .all(|&b| b == b' ' || b == b'\t');
+            let w = &bytes[start..i];
+            if w.len() >= 6
+                && w[0].is_ascii_uppercase()
+                && (w.ends_with(b"Error") || w.ends_with(b"Exception"))
+            {
+                return true;
+            }
+            if w.len() <= buf.len() {
+                for (dst, &src) in buf.iter_mut().zip(w) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                let lw = &buf[..w.len()];
+                if gap_ws && ((prev_caused && lw == b"by") || (prev_timed && lw == b"out")) {
+                    return true;
+                }
+                if matches!(
+                    lw,
+                    b"error"
+                        | b"panic"
+                        | b"panicked"
+                        | b"fatal"
+                        | b"critical"
+                        | b"exception"
+                        | b"failed"
+                        | b"failure"
+                        | b"timeout"
+                        | b"timedout"
+                        | b"denied"
+                        | b"rejected"
+                ) {
+                    return true;
+                }
+                prev_caused = lw == b"caused";
+                prev_timed = lw == b"timed";
+            } else {
+                prev_caused = false;
+                prev_timed = false;
+            }
+            prev_end = i;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignalKeyKind {
+    Error,
+    Timeout,
+}
+
+fn classify_json_signal_key(key: &[u8]) -> Option<SignalKeyKind> {
+    let mut i = 0;
+    let n = key.len();
+    let mut buf = [0u8; 32];
+    let mut has_timeout = false;
+    let mut has_unit = false;
+    while i < n {
+        if key[i].is_ascii_alphanumeric() {
+            let start = i;
+            i += 1;
+            while i < n && key[i].is_ascii_alphanumeric() {
+                let prev = key[i - 1];
+                let cur = key[i];
+                let next_lower = i + 1 < n && key[i + 1].is_ascii_lowercase();
+                if ((prev.is_ascii_lowercase() || prev.is_ascii_digit())
+                    && cur.is_ascii_uppercase())
+                    || (prev.is_ascii_uppercase() && cur.is_ascii_uppercase() && next_lower)
+                {
+                    break;
+                }
+                i += 1;
+            }
+            let w = &key[start..i];
+            if w.len() <= buf.len() {
+                for (dst, &src) in buf.iter_mut().zip(w) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                let lw = &buf[..w.len()];
+                if matches!(
+                    lw,
+                    b"error"
+                        | b"err"
+                        | b"panic"
+                        | b"panicked"
+                        | b"fatal"
+                        | b"critical"
+                        | b"exception"
+                        | b"failed"
+                        | b"failure"
+                        | b"denied"
+                        | b"rejected"
+                ) {
+                    return Some(SignalKeyKind::Error);
+                }
+                if matches!(lw, b"timeout" | b"timedout") {
+                    has_timeout = true;
+                }
+                if matches!(
+                    lw,
+                    b"ms"
+                        | b"sec"
+                        | b"secs"
+                        | b"seconds"
+                        | b"s"
+                        | b"ns"
+                        | b"us"
+                        | b"min"
+                        | b"mins"
+                        | b"duration"
+                ) {
+                    has_unit = true;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if has_timeout && !has_unit {
+        Some(SignalKeyKind::Timeout)
+    } else {
+        None
+    }
+}
+
+fn is_falsy_json_string(val: &[u8]) -> bool {
+    let trimmed = std::str::from_utf8(val).unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "none" | "null" | "nil" | "false" | "ok" | "0"
+    )
+}
+
+fn json_elem_has_signal(raw: &[u8]) -> bool {
+    let mut i = 0;
+    let n = raw.len();
+    let mut signal_key: Option<SignalKeyKind> = None;
+    while i < n {
+        let c = raw[i];
+        match c {
+            b' ' | b'\t' | b'\r' | b'\n' | b':' => {}
+            b'"' | b'\'' => {
+                let s = i + 1;
+                i += 1;
+                while i < n && raw[i] != c {
+                    if raw[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                let text = &raw[s..i.min(n)];
+                let mut peek = i + 1;
+                while peek < n && raw[peek].is_ascii_whitespace() {
+                    peek += 1;
+                }
+                if peek < n && raw[peek] == b':' {
+                    signal_key = classify_json_signal_key(text);
+                } else {
+                    match signal_key.take() {
+                        Some(SignalKeyKind::Error) if !is_falsy_json_string(text) => return true,
+                        Some(SignalKeyKind::Timeout)
+                            if !is_falsy_json_string(text)
+                                && !is_duration_or_number(text.trim_ascii()) =>
+                        {
+                            return true;
+                        }
+                        _ => {}
+                    }
+                    if bytes_have_json_signal_word(text) {
+                        return true;
+                    }
+                }
+            }
+            b't' | b'f' | b'n' => {
+                let start = i;
+                while i + 1 < n && raw[i + 1].is_ascii_alphanumeric() {
+                    i += 1;
+                }
+                let word = &raw[start..=i];
+                if signal_key.take().is_some() && word == b"true" {
+                    return true;
+                }
+            }
+            b'-' | b'+' | b'0'..=b'9' => {
+                let start = i;
+                while i + 1 < n
+                    && (raw[i + 1].is_ascii_alphanumeric()
+                        || matches!(raw[i + 1], b'.' | b'+' | b'-'))
+                {
+                    i += 1;
+                }
+                let num = &raw[start..=i];
+                if signal_key.take() == Some(SignalKeyKind::Error)
+                    && num.iter().any(|&b| matches!(b, b'1'..=b'9'))
+                {
+                    return true;
+                }
+            }
+            b'{' | b'[' => {
+                if signal_key.take() == Some(SignalKeyKind::Error) {
+                    let close = if c == b'{' { b'}' } else { b']' };
+                    let mut peek = i + 1;
+                    while peek < n && raw[peek].is_ascii_whitespace() {
+                        peek += 1;
+                    }
+                    if peek < n && raw[peek] != close {
+                        return true;
+                    }
+                }
+            }
+            b',' | b'}' | b']' => {
+                signal_key = None;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_line_clean_json_arrays(arrays: &[LargeJsonArray]) -> bool {
+    arrays.iter().all(|arr| {
+        if arr.elems.is_empty() || arr.open_line >= arr.close_line {
+            return false;
+        }
+        if arr.open_line >= arr.elems[0].line_start {
+            return false;
+        }
+        if arr.elems[arr.elems.len() - 1].line_end >= arr.close_line {
+            return false;
+        }
+        arr.elems
+            .windows(2)
+            .all(|w| w[0].line_end < w[1].line_start)
+    })
+}
+
+fn collapse_json_arrays(src: &Source, disp: &str, numbers: bool, max: usize) -> Option<String> {
+    if max < 160 {
+        return None;
+    }
+    let arrays = scan_json_large_arrays(&src.data);
+    if arrays.is_empty() {
+        return None;
+    }
+    let full_bytes = numbered_bytes(src, 0, src.line_count().saturating_sub(1), numbers);
+    let out = if is_line_clean_json_arrays(&arrays) {
+        collapse_json_line_clean(src, disp, numbers, max, &arrays)?
+    } else {
+        collapse_json_compact(src, disp, numbers, max, &arrays)?
+    };
+    if out.len() <= max && out.len() * 10 < full_bytes * 9 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn collapse_json_line_clean(
+    src: &Source,
+    disp: &str,
+    numbers: bool,
+    max: usize,
+    arrays: &[LargeJsonArray],
+) -> Option<String> {
+    let n_lines = src.line_count();
+    let line_cap = MAX_LINE.min(max / 2).max(80);
+    let mut scratch = String::with_capacity(256);
+    let mut inside_array = vec![false; n_lines];
+    for arr in arrays {
+        for flag in inside_array
+            .iter_mut()
+            .take(arr.close_line.min(n_lines))
+            .skip((arr.open_line + 1).min(n_lines))
+        {
+            *flag = true;
+        }
+    }
+    let mut enclosing_bytes = 0usize;
+    for (li, &in_arr) in inside_array.iter().enumerate() {
+        if !in_arr {
+            enclosing_bytes += rendered_line_bytes(src, li, numbers, line_cap, &mut scratch);
+        }
+    }
+    let marker_est = disp.len() + 88;
+    let footer_reserve = 96;
+    let budget_cap = max.saturating_sub(footer_reserve);
+    if enclosing_bytes + arrays.len() * marker_est >= budget_cap {
+        return None;
+    }
+    let elem_bytes: Vec<Vec<usize>> = arrays
+        .iter()
+        .map(|arr| {
+            arr.elems
+                .iter()
+                .map(|e| {
+                    (e.line_start..=e.line_end)
+                        .map(|li| rendered_line_bytes(src, li, numbers, line_cap, &mut scratch))
+                        .sum()
+                })
+                .collect()
+        })
+        .collect();
+    let elem_signals: Vec<Vec<bool>> = arrays
+        .iter()
+        .map(|arr| {
+            arr.elems
+                .iter()
+                .map(|e| json_elem_has_signal(&src.data[e.byte_start..e.byte_end]))
+                .collect()
+        })
+        .collect();
+    let mut kept: Vec<Vec<bool>> = arrays.iter().map(|a| vec![false; a.elems.len()]).collect();
+    let mut gaps: Vec<usize> = vec![1; arrays.len()];
+    let mut used = enclosing_bytes;
+    let total_gaps = |gaps: &[usize]| -> usize { gaps.iter().sum() };
+    let try_keep_elem = |ai: usize,
+                         ei: usize,
+                         kept: &mut [Vec<bool>],
+                         gaps: &mut [usize],
+                         used: &mut usize|
+     -> bool {
+        if kept[ai][ei] {
+            return true;
+        }
+        let len = kept[ai].len();
+        let eb = elem_bytes[ai][ei];
+        let left_false = ei > 0 && !kept[ai][ei - 1];
+        let right_false = ei + 1 < len && !kept[ai][ei + 1];
+        let new_arr_gaps = match (left_false, right_false) {
+            (true, true) => gaps[ai] + 1,
+            (false, false) => gaps[ai].saturating_sub(1),
+            _ => gaps[ai],
+        };
+        let new_total_gaps = total_gaps(gaps) - gaps[ai] + new_arr_gaps;
+        if *used + eb + new_total_gaps * marker_est > budget_cap {
+            return false;
+        }
+        kept[ai][ei] = true;
+        *used += eb;
+        gaps[ai] = new_arr_gaps;
+        true
+    };
+    for (ai, arr) in arrays.iter().enumerate() {
+        let len = arr.elems.len();
+        for ei in 0..JSON_HEAD_ITEMS.min(len) {
+            if !try_keep_elem(ai, ei, &mut kept, &mut gaps, &mut used) {
+                break;
+            }
+        }
+        let tail_start = len.saturating_sub(JSON_TAIL_ITEMS);
+        for ei in (tail_start..len).rev() {
+            if !try_keep_elem(ai, ei, &mut kept, &mut gaps, &mut used) {
+                break;
+            }
+        }
+        if kept[ai].iter().all(|&k| !k) {
+            return None;
+        }
+    }
+    let mut seen_sigs = HashSet::new();
+    for (ai, arr) in arrays.iter().enumerate() {
+        for (ei, e) in arr.elems.iter().enumerate() {
+            if elem_signals[ai][ei] && !kept[ai][ei] {
+                let sig = normalize_sig(&src.data[e.byte_start..e.byte_end]);
+                if seen_sigs.insert(sig) {
+                    let _ = try_keep_elem(ai, ei, &mut kept, &mut gaps, &mut used);
+                }
+            }
+        }
+    }
+    for (ai, arr) in arrays.iter().enumerate() {
+        for ei in 0..arr.elems.len() {
+            if elem_signals[ai][ei] && !kept[ai][ei] {
+                let _ = try_keep_elem(ai, ei, &mut kept, &mut gaps, &mut used);
+            }
+        }
+    }
+    for (ai, arr) in arrays.iter().enumerate() {
+        for ei in 1..arr.elems.len().saturating_sub(1) {
+            if !kept[ai][ei]
+                && kept[ai][ei - 1]
+                && kept[ai][ei + 1]
+                && elem_bytes[ai][ei] <= marker_est
+            {
+                let _ = try_keep_elem(ai, ei, &mut kept, &mut gaps, &mut used);
+            }
+        }
+    }
+    let any_elided = kept.iter().any(|k| k.iter().any(|&v| !v));
+    if !any_elided {
+        return None;
+    }
+    let mut out = String::with_capacity(used + total_gaps(&gaps) * marker_est + 64);
+    let mut arr_pos = 0usize;
+    let mut li = 0usize;
+    while li < n_lines {
+        if arr_pos < arrays.len() && li == arrays[arr_pos].open_line + 1 {
+            let arr = &arrays[arr_pos];
+            let mut ei = 0;
+            while ei < arr.elems.len() {
+                if kept[arr_pos][ei] {
+                    let e = &arr.elems[ei];
+                    for row in e.line_start..=e.line_end {
+                        render::push_line(&mut out, row + 1, src.line(row), numbers, line_cap);
+                    }
+                    ei += 1;
+                } else {
+                    let r_start = ei;
+                    while ei < arr.elems.len() && !kept[arr_pos][ei] {
+                        ei += 1;
+                    }
+                    let count = ei - r_start;
+                    let s1 = arr.elems[r_start].line_start + 1;
+                    let e1 = arr.elems[ei - 1].line_end + 1;
+                    out.push_str(&format!(
+                        "⋯ {} elided (lines {s1}-{e1}; read {disp}:{s1}-{e1} for full range)\n",
+                        count_unit(count, "item", "items")
+                    ));
+                }
+            }
+            li = arr.close_line;
+            arr_pos += 1;
+            continue;
+        }
+        render::push_line(&mut out, li + 1, src.line(li), numbers, line_cap);
+        li += 1;
+    }
+    let omitted_signals: usize = arrays
+        .iter()
+        .enumerate()
+        .map(|(ai, arr)| {
+            (0..arr.elems.len())
+                .filter(|&ei| elem_signals[ai][ei] && !kept[ai][ei])
+                .count()
+        })
+        .sum();
+    if omitted_signals > 0 {
+        out.push_str(&format!(
+            "⋯ {omitted_signals} more matching items elided to fit budget (use search for all matches)\n"
+        ));
+    }
+    Some(out)
+}
+
+fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &s[..end]
+}
+
+fn collapse_json_compact(
+    src: &Source,
+    disp: &str,
+    numbers: bool,
+    max: usize,
+    arrays: &[LargeJsonArray],
+) -> Option<String> {
+    let arr = arrays.iter().max_by_key(|a| a.elems.len())?;
+    let len = arr.elems.len();
+    let n_lines = src.line_count();
+    if n_lines == 0 {
+        return None;
+    }
+    let line_cap = MAX_LINE.min(max / 3).max(80);
+    let marker_est = disp.len() + 88;
+    let footer_reserve = 96;
+    let budget_cap = max.saturating_sub(footer_reserve);
+    if budget_cap < 180 {
+        return None;
+    }
+    let arr_open_line = arr.open_line.min(n_lines - 1);
+    let arr_close_line = arr.close_line.min(n_lines - 1);
+    let open_line_start = src.offset_of_line(arr_open_line).min(arr.open_byte);
+    let prefix_slice = &src.data[open_line_start..=arr.open_byte];
+    let close_line_end = if arr_close_line + 1 < n_lines {
+        src.offset_of_line(arr_close_line + 1)
+    } else {
+        src.data.len()
+    };
+    let mut suffix_end = close_line_end.max(arr.close_byte);
+    while suffix_end > arr.close_byte && matches!(src.data[suffix_end - 1], b'\n' | b'\r') {
+        suffix_end -= 1;
+    }
+    let suffix_slice = &src.data[arr.close_byte..suffix_end];
+    let mut prefix_line = String::new();
+    let p_cap = 200.min(line_cap);
+    if arr_open_line > 0 {
+        let head_lines = arr_open_line.min(6);
+        for li in 0..head_lines {
+            render::push_line(&mut prefix_line, li + 1, src.line(li), numbers, p_cap);
+        }
+        if arr_open_line > head_lines {
+            let omitted = arr_open_line - head_lines;
+            prefix_line.push_str(&format!(
+                "⋯ {} elided (read {}:{}-{} for full lines)\n",
+                count_unit(omitted, "line", "lines"),
+                disp,
+                head_lines + 1,
+                arr_open_line
+            ));
+        }
+    }
+    if prefix_slice.len() <= p_cap {
+        render::push_line(
+            &mut prefix_line,
+            arr_open_line + 1,
+            prefix_slice,
+            numbers,
+            p_cap,
+        );
+    } else {
+        let lossy = String::from_utf8_lossy(prefix_slice);
+        let head = utf8_prefix(&lossy, p_cap.saturating_sub(4));
+        let mut p_buf = String::with_capacity(head.len() + 4);
+        p_buf.push_str(head);
+        p_buf.push_str("...[");
+        render::push_line(
+            &mut prefix_line,
+            arr_open_line + 1,
+            p_buf.as_bytes(),
+            numbers,
+            p_cap,
+        );
+    }
+    let mut suffix_line = String::new();
+    if suffix_slice.len() <= p_cap {
+        render::push_line(
+            &mut suffix_line,
+            arr_close_line + 1,
+            suffix_slice,
+            numbers,
+            p_cap,
+        );
+    } else {
+        render::push_line(
+            &mut suffix_line,
+            arr_close_line + 1,
+            b"]...",
+            numbers,
+            p_cap,
+        );
+    }
+    let after_start = arr_close_line + 1;
+    if after_start < n_lines {
+        let tail_end = (after_start + 4).min(n_lines);
+        for li in after_start..tail_end {
+            render::push_line(&mut suffix_line, li + 1, src.line(li), numbers, p_cap);
+        }
+        if n_lines > tail_end {
+            let omitted = n_lines - tail_end;
+            suffix_line.push_str(&format!(
+                "⋯ {} elided (read {}:{}-{} for full lines)\n",
+                count_unit(omitted, "line", "lines"),
+                disp,
+                tail_end + 1,
+                n_lines
+            ));
+        }
+    }
+    let push_elem_compact = |out: &mut String, e: &JsonElemSpan| {
+        let raw = &src.data[e.byte_start..e.byte_end];
+        for (off, seg) in raw.split(|&b| b == b'\n').enumerate() {
+            let seg = seg.strip_suffix(b"\r").unwrap_or(seg);
+            render::push_line(out, e.line_start + off + 1, seg, numbers, line_cap);
+        }
+    };
+    let mut scratch = String::with_capacity(256);
+    let elem_bytes: Vec<usize> = arr
+        .elems
+        .iter()
+        .map(|e| {
+            scratch.clear();
+            push_elem_compact(&mut scratch, e);
+            scratch.len()
+        })
+        .collect();
+    let elem_signals: Vec<bool> = arr
+        .elems
+        .iter()
+        .map(|e| json_elem_has_signal(&src.data[e.byte_start..e.byte_end]))
+        .collect();
+    let base_used = prefix_line.len() + suffix_line.len();
+    if base_used + marker_est >= budget_cap {
+        return None;
+    }
+    let mut sel = GapSelect::new(len, base_used, marker_est, budget_cap);
+    for (ei, &eb) in elem_bytes.iter().enumerate().take(JSON_HEAD_ITEMS.min(len)) {
+        if sel.try_keep(ei, eb).is_none() && !sel.kept[ei] {
+            break;
+        }
+    }
+    let tail_start = len.saturating_sub(JSON_TAIL_ITEMS);
+    for ei in (tail_start..len).rev() {
+        if sel.try_keep(ei, elem_bytes[ei]).is_none() && !sel.kept[ei] {
+            break;
+        }
+    }
+    if sel.kept.iter().all(|&k| !k) {
+        return None;
+    }
+    let mut seen_sigs = HashSet::new();
+    for (ei, e) in arr.elems.iter().enumerate() {
+        if elem_signals[ei] && !sel.kept[ei] {
+            let sig = normalize_sig(&src.data[e.byte_start..e.byte_end]);
+            if seen_sigs.insert(sig) {
+                let _ = sel.try_keep(ei, elem_bytes[ei]);
+            }
+        }
+    }
+    for (ei, &eb) in elem_bytes.iter().enumerate() {
+        if elem_signals[ei] && !sel.kept[ei] {
+            let _ = sel.try_keep(ei, eb);
+        }
+    }
+    if sel.kept.iter().all(|&k| k) {
+        return None;
+    }
+    let mut out = String::with_capacity(sel.used + sel.gaps * marker_est + 64);
+    out.push_str(&prefix_line);
+    let mut ei = 0;
+    while ei < len {
+        if sel.kept[ei] {
+            push_elem_compact(&mut out, &arr.elems[ei]);
+            ei += 1;
+        } else {
+            let r_start = ei;
+            while ei < len && !sel.kept[ei] {
+                ei += 1;
+            }
+            let count = ei - r_start;
+            let s1 = arr.elems[r_start].line_start + 1;
+            let e1 = arr.elems[ei - 1].line_end + 1;
+            out.push_str(&format!(
+                "⋯ {} elided (lines {s1}-{e1}; read {disp}:{s1}-{e1} for full range)\n",
+                count_unit(count, "item", "items")
+            ));
+        }
+    }
+    out.push_str(&suffix_line);
+    let omitted_signals = (0..len)
+        .filter(|&ei| elem_signals[ei] && !sel.kept[ei])
+        .count();
+    if omitted_signals > 0 {
+        out.push_str(&format!(
+            "⋯ {omitted_signals} more matching items elided to fit budget (use search for all matches)\n"
+        ));
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1642,5 +3362,114 @@ mod tests {
             (Some("node_modules/@types/node/index.d.ts"), None)
         );
         assert_eq!(p("`src/a.rs`").path.as_deref(), Some("src/a.rs"));
+    }
+
+    #[test]
+    fn log_signal_classification_and_negated_kv() {
+        assert_eq!(
+            classify_log_line(b"2026-11-18T10:00:01Z INFO healthy errors=0 failed=0 error=null"),
+            LogTier::None
+        );
+        assert_eq!(
+            classify_log_line(b"2026-11-18T10:00:02Z ERROR db connection refused"),
+            LogTier::Error
+        );
+        assert_eq!(
+            classify_log_line(b"thread 'worker' panicked at src/pool.rs:42"),
+            LogTier::Error
+        );
+        assert_eq!(
+            classify_log_line(b"Caused by: connection reset by peer"),
+            LogTier::Error
+        );
+        assert_eq!(
+            classify_log_line(b"ValueError: invalid payload"),
+            LogTier::Error
+        );
+        assert_eq!(
+            classify_log_line(b"2026-11-18T10:00:03Z WARN slow query 1200ms"),
+            LogTier::Warn
+        );
+        assert_eq!(
+            classify_log_line(b"    at com.example.Service.handle(Service.java:88)"),
+            LogTier::Frame
+        );
+        assert_eq!(
+            classify_log_line(b"  File \"/app/server.py\", line 42, in run"),
+            LogTier::Frame
+        );
+        assert_eq!(
+            classify_log_line(b"  ---> src/main.rs:19:5"),
+            LogTier::Frame
+        );
+        assert_eq!(
+            classify_log_line(b"ERROR: null pointer dereference"),
+            LogTier::Error
+        );
+        assert_eq!(
+            classify_log_line(b"panic: nil pointer dereference"),
+            LogTier::Error
+        );
+        assert_eq!(
+            classify_log_line(b"ERROR: 0 healthy backends"),
+            LogTier::Error
+        );
+        assert_eq!(
+            classify_log_line(b"ERROR: none of the replicas responded"),
+            LogTier::Error
+        );
+        assert_eq!(
+            classify_log_line(br#"{"level":"info","error":null,"failed":false,"timeout_ms":5000}"#),
+            LogTier::None
+        );
+        assert_eq!(
+            classify_log_line(b"2026-11-18 INFO error_count=0 timeout=\"30s\" error=\"null\""),
+            LogTier::None
+        );
+        assert_eq!(
+            classify_log_line(br#"{"level":"info","error":"connection refused","failed":false}"#),
+            LogTier::Error
+        );
+    }
+
+    #[test]
+    fn json_signal_detection_ignores_falsy_error_keys() {
+        assert!(!json_elem_has_signal(
+            br#"{"id":1,"level":"info","error":null,"failed":false,"error_count":0,"timeout_ms":5000,"timeout":"30s"}"#
+        ));
+        assert!(!json_elem_has_signal(
+            br#"{"id":10,"hasError":false,"isFailed":false,"errorCount":0,"lastError":"","timeout":"500ms"}"#
+        ));
+        assert!(json_elem_has_signal(
+            br#"{"id":11,"hasError":true,"msg":"ok"}"#
+        ));
+        assert!(json_elem_has_signal(br#"{"id":12,"isFailed":true}"#));
+        assert!(json_elem_has_signal(br#"{"id":13,"errorCount":2}"#));
+        assert!(json_elem_has_signal(br#"{"id":14,"lastError":"boom"}"#));
+        assert!(json_elem_has_signal(
+            br#"{"id":2,"level":"error","msg":"charge declined"}"#
+        ));
+        assert!(json_elem_has_signal(
+            br#"{"id":3,"status":"failed","msg":"webhook"}"#
+        ));
+        assert!(json_elem_has_signal(br#"{"id":4,"error":"disk full"}"#));
+        assert!(json_elem_has_signal(br#"{"id":5,"failed":true}"#));
+        assert!(json_elem_has_signal(
+            br#"{"id":6,"reason":"permission denied"}"#
+        ));
+        assert!(json_elem_has_signal(br#"{"id":7,"status":"rejected"}"#));
+        assert!(json_elem_has_signal(
+            br#"{"id":8,"error":{"code":500,"detail":"boom"}}"#
+        ));
+        assert!(!json_elem_has_signal(br#"{"id":9,"error":{}}"#));
+    }
+
+    #[test]
+    fn normalize_sig_groups_numeric_variants() {
+        let a = normalize_sig(b"2026-11-18T10:00:01Z ERROR req=101 db pool exhausted shard=3");
+        let b = normalize_sig(b"2026-11-18T10:05:19Z ERROR req=999 db pool exhausted shard=7");
+        let c = normalize_sig(b"2026-11-18T10:06:00Z PANIC worker thread died");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
     }
 }

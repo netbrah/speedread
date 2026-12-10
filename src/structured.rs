@@ -7,6 +7,20 @@
 use crate::lang::LangId;
 use crate::outline::{Kind, Outline, Symbol, Visibility, clip, squash};
 
+const MAX_JSON_SYMBOLS: usize = 2000;
+const MAX_TOML_KEYS_PER_SECTION: usize = 128;
+const MAX_TOML_KEYS_TOTAL: usize = 2000;
+const MAX_SAMPLE_KEYS: usize = 4;
+const SHORT_SCALAR_MAX: usize = 24;
+
+fn count_keys(n: usize) -> String {
+    if n == 1 {
+        "1 key".to_string()
+    } else {
+        format!("{n} keys")
+    }
+}
+
 pub fn outline(lang: LangId, src: &[u8], lines: &[u32]) -> Outline {
     let symbols = match lang {
         LangId::Markdown => markdown(src, lines),
@@ -187,14 +201,40 @@ fn push_heading(
     levels.push(level);
 }
 
-/// JSON / JSONC: object members up to depth 3 with exact line ranges.
+fn format_key_sample(keys: &[String], total: usize) -> String {
+    let mut out = String::from("{");
+    for (i, k) in keys.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(k);
+    }
+    if total > keys.len() {
+        if !keys.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str("...");
+    }
+    out.push('}');
+    out
+}
+
 fn json(src: &[u8]) -> Vec<Symbol> {
     const MAX_DEPTH: usize = 3;
     struct Frame {
         object: bool,
         expecting_key: bool,
+        awaiting_value: bool,
+        is_root_array: bool,
         member: Option<usize>,
+        owner_sym: Option<usize>,
         member_value_line: u32,
+        count: usize,
+        in_elem: bool,
+        all_elem_objects: bool,
+        first_elem_keys: Vec<String>,
+        first_elem_total_keys: usize,
+        record_keys_for_parent_array: bool,
     }
     let mut syms: Vec<Symbol> = Vec::new();
     let mut stack: Vec<Frame> = Vec::new();
@@ -214,6 +254,32 @@ fn json(src: &[u8]) -> Vec<Symbol> {
                 if ce > cs {
                     syms[m].collapse = Some((cs, ce));
                 }
+            }
+        }
+    };
+    let set_json_shape =
+        |syms: &mut Vec<Symbol>, idx: usize, is_root_array: bool, shape: String| {
+            if is_root_array {
+                syms[idx].label = shape.clone();
+            } else {
+                let key_disp = clip(&syms[idx].name, 80);
+                syms[idx].label = clip(&format!("\"{key_disp}\": {shape}"), 120);
+            }
+            syms[idx].value_shape = Some(shape);
+        };
+    let record_scalar = |syms: &mut Vec<Symbol>, stack: &mut [Frame], shape: &str| {
+        if let Some(top) = stack.last_mut() {
+            if top.object {
+                if top.awaiting_value {
+                    top.awaiting_value = false;
+                    if let Some(m) = top.member {
+                        set_json_shape(syms, m, false, shape.to_string());
+                    }
+                }
+            } else if !top.in_elem {
+                top.in_elem = true;
+                top.count += 1;
+                top.all_elem_objects = false;
             }
         }
     };
@@ -247,18 +313,23 @@ fn json(src: &[u8]) -> Vec<Symbol> {
                 while i < n && src[i] != q {
                     if src[i] == b'\\' {
                         i += 1;
+                        if i < n && src[i] == b'\n' {
+                            line += 1;
+                        }
                     } else if src[i] == b'\n' {
                         line += 1;
                     }
                     i += 1;
                 }
-                let key_text = String::from_utf8_lossy(&src[s..i.min(n)]).into_owned();
                 if let Some(f) = stack.last_mut()
                     && f.object
                     && f.expecting_key
                 {
-                    pending_key = Some((key_text, start_line));
+                    let text = String::from_utf8_lossy(&src[s..i.min(n)]).into_owned();
+                    pending_key = Some((text, start_line));
                     f.expecting_key = false;
+                } else {
+                    record_scalar(&mut syms, &mut stack, "str");
                 }
                 last_sig = line;
             }
@@ -267,10 +338,21 @@ fn json(src: &[u8]) -> Vec<Symbol> {
                 if let Some((key, kline)) = pending_key.take()
                     && in_object
                 {
-                    let depth = stack.len();
-                    if depth <= MAX_DEPTH {
-                        let parent = if depth >= 2 {
-                            stack[depth - 2].member
+                    let stack_len = stack.len();
+                    let record_for_parent = stack[stack_len - 1].record_keys_for_parent_array;
+                    stack[stack_len - 1].count += 1;
+                    stack[stack_len - 1].awaiting_value = true;
+                    if record_for_parent && stack_len >= 2 {
+                        let arr = &mut stack[stack_len - 2];
+                        arr.first_elem_total_keys += 1;
+                        if arr.first_elem_keys.len() < MAX_SAMPLE_KEYS {
+                            arr.first_elem_keys.push(clip(&key, 24));
+                        }
+                    }
+                    let all_objects = stack.iter().all(|f| f.object);
+                    if all_objects && stack_len <= MAX_DEPTH && syms.len() < MAX_JSON_SYMBOLS {
+                        let parent = if stack_len >= 2 {
+                            stack[stack_len - 2].member
                         } else {
                             None
                         };
@@ -284,7 +366,7 @@ fn json(src: &[u8]) -> Vec<Symbol> {
                             end: kline,
                             collapse: None,
                             parent: parent.map(|p| p as u32),
-                            depth: (depth - 1) as u16,
+                            depth: (stack_len - 1) as u16,
                             visibility: Visibility::Unknown,
                             is_test: false,
                             attrs: Vec::new(),
@@ -300,11 +382,62 @@ fn json(src: &[u8]) -> Vec<Symbol> {
                 last_sig = line;
             }
             b'{' | b'[' => {
+                let is_obj = c == b'{';
+                let mut record_keys_for_parent_array = false;
+                let mut owner_sym = None;
+                let mut is_root_array = false;
+                if let Some(top) = stack.last_mut() {
+                    if top.object {
+                        if top.awaiting_value {
+                            top.awaiting_value = false;
+                            owner_sym = top.member;
+                        }
+                    } else if !top.in_elem {
+                        top.in_elem = true;
+                        top.count += 1;
+                        if is_obj {
+                            if top.first_elem_total_keys == 0 {
+                                record_keys_for_parent_array = true;
+                            }
+                        } else {
+                            top.all_elem_objects = false;
+                        }
+                    }
+                } else if !is_obj && syms.len() < MAX_JSON_SYMBOLS {
+                    syms.push(Symbol {
+                        kind: Kind::Key,
+                        label: "array".to_string(),
+                        name: "[]".to_string(),
+                        scope: None,
+                        start: line,
+                        def: line,
+                        end: line,
+                        collapse: None,
+                        parent: None,
+                        depth: 0,
+                        visibility: Visibility::Unknown,
+                        is_test: false,
+                        attrs: Vec::new(),
+                        container_sig: None,
+                        value_shape: None,
+                    });
+                    owner_sym = Some(syms.len() - 1);
+                    is_root_array = true;
+                }
                 stack.push(Frame {
-                    object: c == b'{',
-                    expecting_key: c == b'{',
+                    object: is_obj,
+                    expecting_key: is_obj,
+                    awaiting_value: false,
+                    is_root_array,
                     member: None,
+                    owner_sym,
                     member_value_line: line,
+                    count: 0,
+                    in_elem: false,
+                    all_elem_objects: !is_obj,
+                    first_elem_keys: Vec::new(),
+                    first_elem_total_keys: 0,
+                    record_keys_for_parent_array,
                 });
                 last_sig = line;
             }
@@ -312,23 +445,68 @@ fn json(src: &[u8]) -> Vec<Symbol> {
                 pending_key = None;
                 if let Some(mut f) = stack.pop() {
                     close_member(&mut syms, &mut f, last_sig);
+                    if let Some(owner) = f.owner_sym {
+                        if f.is_root_array {
+                            syms[owner].end = line.max(syms[owner].start);
+                        }
+                        let shape = if f.object {
+                            format!("obj({})", count_keys(f.count))
+                        } else if f.count > 0 && f.all_elem_objects && f.first_elem_total_keys > 0 {
+                            format!(
+                                "array[{}] of {}",
+                                f.count,
+                                format_key_sample(&f.first_elem_keys, f.first_elem_total_keys)
+                            )
+                        } else {
+                            format!("array[{}]", f.count)
+                        };
+                        set_json_shape(&mut syms, owner, f.is_root_array, shape);
+                    }
                 }
                 last_sig = line;
             }
             b',' => {
-                if let Some(f) = stack.last_mut()
-                    && f.object
-                {
-                    close_member(&mut syms, f, last_sig);
-                    f.expecting_key = true;
+                if let Some(f) = stack.last_mut() {
+                    if f.object {
+                        close_member(&mut syms, f, last_sig);
+                        f.expecting_key = true;
+                        f.awaiting_value = false;
+                    } else {
+                        f.in_elem = false;
+                    }
                 }
+                last_sig = line;
+            }
+            b't' | b'f' | b'n' => {
+                let start = i;
+                while i + 1 < n && (src[i + 1].is_ascii_alphanumeric() || src[i + 1] == b'_') {
+                    i += 1;
+                }
+                let word = &src[start..=i];
+                let shape = match word {
+                    b"true" | b"false" => Some("bool"),
+                    b"null" => Some("null"),
+                    _ => None,
+                };
+                if let Some(sh) = shape {
+                    record_scalar(&mut syms, &mut stack, sh);
+                }
+                last_sig = line;
+            }
+            b'-' | b'+' | b'0'..=b'9' | b'.' => {
+                while i + 1 < n
+                    && (src[i + 1].is_ascii_alphanumeric()
+                        || matches!(src[i + 1], b'.' | b'+' | b'-'))
+                {
+                    i += 1;
+                }
+                record_scalar(&mut syms, &mut stack, "num");
                 last_sig = line;
             }
             _ => last_sig = line,
         }
         i += 1;
     }
-    // Keep top-level members with children visible in skeletons.
     let mut has_child = vec![false; syms.len()];
     for s in &syms {
         if let Some(p) = s.parent {
@@ -343,17 +521,375 @@ fn json(src: &[u8]) -> Vec<Symbol> {
             s.collapse = None;
         }
     }
-    // Depth-2 members only matter when their parent is expanded; drop them from
-    // collapsible consideration but keep them for lookups.
     syms
 }
 
-/// YAML: mapping keys at the first two nesting levels.
+fn strip_unquoted_hash_comment(s: &str) -> &str {
+    let b = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < b.len() {
+        match quote {
+            Some(q) => {
+                if q == b'"' && b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == q {
+                    quote = None;
+                }
+            }
+            None => match b[i] {
+                b'"' | b'\'' => quote = Some(b[i]),
+                b'#' if i == 0 || b[i - 1].is_ascii_whitespace() => {
+                    return s[..i].trim_end();
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    s.trim_end()
+}
+
+fn is_yaml_int(s: &str) -> bool {
+    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if s.is_empty() {
+        return false;
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit() || b == b'_');
+    }
+    if let Some(oct) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
+        return !oct.is_empty() && oct.bytes().all(|b| matches!(b, b'0'..=b'7' | b'_'));
+    }
+    s.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && s.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+}
+
+fn is_yaml_float(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        ".inf" | "+.inf" | "-.inf" | ".nan" | "inf" | "+inf" | "-inf" | "nan"
+    ) {
+        return true;
+    }
+    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if s.is_empty() || !s.bytes().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let has_dot_or_exp = s.contains('.') || s.contains('e') || s.contains('E');
+    if !has_dot_or_exp {
+        return false;
+    }
+    s.replace('_', "").parse::<f64>().is_ok()
+}
+
+fn strip_yaml_prefix_props(rest: &str) -> &str {
+    let mut v = strip_unquoted_hash_comment(rest).trim();
+    while v.starts_with('&') || v.starts_with('!') {
+        match v.find(|c: char| c.is_ascii_whitespace()) {
+            Some(pos) => v = v[pos..].trim_start(),
+            None => return "",
+        }
+    }
+    v
+}
+
+fn update_yaml_flow_depth(s: &str, depth: &mut usize) {
+    let b = strip_unquoted_hash_comment(s).as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match quote {
+            Some(q) => {
+                if q == b'"' && c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                b'"' | b'\'' => quote = Some(c),
+                b'[' | b'{' => *depth += 1,
+                b']' | b'}' => *depth = depth.saturating_sub(1),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+}
+
+fn count_flow_items(s: &str, open: u8, close: u8) -> usize {
+    let b = s.as_bytes();
+    if b.is_empty() || b[0] != open {
+        return 0;
+    }
+    let inner = &b[1..];
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut count = 0usize;
+    let mut has_token = false;
+    let mut i = 0;
+    while i < inner.len() {
+        let c = inner[i];
+        match quote {
+            Some(q) => {
+                if q == b'"' && c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                b'"' | b'\'' => {
+                    quote = Some(c);
+                    has_token = true;
+                }
+                b'[' | b'{' => {
+                    depth += 1;
+                    has_token = true;
+                }
+                c if c == close && depth == 0 => break,
+                b']' | b'}' => {
+                    depth = depth.saturating_sub(1);
+                }
+                b',' if depth == 0 => {
+                    if has_token {
+                        count += 1;
+                        has_token = false;
+                    }
+                }
+                c if !c.is_ascii_whitespace() => {
+                    has_token = true;
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    if has_token {
+        count += 1;
+    }
+    count
+}
+
+fn collect_yaml_flow_span(
+    first_val: &str,
+    start: usize,
+    end: usize,
+    src: &[u8],
+    lines: &[u32],
+) -> String {
+    let mut joined = String::from(first_val);
+    for row in (start + 1)..=end {
+        let l = line(src, lines, row);
+        let s = String::from_utf8_lossy(l);
+        let part = strip_unquoted_hash_comment(&s).trim();
+        if !part.is_empty() {
+            joined.push(' ');
+            joined.push_str(part);
+        }
+    }
+    joined
+}
+
+fn is_yaml_seq_line(t: &[u8]) -> bool {
+    t == b"-" || t.starts_with(b"- ") || t.starts_with(b"-\t")
+}
+
+fn infer_yaml_inline(
+    key: &str,
+    rest: &str,
+    start: usize,
+    end: usize,
+    src: &[u8],
+    lines: &[u32],
+) -> Option<(String, String)> {
+    let v = strip_yaml_prefix_props(rest);
+    if v.is_empty() {
+        return None;
+    }
+    if v.starts_with('|') || v.starts_with('>') {
+        return Some(("str".to_string(), format!("{key}: str")));
+    }
+    if v.starts_with('[') {
+        let n = if v.ends_with(']') {
+            count_flow_items(v, b'[', b']')
+        } else {
+            let joined = collect_yaml_flow_span(v, start, end, src, lines);
+            count_flow_items(&joined, b'[', b']')
+        };
+        let shape = format!("list[{n}]");
+        return Some((shape.clone(), format!("{key}: {shape}")));
+    }
+    if v.starts_with('{') {
+        let n = if v.ends_with('}') {
+            count_flow_items(v, b'{', b'}')
+        } else {
+            let joined = collect_yaml_flow_span(v, start, end, src, lines);
+            count_flow_items(&joined, b'{', b'}')
+        };
+        let shape = format!("map({})", count_keys(n));
+        return Some((shape.clone(), format!("{key}: {shape}")));
+    }
+    if matches!(v, "null" | "Null" | "NULL" | "~") {
+        return Some(("null".to_string(), format!("{key}: null")));
+    }
+    if matches!(v, "true" | "True" | "TRUE" | "false" | "False" | "FALSE") {
+        let bval = v.to_ascii_lowercase();
+        return Some(("bool".to_string(), format!("{key}: bool = {bval}")));
+    }
+    if is_yaml_int(v) {
+        return Some((
+            "int".to_string(),
+            format!("{key}: int = {}", clip(v, SHORT_SCALAR_MAX)),
+        ));
+    }
+    if is_yaml_float(v) {
+        return Some((
+            "float".to_string(),
+            format!("{key}: float = {}", clip(v, SHORT_SCALAR_MAX)),
+        ));
+    }
+    let unquoted = if (v.starts_with('"') && v.ends_with('"') && v.len() >= 2)
+        || (v.starts_with('\'') && v.ends_with('\'') && v.len() >= 2)
+    {
+        &v[1..v.len() - 1]
+    } else {
+        v
+    };
+    let char_len = unquoted.chars().count();
+    if char_len <= SHORT_SCALAR_MAX {
+        Some(("str".to_string(), format!("{key}: str = {v}")))
+    } else {
+        let shape = format!("str[{char_len}]");
+        Some((shape.clone(), format!("{key}: {shape}")))
+    }
+}
+
+fn infer_yaml_block(
+    key: &str,
+    key_indent: usize,
+    start: usize,
+    end: usize,
+    src: &[u8],
+    lines: &[u32],
+) -> (String, String) {
+    if end <= start {
+        return ("null".to_string(), format!("{key}: null"));
+    }
+    let mut child_ind: Option<usize> = None;
+    let mut is_seq = false;
+    let mut is_map = false;
+    for row in (start + 1)..=end {
+        let l = line(src, lines, row);
+        if is_blank(l) {
+            continue;
+        }
+        let ind = indent_of(l);
+        let t = &l[ind..];
+        if t.starts_with(b"#") || t.starts_with(b"---") || t.starts_with(b"...") {
+            continue;
+        }
+        if is_yaml_seq_line(t) && ind >= key_indent {
+            child_ind = Some(ind);
+            is_seq = true;
+            break;
+        }
+        if ind > key_indent {
+            child_ind = Some(ind);
+            is_map = find_yaml_colon(t).is_some();
+            break;
+        }
+        break;
+    }
+    let Some(ci) = child_ind else {
+        return ("null".to_string(), format!("{key}: null"));
+    };
+    if is_seq {
+        let mut count = 0usize;
+        let mut block_scalar: Option<usize> = None;
+        for row in (start + 1)..=end {
+            let l = line(src, lines, row);
+            if is_blank(l) {
+                continue;
+            }
+            let ind = indent_of(l);
+            if let Some(bi) = block_scalar {
+                if ind > bi {
+                    continue;
+                }
+                block_scalar = None;
+            }
+            let t = &l[ind..];
+            if t.starts_with(b"#") {
+                continue;
+            }
+            if ind == ci && is_yaml_seq_line(t) {
+                count += 1;
+            }
+            let rest_t = t.strip_prefix(b"- ").unwrap_or(t);
+            if let Some(colon) = find_yaml_colon(rest_t) {
+                let r = String::from_utf8_lossy(&rest_t[colon + 1..]);
+                let rv = strip_yaml_prefix_props(&r);
+                if rv.starts_with('|') || rv.starts_with('>') {
+                    block_scalar = Some(ind);
+                }
+            }
+        }
+        let shape = format!("list[{count}]");
+        return (shape.clone(), format!("{key}: {shape}"));
+    }
+    if is_map {
+        let mut count = 0usize;
+        let mut block_scalar: Option<usize> = None;
+        for row in (start + 1)..=end {
+            let l = line(src, lines, row);
+            if is_blank(l) {
+                continue;
+            }
+            let ind = indent_of(l);
+            if let Some(bi) = block_scalar {
+                if ind > bi {
+                    continue;
+                }
+                block_scalar = None;
+            }
+            let t = &l[ind..];
+            if t.starts_with(b"#") {
+                continue;
+            }
+            if ind == ci
+                && let Some(colon) = find_yaml_colon(t)
+            {
+                count += 1;
+                let r = String::from_utf8_lossy(&t[colon + 1..]);
+                let rv = strip_yaml_prefix_props(&r);
+                if rv.starts_with('|') || rv.starts_with('>') {
+                    block_scalar = Some(ind);
+                }
+            }
+        }
+        let shape = format!("map({})", count_keys(count));
+        return (shape.clone(), format!("{key}: {shape}"));
+    }
+    ("str".to_string(), format!("{key}: str"))
+}
+
 fn yaml(src: &[u8], lines: &[u32]) -> Vec<Symbol> {
     let mut syms: Vec<Symbol> = Vec::new();
     let mut levels: Vec<usize> = Vec::new();
+    let mut meta: Vec<(usize, String)> = Vec::new();
     let mut indents: Vec<usize> = Vec::new();
     let mut block_scalar_indent: Option<usize> = None;
+    let mut flow_depth: usize = 0;
     let n = lines.len();
     for i in 0..n {
         let l = line(src, lines, i);
@@ -371,6 +907,11 @@ fn yaml(src: &[u8], lines: &[u32]) -> Vec<Symbol> {
         if t.starts_with(b"#") || t.starts_with(b"---") || t.starts_with(b"...") {
             continue;
         }
+        if flow_depth > 0 {
+            let s = String::from_utf8_lossy(t);
+            update_yaml_flow_depth(&s, &mut flow_depth);
+            continue;
+        }
         let (t, ind) = if let Some(rest) = t.strip_prefix(b"- ") {
             (rest, ind + 2)
         } else {
@@ -386,10 +927,12 @@ fn yaml(src: &[u8], lines: &[u32]) -> Vec<Symbol> {
         }
         let rest = String::from_utf8_lossy(&t[colon + 1..]);
         let rest = rest.trim();
-        if rest.starts_with('|') || rest.starts_with('>') {
+        let val_head = strip_yaml_prefix_props(rest);
+        if val_head.starts_with('|') || val_head.starts_with('>') {
             block_scalar_indent = Some(ind);
+        } else if val_head.starts_with('[') || val_head.starts_with('{') {
+            update_yaml_flow_depth(val_head, &mut flow_depth);
         }
-        // Nesting level by indentation.
         while let Some(&top) = indents.last() {
             if top >= ind {
                 indents.pop();
@@ -423,9 +966,26 @@ fn yaml(src: &[u8], lines: &[u32]) -> Vec<Symbol> {
             value_shape: None,
         });
         levels.push(level);
+        meta.push((ind, rest.to_string()));
     }
     let last = n.saturating_sub(1) as u32;
     close_by_level(&mut syms, &levels, src, lines, last);
+    for (s, (key_ind, rest)) in syms.iter_mut().zip(meta.iter()) {
+        let (shape, label) =
+            infer_yaml_inline(&s.name, rest, s.start as usize, s.end as usize, src, lines)
+                .unwrap_or_else(|| {
+                    infer_yaml_block(
+                        &s.name,
+                        *key_ind,
+                        s.start as usize,
+                        s.end as usize,
+                        src,
+                        lines,
+                    )
+                });
+        s.value_shape = Some(shape);
+        s.label = clip(&label, 120);
+    }
     let mut has_child = vec![false; syms.len()];
     for s in &syms {
         if let Some(p) = s.parent {
@@ -460,75 +1020,688 @@ fn find_yaml_colon(t: &[u8]) -> Option<usize> {
     None
 }
 
-/// TOML: `[table]` and `[[array]]` headers.
+fn unquote_toml_seg(s: &str) -> String {
+    let s = s.trim();
+    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+    {
+        s[1..s.len() - 1].to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn split_toml_dotted(raw: &str) -> (Option<String>, String) {
+    let b = raw.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut last_dot: Option<usize> = None;
+    let mut i = 0;
+    while i < b.len() {
+        match quote {
+            Some(q) => {
+                if q == b'"' && b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == q {
+                    quote = None;
+                }
+            }
+            None => match b[i] {
+                b'"' | b'\'' => quote = Some(b[i]),
+                b'.' => last_dot = Some(i),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    match last_dot {
+        Some(pos) => {
+            let left = raw[..pos].trim();
+            let right = unquote_toml_seg(&raw[pos + 1..]);
+            if left.is_empty() {
+                (None, right)
+            } else {
+                let mut scope_parts = Vec::new();
+                let lb = left.as_bytes();
+                let mut q: Option<u8> = None;
+                let mut seg_start = 0;
+                let mut j = 0;
+                while j < lb.len() {
+                    match q {
+                        Some(qc) => {
+                            if qc == b'"' && lb[j] == b'\\' {
+                                j += 2;
+                                continue;
+                            }
+                            if lb[j] == qc {
+                                q = None;
+                            }
+                        }
+                        None => match lb[j] {
+                            b'"' | b'\'' => q = Some(lb[j]),
+                            b'.' => {
+                                scope_parts.push(unquote_toml_seg(&left[seg_start..j]));
+                                seg_start = j + 1;
+                            }
+                            _ => {}
+                        },
+                    }
+                    j += 1;
+                }
+                scope_parts.push(unquote_toml_seg(&left[seg_start..]));
+                (Some(scope_parts.join(".")), right)
+            }
+        }
+        None => (None, unquote_toml_seg(raw)),
+    }
+}
+
+fn parse_toml_header(t: &[u8]) -> Option<(bool, String)> {
+    let array = t.starts_with(b"[[");
+    let start = if array { 2 } else { 1 };
+    let mut quote: Option<u8> = None;
+    let mut i = start;
+    while i < t.len() {
+        match quote {
+            Some(q) => {
+                if q == b'"' && t[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if t[i] == q {
+                    quote = None;
+                }
+            }
+            None => match t[i] {
+                b'"' | b'\'' => quote = Some(t[i]),
+                b']' => {
+                    if array {
+                        if i + 1 < t.len() && t[i + 1] == b']' {
+                            let h = String::from_utf8_lossy(&t[start..i]).trim().to_string();
+                            return (!h.is_empty()).then_some((true, h));
+                        }
+                        return None;
+                    }
+                    let h = String::from_utf8_lossy(&t[start..i]).trim().to_string();
+                    return (!h.is_empty()).then_some((false, h));
+                }
+                b'#' => return None,
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_toml_eq(t: &[u8]) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < t.len() {
+        match quote {
+            Some(q) => {
+                if q == b'"' && t[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if t[i] == q {
+                    quote = None;
+                }
+            }
+            None => match t[i] {
+                b'"' | b'\'' => quote = Some(t[i]),
+                b'#' | b'[' | b']' | b'{' | b'}' => return None,
+                b'=' => return (i > 0).then_some(i),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
+struct TomlScanState {
+    multiline: Option<u8>,
+    brackets: usize,
+    braces: usize,
+}
+
+impl TomlScanState {
+    fn new() -> Self {
+        Self {
+            multiline: None,
+            brackets: 0,
+            braces: 0,
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.multiline.is_some() || self.brackets > 0 || self.braces > 0
+    }
+
+    fn feed(&mut self, slice: &[u8]) -> usize {
+        let mut i = 0;
+        let n = slice.len();
+        let mut quote: Option<u8> = None;
+        let mut end_pos = n;
+        while i < n {
+            if let Some(mq) = self.multiline {
+                if mq == b'"' && slice[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if i + 2 < n && slice[i] == mq && slice[i + 1] == mq && slice[i + 2] == mq {
+                    i += 3;
+                    while i < n && slice[i] == mq {
+                        i += 1;
+                    }
+                    self.multiline = None;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(q) = quote {
+                if q == b'"' && slice[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if slice[i] == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match slice[i] {
+                b'#' => {
+                    end_pos = i;
+                    break;
+                }
+                b'"' | b'\'' => {
+                    let q = slice[i];
+                    if i + 2 < n && slice[i + 1] == q && slice[i + 2] == q {
+                        self.multiline = Some(q);
+                        i += 3;
+                        continue;
+                    }
+                    quote = Some(q);
+                }
+                b'[' => self.brackets += 1,
+                b']' => self.brackets = self.brackets.saturating_sub(1),
+                b'{' => self.braces += 1,
+                b'}' => self.braces = self.braces.saturating_sub(1),
+                _ => {}
+            }
+            i += 1;
+        }
+        end_pos
+    }
+}
+
+fn is_toml_int(s: &str) -> bool {
+    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if s.is_empty() {
+        return false;
+    }
+    if let Some(hex) = s.strip_prefix("0x") {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit() || b == b'_');
+    }
+    if let Some(oct) = s.strip_prefix("0o") {
+        return !oct.is_empty() && oct.bytes().all(|b| matches!(b, b'0'..=b'7' | b'_'));
+    }
+    if let Some(bin) = s.strip_prefix("0b") {
+        return !bin.is_empty() && bin.bytes().all(|b| matches!(b, b'0' | b'1' | b'_'));
+    }
+    s.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && s.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+}
+
+fn is_toml_float(s: &str) -> bool {
+    let s_no_sign = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if matches!(s_no_sign, "inf" | "nan") {
+        return true;
+    }
+    if !s_no_sign.bytes().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if !(s_no_sign.contains('.') || s_no_sign.contains('e') || s_no_sign.contains('E')) {
+        return false;
+    }
+    s.replace('_', "").parse::<f64>().is_ok()
+}
+
+fn is_toml_datetime(s: &str) -> bool {
+    let b = s.as_bytes();
+    let is_date = b.len() >= 10
+        && b[0..4].iter().all(|c| c.is_ascii_digit())
+        && b[4] == b'-'
+        && b[5..7].iter().all(|c| c.is_ascii_digit())
+        && b[7] == b'-'
+        && b[8..10].iter().all(|c| c.is_ascii_digit());
+    let is_time = b.len() >= 8
+        && b[0..2].iter().all(|c| c.is_ascii_digit())
+        && b[2] == b':'
+        && b[3..5].iter().all(|c| c.is_ascii_digit())
+        && b[5] == b':'
+        && b[6..8].iter().all(|c| c.is_ascii_digit());
+    is_date || is_time
+}
+
+fn extract_toml_inline_table_keys(raw: &[u8]) -> (Vec<String>, usize) {
+    let mut keys = Vec::new();
+    let mut total = 0usize;
+    let n = raw.len();
+    if n < 2 || raw[0] != b'{' {
+        return (keys, 0);
+    }
+    let mut i = 1;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut expecting_key = true;
+    let mut key_start = 1;
+    while i < n {
+        let c = raw[i];
+        if let Some(q) = quote {
+            if q == b'"' && c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'#' => {
+                while i < n && raw[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' | b'\'' => quote = Some(c),
+            b'{' | b'[' => depth += 1,
+            b'}' if depth == 0 => break,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 && expecting_key => {
+                let k = String::from_utf8_lossy(&raw[key_start..i])
+                    .trim()
+                    .to_string();
+                if !k.is_empty() {
+                    total += 1;
+                    if keys.len() < MAX_SAMPLE_KEYS {
+                        keys.push(clip(&unquote_toml_seg(&k), 24));
+                    }
+                }
+                expecting_key = false;
+            }
+            b',' if depth == 0 => {
+                expecting_key = true;
+                key_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (keys, total)
+}
+
+fn infer_toml_array_shape(raw: &[u8]) -> String {
+    let n = raw.len();
+    if n < 2 || raw[0] != b'[' {
+        return "array[0]".to_string();
+    }
+    let mut i = 1;
+    let mut depth = 0usize;
+    let mut multiline: Option<u8> = None;
+    let mut quote: Option<u8> = None;
+    let mut count = 0usize;
+    let mut in_elem = false;
+    let mut all_inline_tables = true;
+    let mut first_table: Option<(usize, usize)> = None;
+    let mut current_table_start: Option<usize> = None;
+    while i < n {
+        let c = raw[i];
+        if let Some(mq) = multiline {
+            if mq == b'"' && c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if i + 2 < n && raw[i] == mq && raw[i + 1] == mq && raw[i + 2] == mq {
+                i += 3;
+                while i < n && raw[i] == mq {
+                    i += 1;
+                }
+                multiline = None;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if q == b'"' && c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'#' => {
+                while i < n && raw[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b' ' | b'\t' | b'\r' | b'\n' => {}
+            b']' if depth == 0 => break,
+            b',' if depth == 0 => {
+                in_elem = false;
+            }
+            b'{' => {
+                if depth == 0 && !in_elem {
+                    in_elem = true;
+                    count += 1;
+                    if first_table.is_none() {
+                        current_table_start = Some(i);
+                    }
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0
+                    && let Some(s) = current_table_start.take()
+                {
+                    first_table = Some((s, i + 1));
+                }
+            }
+            b'[' => {
+                if depth == 0 && !in_elem {
+                    in_elem = true;
+                    count += 1;
+                    all_inline_tables = false;
+                }
+                depth += 1;
+            }
+            b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            b'"' | b'\'' => {
+                if depth == 0 && !in_elem {
+                    in_elem = true;
+                    count += 1;
+                    all_inline_tables = false;
+                }
+                if i + 2 < n && raw[i + 1] == c && raw[i + 2] == c {
+                    multiline = Some(c);
+                    i += 3;
+                    continue;
+                }
+                quote = Some(c);
+            }
+            _ => {
+                if depth == 0 && !in_elem {
+                    in_elem = true;
+                    count += 1;
+                    all_inline_tables = false;
+                }
+            }
+        }
+        i += 1;
+    }
+    if count > 0
+        && all_inline_tables
+        && let Some((s, e)) = first_table
+    {
+        let (keys, total) = extract_toml_inline_table_keys(&raw[s..e]);
+        if total > 0 {
+            return format!("array[{count}] of {}", format_key_sample(&keys, total));
+        }
+    }
+    format!("array[{count}]")
+}
+
+fn infer_toml_value_shape(raw: &[u8]) -> (String, String) {
+    let trimmed = String::from_utf8_lossy(raw);
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        return ("value".to_string(), "value".to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.starts_with(b"\"\"\"") || bytes.starts_with(b"'''") {
+        let delim = &trimmed[..3];
+        let body = &trimmed[3..];
+        let inner = match body.rfind(delim) {
+            Some(pos) => &body[..pos],
+            None => body,
+        };
+        let inner = inner
+            .strip_prefix("\r\n")
+            .or_else(|| inner.strip_prefix('\n'))
+            .unwrap_or(inner);
+        let char_len = inner.chars().count();
+        if !inner.contains('\n') && char_len <= SHORT_SCALAR_MAX {
+            return ("str".to_string(), format!("str = \"{inner}\""));
+        }
+        let shape = format!("str[{char_len}]");
+        return (shape.clone(), shape);
+    }
+    if bytes[0] == b'"' || bytes[0] == b'\'' {
+        let q = bytes[0];
+        let mut i = 1;
+        while i < bytes.len() {
+            if q == b'"' && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q {
+                break;
+            }
+            i += 1;
+        }
+        let inner = &trimmed[1..i.min(trimmed.len())];
+        let char_len = inner.chars().count();
+        if char_len <= SHORT_SCALAR_MAX {
+            let lit = if i < bytes.len() {
+                &trimmed[..=i]
+            } else {
+                trimmed
+            };
+            return ("str".to_string(), format!("str = {lit}"));
+        }
+        let shape = format!("str[{char_len}]");
+        return (shape.clone(), shape);
+    }
+    if bytes[0] == b'[' {
+        let shape = infer_toml_array_shape(bytes);
+        return (shape.clone(), shape);
+    }
+    if bytes[0] == b'{' {
+        let (keys, total) = extract_toml_inline_table_keys(bytes);
+        let shape = format_key_sample(&keys, total);
+        return (shape.clone(), shape);
+    }
+    let scalar = strip_unquoted_hash_comment(trimmed).trim();
+    if matches!(scalar, "true" | "false") {
+        return ("bool".to_string(), format!("bool = {scalar}"));
+    }
+    if is_toml_datetime(scalar) {
+        return (
+            "datetime".to_string(),
+            format!("datetime = {}", clip(scalar, SHORT_SCALAR_MAX)),
+        );
+    }
+    if is_toml_int(scalar) {
+        return (
+            "int".to_string(),
+            format!("int = {}", clip(scalar, SHORT_SCALAR_MAX)),
+        );
+    }
+    if is_toml_float(scalar) {
+        return (
+            "float".to_string(),
+            format!("float = {}", clip(scalar, SHORT_SCALAR_MAX)),
+        );
+    }
+    ("value".to_string(), clip(scalar, SHORT_SCALAR_MAX))
+}
+
 fn toml(src: &[u8], lines: &[u32]) -> Vec<Symbol> {
     let mut syms: Vec<Symbol> = Vec::new();
-    let mut levels = Vec::new();
+    let mut section_indices: Vec<usize> = Vec::new();
+    let mut section_key_counts: Vec<usize> = Vec::new();
+    let mut section_emitted_keys: Vec<usize> = Vec::new();
+    let mut total_emitted_keys = 0usize;
+    let mut current_section: Option<usize> = None;
     let n = lines.len();
-    let mut in_multiline: Option<&[u8]> = None;
+    let mut scan = TomlScanState::new();
+    let mut pending_key: Option<(Option<usize>, usize, String, bool)> = None;
     for i in 0..n {
+        let line_start = lines[i] as usize;
         let l = line(src, lines, i);
-        let t = &l[indent_of(l)..];
-        if let Some(delim) = in_multiline {
-            if memchr::memmem::find(t, delim).is_some() {
-                in_multiline = None;
-            }
-            continue;
-        }
-        for d in [&b"\"\"\""[..], &b"'''"[..]] {
-            if let Some(p) = memchr::memmem::find(t, d)
-                && memchr::memmem::find(&t[p + 3..], d).is_none()
+        if scan.is_open() {
+            let cut = scan.feed(l);
+            if !scan.is_open()
+                && let Some((sym_idx, val_start, display_key, is_container)) = pending_key.take()
+                && let Some(idx) = sym_idx
             {
-                in_multiline = Some(d);
+                let val_end = (line_start + cut).min(src.len());
+                let (shape, rhs) = infer_toml_value_shape(&src[val_start.min(val_end)..val_end]);
+                syms[idx].end = i as u32;
+                syms[idx].value_shape = Some(shape);
+                syms[idx].label = clip(&format!("{display_key}: {rhs}"), 120);
+                if syms[idx].end >= syms[idx].start + 3 {
+                    if is_container && syms[idx].end - 1 > syms[idx].start + 1 {
+                        syms[idx].collapse = Some((syms[idx].start + 1, syms[idx].end - 1));
+                    } else {
+                        syms[idx].collapse = Some((syms[idx].start + 1, syms[idx].end));
+                    }
+                }
             }
-        }
-        if !t.starts_with(b"[") {
             continue;
         }
-        let array = t.starts_with(b"[[");
-        let inner_start = if array { 2 } else { 1 };
-        let Some(close) = memchr::memchr(b']', &t[inner_start..]) else {
+        let ind = indent_of(l);
+        let t = &l[ind..];
+        if t.is_empty() || t.starts_with(b"#") {
+            continue;
+        }
+        if t.starts_with(b"[")
+            && let Some((array, header)) = parse_toml_header(t)
+        {
+            let (scope, name) = split_toml_dotted(&header);
+            let idx = syms.len();
+            syms.push(Symbol {
+                kind: Kind::Section,
+                name,
+                scope,
+                label: if array {
+                    format!("[[{header}]]")
+                } else {
+                    format!("[{header}]")
+                },
+                start: i as u32,
+                def: i as u32,
+                end: i as u32,
+                collapse: None,
+                parent: None,
+                depth: 0,
+                visibility: Visibility::Unknown,
+                is_test: false,
+                attrs: Vec::new(),
+                container_sig: None,
+                value_shape: None,
+            });
+            section_indices.push(idx);
+            section_key_counts.push(0);
+            section_emitted_keys.push(0);
+            current_section = Some(section_indices.len() - 1);
+            continue;
+        }
+        let Some(eq) = find_toml_eq(t) else {
             continue;
         };
-        let header = String::from_utf8_lossy(&t[inner_start..inner_start + close]);
-        let header = header.trim();
-        if header.is_empty() {
+        let raw_key = String::from_utf8_lossy(&t[..eq]);
+        let display_key = raw_key.trim().to_string();
+        if display_key.is_empty() {
             continue;
         }
-        let (scope, name) = match header.rsplit_once('.') {
-            Some((s, n)) if !header.contains('"') => (Some(s.to_string()), n.to_string()),
-            _ => (None, header.trim_matches('"').to_string()),
+        let after_eq = &t[eq + 1..];
+        let val_ws = indent_of(after_eq);
+        let val_slice = &after_eq[val_ws..];
+        let val_byte_start = line_start + ind + eq + 1 + val_ws;
+        let is_container = val_slice.starts_with(b"[") || val_slice.starts_with(b"{");
+        let cut = scan.feed(val_slice);
+        let can_emit = if let Some(si) = current_section {
+            section_key_counts[si] += 1;
+            section_emitted_keys[si] < MAX_TOML_KEYS_PER_SECTION
+                && total_emitted_keys < MAX_TOML_KEYS_TOTAL
+        } else {
+            total_emitted_keys < MAX_TOML_KEYS_TOTAL
         };
-        syms.push(Symbol {
-            kind: Kind::Section,
-            name,
-            scope,
-            label: if array {
-                format!("[[{header}]]")
-            } else {
-                format!("[{header}]")
-            },
-            start: i as u32,
-            def: i as u32,
-            end: i as u32,
-            collapse: None,
-            parent: None,
-            depth: 0,
-            visibility: Visibility::Unknown,
-            is_test: false,
-            attrs: Vec::new(),
-            container_sig: None,
-            value_shape: None,
-        });
-        levels.push(0);
+        let sym_idx = if can_emit {
+            let (scope, name) = split_toml_dotted(&display_key);
+            let parent_sym = current_section.map(|si| section_indices[si] as u32);
+            let depth = if parent_sym.is_some() { 1 } else { 0 };
+            let idx = syms.len();
+            syms.push(Symbol {
+                kind: Kind::Key,
+                name,
+                scope,
+                label: clip(&display_key, 120),
+                start: i as u32,
+                def: i as u32,
+                end: i as u32,
+                collapse: None,
+                parent: parent_sym,
+                depth,
+                visibility: Visibility::Unknown,
+                is_test: false,
+                attrs: Vec::new(),
+                container_sig: None,
+                value_shape: None,
+            });
+            if let Some(si) = current_section {
+                section_emitted_keys[si] += 1;
+            }
+            total_emitted_keys += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        if scan.is_open() {
+            pending_key = Some((sym_idx, val_byte_start, display_key, is_container));
+        } else if let Some(idx) = sym_idx {
+            let val_end = (val_byte_start + cut).min(src.len());
+            let (shape, rhs) = infer_toml_value_shape(&src[val_byte_start.min(val_end)..val_end]);
+            syms[idx].value_shape = Some(shape);
+            syms[idx].label = clip(&format!("{display_key}: {rhs}"), 120);
+        }
     }
     let last = n.saturating_sub(1) as u32;
-    close_by_level(&mut syms, &levels, src, lines, last);
-    for s in &mut syms {
-        s.parent = None;
-        s.depth = 0;
-        if s.end >= s.start + 3 {
-            s.collapse = Some((s.start + 1, s.end));
+    if let Some((Some(idx), val_start, display_key, _)) = pending_key.take() {
+        let (shape, rhs) = infer_toml_value_shape(&src[val_start.min(src.len())..]);
+        syms[idx].end = last.max(syms[idx].start);
+        syms[idx].value_shape = Some(shape);
+        syms[idx].label = clip(&format!("{display_key}: {rhs}"), 120);
+    }
+    for (pos, &sec_idx) in section_indices.iter().enumerate() {
+        let mut end = if pos + 1 < section_indices.len() {
+            syms[section_indices[pos + 1]].start.saturating_sub(1)
+        } else {
+            last
+        };
+        while end > syms[sec_idx].start && is_blank(line(src, lines, end as usize)) {
+            end -= 1;
+        }
+        syms[sec_idx].end = end.max(syms[sec_idx].start);
+        let shape = format!("table({})", count_keys(section_key_counts[pos]));
+        syms[sec_idx].value_shape = Some(shape.clone());
+        syms[sec_idx].label = clip(&format!("{}  {shape}", syms[sec_idx].label), 120);
+        if syms[sec_idx].end >= syms[sec_idx].start + 3 {
+            syms[sec_idx].collapse = Some((syms[sec_idx].start + 1, syms[sec_idx].end));
         }
     }
     syms
@@ -610,15 +1783,78 @@ mod tests {
     }
 
     #[test]
-    fn toml_tables() {
-        let t = "[package]\nname = \"x\"\n\n[dependencies]\nserde = \"1\"\n\n[profile.release]\nlto = true\n";
-        let o = outline_of(LangId::Toml, t);
+    fn toml_tables_and_keys() {
+        let t = "title = \"demo\"\n\n[package]\nname = \"x\"\n\n[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\n\n[profile.release]\nlto = true\n";
+        let ls = line_starts(t.as_bytes());
+        let out = outline(LangId::Toml, t.as_bytes(), &ls);
+        let summary: Vec<(String, u32, u32, u16, Option<String>)> = out
+            .symbols
+            .iter()
+            .map(|s| {
+                (
+                    s.name.clone(),
+                    s.start + 1,
+                    s.end + 1,
+                    s.depth,
+                    s.value_shape.clone(),
+                )
+            })
+            .collect();
         assert_eq!(
-            o,
+            summary,
             vec![
-                ("package".into(), 1, 2, 0),
-                ("dependencies".into(), 4, 5, 0),
-                ("release".into(), 7, 8, 0),
+                ("title".into(), 1, 1, 0, Some("str".into())),
+                ("package".into(), 3, 4, 0, Some("table(1 key)".into())),
+                ("name".into(), 4, 4, 1, Some("str".into())),
+                ("dependencies".into(), 6, 7, 0, Some("table(1 key)".into())),
+                ("serde".into(), 7, 7, 1, Some("{version, features}".into())),
+                ("release".into(), 9, 10, 0, Some("table(1 key)".into())),
+                ("lto".into(), 10, 10, 1, Some("bool".into())),
+            ]
+        );
+        assert_eq!(out.find("profile.release"), vec![5]);
+        assert_eq!(out.find("profile.release.lto"), vec![6]);
+        assert_eq!(out.find("dependencies"), vec![3]);
+        assert_eq!(out.find("dependencies.serde"), vec![4]);
+    }
+
+    #[test]
+    fn json_array_of_objects_shape() {
+        let j = "{\n  \"service\": \"billing\",\n  \"events\": [\n    {\"id\": 1, \"ts\": \"t1\", \"level\": \"info\", \"msg\": \"ok\", \"extra\": true},\n    {\"id\": 2, \"ts\": \"t2\", \"level\": \"error\", \"msg\": \"bad\", \"extra\": false}\n  ]\n}\n";
+        let ls = line_starts(j.as_bytes());
+        let out = outline(LangId::Json, j.as_bytes(), &ls);
+        assert_eq!(out.symbols.len(), 2);
+        assert_eq!(out.symbols[0].value_shape.as_deref(), Some("str"));
+        assert_eq!(out.symbols[0].label, "\"service\": str");
+        assert_eq!(
+            out.symbols[1].value_shape.as_deref(),
+            Some("array[2] of {id, ts, level, msg, ...}")
+        );
+        assert_eq!(
+            out.symbols[1].label,
+            "\"events\": array[2] of {id, ts, level, msg, ...}"
+        );
+    }
+
+    #[test]
+    fn yaml_shapes() {
+        let y = "name: CI\nretries: 3\ndebug: true\nservices:\n  - api\n  - worker\njobs:\n  build:\n    runs-on: macos-15\n";
+        let ls = line_starts(y.as_bytes());
+        let out = outline(LangId::Yaml, y.as_bytes(), &ls);
+        let shapes: Vec<(&str, Option<&str>, &str)> = out
+            .symbols
+            .iter()
+            .map(|s| (s.name.as_str(), s.value_shape.as_deref(), s.label.as_str()))
+            .collect();
+        assert_eq!(
+            shapes,
+            vec![
+                ("name", Some("str"), "name: str = CI"),
+                ("retries", Some("int"), "retries: int = 3"),
+                ("debug", Some("bool"), "debug: bool = true"),
+                ("services", Some("list[2]"), "services: list[2]"),
+                ("jobs", Some("map(1 key)"), "jobs: map(1 key)"),
+                ("build", Some("map(1 key)"), "build: map(1 key)"),
             ]
         );
     }
