@@ -2,8 +2,8 @@
 
 [netbrah/speedread](https://github.com/netbrah/speedread) is a fork of [https://github.com/brennengreen/speedread](https://github.com/brennengreen/speedread) by Brennen Green. The MIT license is preserved ([LICENSE](../LICENSE)). The current release, `v0.2.1-netbrah.1`, is a full release of this fork, not an upstream release.
 
-One plugin, `speedread-netbrah`, for Claude Code, Claude Cowork, Cursor, Grok Build and
-Perplexity Computer, plus an `.mcpb` bundle for Claude Desktop chat. It installs beside
+One plugin, `speedread-netbrah`, for Claude Code, Claude Cowork, Cursor, Google Antigravity,
+Grok Build and Perplexity Computer, plus an `.mcpb` bundle for Claude Desktop chat. It installs beside
 upstream's `speedread` and asks for no folder. Design, sources and the test log:
 [specs/07-distribution.md](specs/07-distribution.md). The plugin itself:
 [plugins/speedread-netbrah/](../plugins/speedread-netbrah/README.md).
@@ -54,6 +54,23 @@ Then restart Cursor or run "Developer: Reload Window". (A symlink to a folder ou
 `~/.cursor/plugins/local` is skipped, hence the copy.) The server shows up under MCP as
 `plugin-speedread-netbrah-speedread`. A Teams or Enterprise workspace can instead import
 `netbrah/speedread` as a team marketplace; the catalog is `.cursor-plugin/marketplace.json`.
+
+### Google Antigravity
+
+Install directly from GitHub (works across Antigravity CLI, App, and IDE):
+
+```
+agy plugin install https://github.com/netbrah/speedread/tree/main/plugins/speedread-netbrah
+```
+
+Or install from a local clone:
+
+```
+git clone --depth 1 https://github.com/netbrah/speedread /tmp/speedread-netbrah
+agy plugin install /tmp/speedread-netbrah/plugins/speedread-netbrah
+```
+
+`agy plugin list` should then show `speedread-netbrah` enabled with 1 skill (`speedread`) and 1 MCP server (`speedread`, namespaced at runtime as `speedread-netbrah_speedread`). For workspace-only installation, copy `plugins/speedread-netbrah` into `.agents/plugins/speedread-netbrah/`.
 
 ### Grok Build
 
@@ -125,6 +142,7 @@ the repository owner's account and that directory's review. None has been submit
 |---|---|---|
 | Anthropic plugin directory | sign in at https://claude.ai/directory/manage (paid plan), submit the repository and the folder `plugins/speedread-netbrah` | the automated check holds plugins that download or run a binary for a human reviewer; the plugin README states what is downloaded and from where |
 | Cursor Marketplace | submit the repository link at https://cursor.com/marketplace/publish | manual review |
+| Antigravity Marketplace | submit via the Antigravity Marketplace partner intake form after `agy plugin validate` passes | manual review |
 | MCP Registry | the release workflow writes `server.json` as `io.github.netbrah/speedread` and runs `mcp-publisher` (`.github/workflows/mcp-registry.yml`). Upstream's name `io.github.brennengreen/speedread` is unchanged. By hand: `mcp-publisher login github` as `netbrah`, then `mcp-publisher publish` | automated; name ownership is proved by the GitHub login |
 | Perplexity | none: the public catalog takes no submissions. Share within an organization with Transfer to organization on the plugin's page | — |
 | Grok Build | none found: distribution is by repository | — |
@@ -133,7 +151,7 @@ the repository owner's account and that directory's review. None has been submit
 ## Cutting a release
 
 1. Bump `version` in `Cargo.toml` (`0.2.0-netbrah.N`), `cargo build`, and update the
-   version in the three plugin manifests and two marketplace files, and the tag in the
+   version in the four plugin manifests and two marketplace files, and the tag in the
    links they and the plugin README carry (`rg --hidden 0.2.0-netbrah`).
 2. Write `docs/releases/v<version>.md` and a `CHANGELOG.md` entry. Commit.
 3. `scripts/fork-release.sh v<version>` — builds four targets and the bundle into

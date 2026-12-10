@@ -86,6 +86,10 @@ check "the host's own data directory is used when ours is unset" 0 "stub mcp" ""
   run GROK_PLUGIN_DATA="$work/grok" SPEEDREAD_RELEASE_URL="$mirror" "$shell" "$work/good.sh" mcp
 [ -x "$work/grok/9.9.9/speedread" ] || { fail=$((fail + 1)); echo "FAIL GROK_PLUGIN_DATA not used"; }
 
+check "PLUGIN_DATA is used when host-specific variables are unset" 0 "stub mcp" "" -- \
+  run PLUGIN_DATA="$work/agy" SPEEDREAD_RELEASE_URL="$mirror" "$shell" "$work/good.sh" mcp
+[ -x "$work/agy/9.9.9/speedread" ] || { fail=$((fail + 1)); echo "FAIL PLUGIN_DATA not used"; }
+
 # PATH fallback: only this fork at this version.
 # shellcheck disable=SC2016
 {

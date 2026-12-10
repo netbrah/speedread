@@ -14,7 +14,7 @@
 
 **Token-efficient code search and navigation for AI coding agents.** speedread is an MCP server and CLI that gives Claude Code, GitHub Copilot, Codex, Cursor, Gemini CLI and other agents the part of a codebase a question needs, within a token budget: the function around each search hit, a large file's skeleton, a symbol's callers and implementations, or only what changed since the last read. Not whole files and bare grep hits.
 
-This fork adds working-directory independence, bounded discovery and memory, loop and branch context for hits, structural search, and closure and value marks in `trace`. Install it from the [netbrah releases](https://github.com/netbrah/speedread/releases) or the plugin at [`plugins/speedread-netbrah/`](plugins/speedread-netbrah/) (Cursor, Claude, Grok). What changed: [docs/FORK.md](docs/FORK.md).
+This fork adds working-directory independence, bounded discovery and memory, loop and branch context for hits, structural search, and closure and value marks in `trace`. Install it from the [netbrah releases](https://github.com/netbrah/speedread/releases) or the plugin at [`plugins/speedread-netbrah/`](plugins/speedread-netbrah/) (Cursor, Claude, Antigravity, Grok). What changed: [docs/FORK.md](docs/FORK.md).
 
 **`Read` is the wrong abstraction for coding agents.** Agent code reading should be adaptive, stateful, symbol-aware and token-budgeted instead of byte-oriented. Every model call re-sends the system prompt, tool definitions and conversation so far (18–21k tokens before any code, in our evals), so an agent's cost is driven more by round trips than by bytes. ripgrep returns matches and `cat` returns bytes, so the agent asks again: open the file, find the function, search for the next hop. speedread returns *the minimum useful unit of code for the question*, with enough structure that the next call often isn't needed.
 
@@ -48,7 +48,7 @@ pass^3 is the share of tasks whose three trials all passed. Intervals are 95% bo
 
 ## Quick start
 
-**1. Install** this fork. Prebuilt binaries and `sha256.txt` are on the [netbrah releases](https://github.com/netbrah/speedread/releases). Cursor, Claude, and Grok can use the plugin at [`plugins/speedread-netbrah/`](plugins/speedread-netbrah/). From source (Rust 1.90+; a clean upstream build took 80 s on an M4, plus downloads):
+**1. Install** this fork. Prebuilt binaries and `sha256.txt` are on the [netbrah releases](https://github.com/netbrah/speedread/releases). Cursor, Claude, Antigravity, and Grok can use the plugin at [`plugins/speedread-netbrah/`](plugins/speedread-netbrah/). From source (Rust 1.90+; a clean upstream build took 80 s on an M4, plus downloads):
 
 ```sh
 cargo install --locked --git https://github.com/netbrah/speedread
@@ -270,7 +270,7 @@ Other MCP servers cover parts of this. The [official filesystem server](https://
 
 ## Install
 
-**Plugin (Cursor, Claude, Grok).** [`plugins/speedread-netbrah/`](plugins/speedread-netbrah/) is this fork's plugin. It installs beside upstream's `speedread` and starts the server with `--unrestricted`. Commands for each host are in [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md).
+**Plugin (Cursor, Claude, Antigravity, Grok).** [`plugins/speedread-netbrah/`](plugins/speedread-netbrah/) is this fork's plugin. It installs beside upstream's `speedread` and starts the server with `--unrestricted`. Commands for each host are in [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md).
 
 **From source** (Rust 1.90+, via `brew install rust` or [rustup](https://rustup.rs); the tree-sitter grammars also need a C compiler, which Xcode's Command Line Tools provide on macOS):
 
@@ -362,6 +362,7 @@ speedread serves MCP over stdio (`speedread mcp`). Workspace roots come from `--
 |---|---|
 | VS Code (`.vscode/mcp.json`) | `{ "servers": { "speedread": { "type": "stdio", "command": "speedread", "args": ["mcp"] } } }` |
 | Cursor | Install the plugin at [`plugins/speedread-netbrah/`](plugins/speedread-netbrah/) ([steps](docs/DISTRIBUTION.md#cursor)). Hand-written `~/.cursor/mcp.json`: `{ "mcpServers": { "speedread": { "command": "speedread", "args": ["mcp"] } } }` |
+| Google Antigravity | Install the plugin at [`plugins/speedread-netbrah/`](plugins/speedread-netbrah/) ([steps](docs/DISTRIBUTION.md#google-antigravity)). Hand-written `~/.gemini/config/mcp_config.json`: `{ "mcpServers": { "speedread": { "command": "speedread", "args": ["mcp"] } } }` |
 | Codex CLI (`~/.codex/config.toml`) | `[mcp_servers.speedread]` · `command = "speedread"` · `args = ["mcp"]` |
 | Gemini CLI (`~/.gemini/settings.json`) | `{ "mcpServers": { "speedread": { "command": "speedread", "args": ["mcp"] } } }` |
 | Zed (`settings.json`) | `{ "context_servers": { "speedread": { "source": "custom", "command": "speedread", "args": ["mcp"] } } }` |
