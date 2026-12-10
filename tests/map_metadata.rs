@@ -250,14 +250,33 @@ fn worktree_markers_for_branch_and_detached_sha_without_git() {
         "worktrees/root-wt/HEAD",
         "ref: refs/heads/feat/phase3-map\n",
     );
+    git_meta.write("worktrees/root-wt/commondir", "../..\n");
+    git_meta.write(
+        "worktrees/root-wt/gitdir",
+        &format!("{}\n", fx.dir.join(".git").display()),
+    );
+
     git_meta.write(
         "worktrees/sub-branch/HEAD",
         "ref: refs/heads/fix/login-flow\n",
     );
+    git_meta.write("worktrees/sub-branch/commondir", "../..\n");
+    git_meta.write(
+        "worktrees/sub-branch/gitdir",
+        &format!("{}\n", fx.dir.join("wt-branch/.git").display()),
+    );
+
     git_meta.write(
         "worktrees/sub-detached/HEAD",
         "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b\n",
     );
+    git_meta.write("worktrees/sub-detached/commondir", "../..\n");
+    git_meta.write(
+        "worktrees/sub-detached/gitdir",
+        &format!("{}\n", fx.dir.join("wt-detached/.git").display()),
+    );
+
+    git_meta.write("other-repo/.git/HEAD", "ref: refs/heads/secret-branch\n");
 
     fx.write(
         ".git",
@@ -286,6 +305,30 @@ fn worktree_markers_for_branch_and_detached_sha_without_git() {
     );
     fx.write("wt-detached/README.md", "# detached\n");
 
+    fx.write(
+        "crafted-wt/.git",
+        &format!(
+            "gitdir: {}\n",
+            git_meta.dir.join("other-repo/.git").display()
+        ),
+    );
+    fx.write("crafted-wt/note.txt", "no back-pointer\n");
+
+    fx.write(
+        "submodules/vendor-lib/.git",
+        "gitdir: ../../.git/modules/vendor-lib\n",
+    );
+    fx.write("submodules/vendor-lib/lib.rs", "pub fn sub() {}\n");
+    git_meta.write("modules/vendor-lib/HEAD", "ref: refs/heads/sub-main\n");
+    fx.write(
+        "submod-abs/.git",
+        &format!(
+            "gitdir: {}\n",
+            git_meta.dir.join("modules/vendor-lib").display()
+        ),
+    );
+    fx.write("submod-abs/lib.rs", "pub fn sub_abs() {}\n");
+
     fx.mkdir("normal-repo/.git");
     fx.write("normal-repo/main.rs", "fn main() {}\n");
 
@@ -309,6 +352,21 @@ fn worktree_markers_for_branch_and_detached_sha_without_git() {
     assert!(
         wt_det_line.contains("wt-detached/ [worktree: 9f86d08]"),
         "{wt_det_line}"
+    );
+
+    let crafted_line = line_for(&out, "crafted-wt/");
+    assert!(
+        !crafted_line.contains("[worktree:") && !out.contains("secret-branch"),
+        "{out}"
+    );
+
+    let submod_line = line_for(&out, "vendor-lib/");
+    assert!(!submod_line.contains("[worktree:"), "{submod_line}");
+
+    let submod_abs_line = line_for(&out, "submod-abs/");
+    assert!(
+        !submod_abs_line.contains("[worktree:") && !out.contains("sub-main"),
+        "{out}"
     );
 
     let normal_line = line_for(&out, "normal-repo/");
@@ -488,4 +546,104 @@ fn source_directories_expand_before_evals_scripts_generated_and_migrations() {
         !out.contains("item_00.txt"),
         "expected non-source files to stay collapsed:\n{out}"
     );
+}
+
+#[test]
+fn effective_penalty_keeps_evals_src_behind_crates_core() {
+    let fx = Fx::new("ancestor-penalty");
+
+    fx.write(
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\n",
+    );
+    for i in 0..4 {
+        fx.write(
+            &format!("crates/core/src/core_{i}.rs"),
+            &format!("pub fn core_{i}() {{}}\n"),
+        );
+    }
+
+    for i in 0..40 {
+        fx.write(
+            &format!("evals/src/eval_{i:02}.rs"),
+            &format!("pub fn eval_{i}() {{}}\n"),
+        );
+    }
+    fx.write("evals/README.md", "# evals\n");
+
+    let out = fx.map_with(false, None, Some(180));
+    assert!(
+        out.contains("core_0.rs"),
+        "expected crates/core/src/ to expand before evals/src/:\n{out}"
+    );
+    assert!(
+        !out.contains("eval_00.rs"),
+        "expected evals/src/ to inherit evals/ penalty and stay collapsed:\n{out}"
+    );
+}
+
+#[test]
+fn package_json_edge_cases_and_poetry_fallback_and_symlink_boundary() {
+    let fx = Fx::new("manifest-regressions");
+
+    fx.write("bad-escape/package.json", "{\"name\":\"\\é\"}");
+    fx.write("bad-escape/index.js", "export const x = 1;\n");
+
+    let mut huge_pkg = String::from("{\"name\":\"early-name\",\"blob\":\"");
+    huge_pkg.push_str(&"a".repeat(20_000));
+    huge_pkg.push_str("\"}");
+    fx.write("truncated-pkg/package.json", &huge_pkg);
+    fx.write("truncated-pkg/index.js", "export const y = 2;\n");
+
+    fx.write(
+        "poetry-app/pyproject.toml",
+        "[tool.poetry]\nname = \"poetry-fallback\"\n",
+    );
+    fx.write("poetry-app/app.py", "def main():\n    pass\n");
+
+    #[cfg(unix)]
+    let outside = {
+        let out_fx = Fx::new("outside-boundary");
+        out_fx.write("Cargo.toml", "[package]\nname = \"secret-outside\"\n");
+        out_fx.write("package.json", "{\"name\":\"secret-node\"}\n");
+        fx.mkdir("linked");
+        fx.write("linked/ok.rs", "pub fn ok() {}\n");
+        std::os::unix::fs::symlink(
+            out_fx.dir.join("Cargo.toml"),
+            fx.dir.join("linked/Cargo.toml"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            out_fx.dir.join("package.json"),
+            fx.dir.join("linked/package.json"),
+        )
+        .unwrap();
+        out_fx
+    };
+
+    let out = fx.map_with(false, None, Some(3000));
+
+    let bad_line = line_for(&out, "bad-escape/");
+    assert!(!bad_line.contains("[ts/js:"), "{bad_line}");
+
+    let trunc_line = line_for(&out, "truncated-pkg/");
+    assert!(
+        trunc_line.contains("truncated-pkg/ [ts/js: early-name]"),
+        "{trunc_line}"
+    );
+
+    let poetry_line = line_for(&out, "poetry-app/");
+    assert!(
+        poetry_line.contains("poetry-app/ [py: poetry-fallback]"),
+        "{poetry_line}"
+    );
+
+    #[cfg(unix)]
+    {
+        let _ = &outside;
+        assert!(
+            !out.contains("secret-outside") && !out.contains("secret-node"),
+            "symlinked manifests outside workspace must not be surfaced:\n{out}"
+        );
+    }
 }

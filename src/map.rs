@@ -445,12 +445,29 @@ fn sanitize_marker_value(raw: &str) -> Option<String> {
 }
 
 fn read_prefix(path: &Path, limit: usize) -> Option<String> {
-    let md = std::fs::metadata(path).ok()?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    {
+        if std::fs::symlink_metadata(path)
+            .ok()?
+            .file_type()
+            .is_symlink()
+        {
+            return None;
+        }
+    }
+    let file = opts.open(path).ok()?;
+    let md = file.metadata().ok()?;
     if !md.is_file() {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
-    let cap = (md.len() as usize).min(limit);
+    let cap = md.len().min(limit as u64) as usize;
     let mut buf = Vec::with_capacity(cap);
     file.take(limit as u64).read_to_end(&mut buf).ok()?;
     if memchr::memchr(0, &buf).is_some() {
@@ -487,24 +504,32 @@ fn sniff_dir_markers(dir: &Path) -> Vec<String> {
     markers
 }
 
-fn sniff_worktree(dir: &Path) -> Option<String> {
-    let text = read_prefix(&dir.join(".git"), 1024)?;
-    let first_line = text
-        .trim_start_matches('\u{feff}')
+fn first_non_empty_line(text: &str) -> Option<&str> {
+    text.trim_start_matches('\u{feff}')
         .lines()
         .map(str::trim)
-        .find(|l| !l.is_empty())?;
-    let gitdir_raw = first_line.strip_prefix("gitdir:")?.trim();
+        .find(|l| !l.is_empty())
+}
+
+fn sniff_worktree(dir: &Path) -> Option<String> {
+    let dot_git = dir.join(".git");
+    let text = read_prefix(&dot_git, 1024)?;
+    let gitdir_raw = first_non_empty_line(&text)?.strip_prefix("gitdir:")?.trim();
     if gitdir_raw.is_empty() {
         return None;
     }
     let gitdir = dir.join(gitdir_raw);
+    let commondir = read_prefix(&gitdir.join("commondir"), 1024)?;
+    first_non_empty_line(&commondir)?;
+    let back_text = read_prefix(&gitdir.join("gitdir"), 1024)?;
+    let back_raw = first_non_empty_line(&back_text)?;
+    let expected = std::fs::canonicalize(&dot_git).ok()?;
+    let actual = std::fs::canonicalize(gitdir.join(back_raw)).ok()?;
+    if actual != expected {
+        return None;
+    }
     let head = read_prefix(&gitdir.join("HEAD"), 1024)?;
-    let head_line = head
-        .trim_start_matches('\u{feff}')
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())?;
+    let head_line = first_non_empty_line(&head)?;
     let label = if let Some(branch) = head_line.strip_prefix("ref: refs/heads/") {
         sanitize_marker_value(branch)?
     } else if head_line.len() >= 7 && head_line.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -726,188 +751,179 @@ fn sniff_cargo(dir: &Path) -> Option<String> {
     Some(format!("[rust: {name}{kind}]"))
 }
 
-fn skip_json_ws(b: &[u8], i: &mut usize) {
-    while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') {
-        *i += 1;
-    }
+#[derive(Default)]
+struct PkgInfo {
+    name: Option<String>,
+    has_workspaces: bool,
 }
 
-fn skip_json_string(b: &[u8], i: &mut usize) -> bool {
-    if b.get(*i) != Some(&b'"') {
-        return false;
-    }
-    *i += 1;
-    while *i < b.len() {
-        match b[*i] {
-            b'"' => {
-                *i += 1;
-                return true;
+struct OptStringSeed<'a>(&'a mut Option<String>);
+
+impl<'de> serde::de::DeserializeSeed<'de> for OptStringSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct StrVisitor<'a>(&'a mut Option<String>);
+
+        impl<'de> serde::de::Visitor<'de> for StrVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("package name value")
             }
-            b'\\' => {
-                *i += 2;
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<(), E> {
+                *self.0 = sanitize_marker_value(v);
+                Ok(())
             }
-            _ => {
-                *i += 1;
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(())
             }
         }
+
+        deserializer.deserialize_any(StrVisitor(self.0))
     }
-    false
 }
 
-fn parse_json_string(s: &str, i: &mut usize) -> Option<String> {
-    let b = s.as_bytes();
-    if b.get(*i) != Some(&b'"') {
-        return None;
-    }
-    *i += 1;
-    let mut out = String::new();
-    while *i < b.len() {
-        match b[*i] {
-            b'"' => {
-                *i += 1;
-                return Some(out);
+struct WorkspacesSeed<'a>(&'a mut bool);
+
+impl<'de> serde::de::DeserializeSeed<'de> for WorkspacesSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct WsVisitor<'a>(&'a mut bool);
+
+        impl<'de> serde::de::Visitor<'de> for WsVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("workspaces value")
             }
-            b'\\' => {
-                *i += 1;
-                let esc = *b.get(*i)?;
-                *i += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000C}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let hex = s.get(*i..*i + 4)?;
-                        let code = u32::from_str_radix(hex, 16).ok()?;
-                        *i += 4;
-                        if let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
-                        }
-                    }
-                    other => out.push(other as char),
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    *self.0 = true;
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                }
+                Ok(())
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                if map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {
+                    *self.0 = true;
+                    while map
+                        .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                        .is_some()
+                    {}
+                }
+                Ok(())
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_any(WsVisitor(self.0))
+    }
+}
+
+struct PkgVisitor<'a>(&'a mut PkgInfo);
+
+impl<'de> serde::de::Visitor<'de> for PkgVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("package.json object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "name" if self.0.name.is_none() => {
+                    map.next_value_seed(OptStringSeed(&mut self.0.name))?;
+                }
+                "workspaces" => {
+                    map.next_value_seed(WorkspacesSeed(&mut self.0.has_workspaces))?;
+                }
+                _ => {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
                 }
             }
-            _ => {
-                let ch = s[*i..].chars().next()?;
-                out.push(ch);
-                *i += ch.len_utf8();
+            if self.0.name.is_some() && self.0.has_workspaces {
+                return Ok(());
             }
         }
-    }
-    None
-}
-
-fn skip_json_value(b: &[u8], i: &mut usize) -> bool {
-    skip_json_ws(b, i);
-    let Some(&first) = b.get(*i) else {
-        return false;
-    };
-    match first {
-        b'"' => skip_json_string(b, i),
-        b'{' | b'[' => {
-            let mut depth = 0usize;
-            while *i < b.len() {
-                match b[*i] {
-                    b'"' => {
-                        if !skip_json_string(b, i) {
-                            return false;
-                        }
-                    }
-                    b'{' | b'[' => {
-                        depth += 1;
-                        *i += 1;
-                    }
-                    b'}' | b']' => {
-                        depth -= 1;
-                        *i += 1;
-                        if depth == 0 {
-                            return true;
-                        }
-                    }
-                    _ => *i += 1,
-                }
-            }
-            false
-        }
-        _ => {
-            while *i < b.len()
-                && !matches!(b[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
-            {
-                *i += 1;
-            }
-            true
-        }
+        Ok(())
     }
 }
 
 fn sniff_package_json(dir: &Path) -> Option<String> {
     let text = read_prefix(&dir.join("package.json"), MAX_MANIFEST_BYTES)?;
     let trimmed = text.trim_start_matches('\u{feff}');
-    let b = trimmed.as_bytes();
-    let mut i = 0;
-    skip_json_ws(b, &mut i);
-    if b.get(i) != Some(&b'{') {
-        return None;
-    }
-    i += 1;
-    let mut name: Option<String> = None;
-    let mut has_workspaces = false;
-    loop {
-        skip_json_ws(b, &mut i);
-        match b.get(i) {
-            Some(b'}') | None => break,
-            Some(b',') => {
-                i += 1;
-                continue;
-            }
-            Some(b'"') => {}
-            _ => break,
-        }
-        let Some(key) = parse_json_string(trimmed, &mut i) else {
-            break;
-        };
-        skip_json_ws(b, &mut i);
-        if b.get(i) != Some(&b':') {
-            break;
-        }
-        i += 1;
-        skip_json_ws(b, &mut i);
-        if key == "name" && name.is_none() && b.get(i) == Some(&b'"') {
-            if let Some(val) = parse_json_string(trimmed, &mut i) {
-                name = sanitize_marker_value(&val);
-            } else {
-                break;
-            }
-        } else if key == "workspaces" {
-            if matches!(b.get(i), Some(b'[' | b'{')) {
-                let close = if b[i] == b'[' { b']' } else { b'}' };
-                let mut peek = i + 1;
-                skip_json_ws(b, &mut peek);
-                if b.get(peek) != Some(&close) {
-                    has_workspaces = true;
-                }
-            }
-            if !skip_json_value(b, &mut i) {
-                break;
-            }
-        } else if !skip_json_value(b, &mut i) {
-            break;
-        }
-        if name.is_some() && has_workspaces {
-            break;
-        }
-    }
-    if has_workspaces {
-        return Some(match name {
+    let mut info = PkgInfo::default();
+    let mut de = serde_json::Deserializer::from_str(trimmed);
+    let _ = serde::de::Deserializer::deserialize_map(&mut de, PkgVisitor(&mut info));
+    if info.has_workspaces {
+        return Some(match info.name {
             Some(n) => format!("[node workspace: {n}]"),
             None => "[node workspace]".to_string(),
         });
     }
-    name.map(|n| format!("[ts/js: {n}]"))
+    info.name.map(|n| format!("[ts/js: {n}]"))
 }
 
 fn sniff_go_mod(dir: &Path) -> Option<String> {
@@ -1334,10 +1350,21 @@ mod tests {
             sniff_package_json(&huge.0).as_deref(),
             Some("[ts/js: big-pkg]")
         );
+
+        let bad_escape = TempDir::new("pkg-bad-utf8-escape");
+        bad_escape.write("package.json", "{\"name\":\"\\é\"}");
+        assert_eq!(sniff_package_json(&bad_escape.0), None);
+
+        let surrogate = TempDir::new("pkg-surrogate");
+        surrogate.write("package.json", "{\"name\":\"rocket-\\uD83D\\uDE80\"}");
+        assert_eq!(
+            sniff_package_json(&surrogate.0).as_deref(),
+            Some("[ts/js: rocket-🚀]")
+        );
     }
 
     #[test]
-    fn sniff_go_mod_and_pyproject() {
+    fn sniff_go_mod_pyproject_and_sanitize() {
         let gomod = TempDir::new("go-mod");
         gomod.write(
             "go.mod",
@@ -1354,41 +1381,93 @@ mod tests {
             "[build-system]\nrequires = [\"hatchling\"]\n\n[[project.authors]]\nname = \"NotThis\"\n\n[project]\nname = \"my-service\"\n",
         );
         assert_eq!(sniff_pyproject(&py.0).as_deref(), Some("[py: my-service]"));
+
+        let poetry = TempDir::new("pyproject-poetry");
+        poetry.write(
+            "pyproject.toml",
+            "[tool.poetry]\nname = \"poetry-app\"\nversion = \"0.1.0\"\n",
+        );
+        assert_eq!(
+            sniff_pyproject(&poetry.0).as_deref(),
+            Some("[py: poetry-app]")
+        );
+
+        assert_eq!(
+            sanitize_marker_value("  foo]bar\x07\x1bbaz\nqux  ").as_deref(),
+            Some("foobarbaz qux")
+        );
+        assert_eq!(sanitize_marker_value("]]\x07\x1b   "), None);
     }
 
     #[test]
-    fn sniff_worktree_branch_sha_and_graceful_errors() {
+    fn sniff_worktree_verifies_reciprocal_pointers_and_rejects_submodules() {
         let base = TempDir::new("wt");
         let gitdir_branch = base.0.join("git/worktrees/feat");
-        std::fs::create_dir_all(&gitdir_branch).unwrap();
-        std::fs::write(gitdir_branch.join("HEAD"), "ref: refs/heads/feat/map-v2\n").unwrap();
-
         let wt_branch = base.0.join("wt-branch");
+        std::fs::create_dir_all(&gitdir_branch).unwrap();
         std::fs::create_dir_all(&wt_branch).unwrap();
         std::fs::write(
             wt_branch.join(".git"),
             format!("gitdir: {}\n", gitdir_branch.display()),
         )
         .unwrap();
+        std::fs::write(gitdir_branch.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            gitdir_branch.join("gitdir"),
+            format!("{}\n", wt_branch.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(gitdir_branch.join("HEAD"), "ref: refs/heads/feat/map-v2\n").unwrap();
         assert_eq!(
             sniff_worktree(&wt_branch).as_deref(),
             Some("[worktree: feat/map-v2]")
         );
 
         let gitdir_sha = base.0.join("git/worktrees/detached");
+        let wt_sha = base.0.join("wt-sha");
         std::fs::create_dir_all(&gitdir_sha).unwrap();
+        std::fs::create_dir_all(&wt_sha).unwrap();
+        std::fs::write(wt_sha.join(".git"), "gitdir: ../git/worktrees/detached\n").unwrap();
+        std::fs::write(gitdir_sha.join("commondir"), "../..\n").unwrap();
+        std::fs::write(gitdir_sha.join("gitdir"), "../../../wt-sha/.git\n").unwrap();
         std::fs::write(
             gitdir_sha.join("HEAD"),
             "abcdef1234567890abcdef1234567890abcdef12\n",
         )
         .unwrap();
-        let wt_sha = base.0.join("wt-sha");
-        std::fs::create_dir_all(&wt_sha).unwrap();
-        std::fs::write(wt_sha.join(".git"), "gitdir: ../git/worktrees/detached\n").unwrap();
         assert_eq!(
             sniff_worktree(&wt_sha).as_deref(),
             Some("[worktree: abcdef1]")
         );
+
+        let other_repo_git = base.0.join("other-repo/.git");
+        std::fs::create_dir_all(&other_repo_git).unwrap();
+        std::fs::write(other_repo_git.join("HEAD"), "ref: refs/heads/secret\n").unwrap();
+        let crafted = base.0.join("crafted");
+        std::fs::create_dir_all(&crafted).unwrap();
+        std::fs::write(
+            crafted.join(".git"),
+            format!("gitdir: {}\n", other_repo_git.display()),
+        )
+        .unwrap();
+        assert_eq!(sniff_worktree(&crafted), None);
+
+        let wrong_back = base.0.join("wrong-back");
+        std::fs::create_dir_all(&wrong_back).unwrap();
+        std::fs::write(
+            wrong_back.join(".git"),
+            format!("gitdir: {}\n", gitdir_branch.display()),
+        )
+        .unwrap();
+        assert_eq!(sniff_worktree(&wrong_back), None);
+
+        let submod_gitdir = base.0.join(".git/modules/sub");
+        std::fs::create_dir_all(&submod_gitdir).unwrap();
+        std::fs::write(submod_gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let submod = base.0.join("sub");
+        std::fs::create_dir_all(&submod).unwrap();
+        std::fs::write(submod.join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        assert_eq!(sniff_worktree(&submod), None);
 
         let normal_repo = base.0.join("normal");
         std::fs::create_dir_all(normal_repo.join(".git")).unwrap();
@@ -1398,5 +1477,29 @@ mod tests {
         std::fs::create_dir_all(&broken).unwrap();
         std::fs::write(broken.join(".git"), "gitdir: /nonexistent/path/xyz\n").unwrap();
         assert_eq!(sniff_worktree(&broken), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_manifests_are_ignored() {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempDir::new("outside-secret");
+        outside.write("Cargo.toml", "[package]\nname = \"leaked-crate\"\n");
+        outside.write("package.json", "{\"name\":\"leaked-pkg\"}\n");
+        outside.write("go.mod", "module leaked.example/mod\n");
+        outside.write("pyproject.toml", "[project]\nname = \"leaked-py\"\n");
+
+        let ws = TempDir::new("symlink-ws");
+        symlink(outside.0.join("Cargo.toml"), ws.0.join("Cargo.toml")).unwrap();
+        symlink(outside.0.join("package.json"), ws.0.join("package.json")).unwrap();
+        symlink(outside.0.join("go.mod"), ws.0.join("go.mod")).unwrap();
+        symlink(
+            outside.0.join("pyproject.toml"),
+            ws.0.join("pyproject.toml"),
+        )
+        .unwrap();
+
+        assert!(sniff_dir_markers(&ws.0).is_empty());
     }
 }
