@@ -21,7 +21,7 @@ use rayon::prelude::*;
 use crate::context::{self, ScopeIndex};
 use crate::engine::Engine;
 use crate::lang::LangId;
-use crate::outline::{Kind, Outline, SpanKind, split_segments};
+use crate::outline::{Kind, Outline, SpanKind, Symbol, split_segments};
 use crate::render::{self, push_num};
 use crate::source::Source;
 use crate::util::{plural, thousands};
@@ -148,7 +148,7 @@ pub enum Case {
     Insensitive,
 }
 
-/// A loaded file and its outline, prepared for rendering.
+/// A definition hit: source, outline, symbol index.
 pub type DefHit = (Arc<Source>, Arc<Outline>, usize);
 
 pub struct SearchRequest {
@@ -768,31 +768,92 @@ impl HitSpanTag {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum HitTier {
+    ProdExactDef,
+    ProdDef,
+    ProdUsage,
+    ProdReExport,
+    ProdImport,
+    Plain,
+    TestDef,
+    TestUsage,
+    TestImport,
+    ProdString,
+    ProdComment,
+    Doc,
+    TestLiteral,
+    Context,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct HitMeta {
     sym: Option<usize>,
     span: Option<HitSpanTag>,
     is_def: bool,
-    tier: u8,
+    tier: HitTier,
 }
 
 type RankedHit = (Hit, HitMeta);
-type AutoItem<'a> = (
-    &'a FileHits,
-    Option<Arc<Source>>,
-    Option<Arc<Outline>>,
-    Vec<RankedHit>,
-);
 
-struct AnalyzedFile {
+struct AnalyzeCtx<'a> {
+    matcher: &'a RegexMatcher,
+    req: &'a SearchRequest,
+    context: usize,
+}
+
+struct ParsedFile {
     file: FileHits,
     src: Option<Arc<Source>>,
     outline: Option<Arc<Outline>>,
     scopes: Option<ScopeIndex>,
     ranked: Vec<RankedHit>,
-    best_tier: u8,
+    best_tier: HitTier,
+}
+
+struct FileView<'a> {
+    file: &'a FileHits,
+    src: Option<&'a Arc<Source>>,
+    outline: Option<&'a Arc<Outline>>,
+    scopes: Option<&'a ScopeIndex>,
+    ranked: &'a [RankedHit],
+}
+
+impl ParsedFile {
+    fn view(&self) -> FileView<'_> {
+        FileView {
+            file: &self.file,
+            src: self.src.as_ref(),
+            outline: self.outline.as_ref(),
+            scopes: self.scopes.as_ref(),
+            ranked: &self.ranked,
+        }
+    }
+}
+
+enum SearchEntry {
+    Parsed(ParsedFile),
+    Pending(FileHits),
+}
+
+struct EntrySlot {
+    entry: SearchEntry,
+    tier: HitTier,
     orig_idx: usize,
-    parsed: bool,
+}
+
+impl EntrySlot {
+    fn file(&self) -> &FileHits {
+        match &self.entry {
+            SearchEntry::Parsed(p) => &p.file,
+            SearchEntry::Pending(f) => f,
+        }
+    }
+}
+
+enum AutoSource<'a> {
+    Parsed(&'a ParsedFile),
+    Raw(&'a FileHits),
 }
 
 fn is_code_lang(src: Option<&Arc<Source>>) -> bool {
@@ -860,14 +921,20 @@ fn file_is_test(o: &Outline) -> bool {
     })
 }
 
+fn is_deprecated_attr(attr: &str) -> bool {
+    attr == "deprecated"
+        || attr.starts_with("deprecated(")
+        || attr.starts_with("deprecated =")
+        || attr.starts_with("deprecated=")
+        || attr.ends_with(".deprecated")
+        || attr.contains(".deprecated(")
+}
+
 fn is_key_symbol_attr(attr: &str) -> bool {
     attr.starts_with("cfg(")
         || attr.starts_with("cfg_attr(")
         || attr.starts_with("target_feature(")
-        || attr == "deprecated"
-        || attr.starts_with("deprecated(")
-        || attr.ends_with(".deprecated")
-        || attr.contains(".deprecated(")
+        || is_deprecated_attr(attr)
 }
 
 fn collect_symbol_attrs(o: &Outline, mut i: usize, is_test: bool) -> Vec<&str> {
@@ -904,8 +971,7 @@ fn collect_file_attrs(o: &Outline) -> Vec<&str> {
             || a.starts_with("cfg_attr(")
             || a == "no_std"
             || a == "no_main"
-            || a == "deprecated"
-            || a.starts_with("deprecated(")
+            || is_deprecated_attr(a)
             || a.starts_with("feature(");
         if keep && !out.contains(&a.as_str()) {
             out.push(a.as_str());
@@ -915,6 +981,46 @@ fn collect_file_attrs(o: &Outline) -> Vec<&str> {
         }
     }
     out
+}
+
+fn source_line(src: &Source, row: u32) -> Option<(usize, &[u8])> {
+    let &start = src.lines.get(row as usize)?;
+    let start = start as usize;
+    if start > src.data.len() {
+        return None;
+    }
+    let mut end = src
+        .lines
+        .get(row as usize + 1)
+        .map(|&x| x as usize)
+        .unwrap_or(src.data.len())
+        .min(src.data.len());
+    if end > start && src.data[end - 1] == b'\n' {
+        end -= 1;
+    }
+    if end > start && src.data[end - 1] == b'\r' {
+        end -= 1;
+    }
+    Some((start, &src.data[start..end]))
+}
+
+fn trim_match_bounds(line: &[u8], mut s: usize, mut e: usize) -> (usize, usize) {
+    while s < e && line[s].is_ascii_whitespace() {
+        s += 1;
+    }
+    while e > s && line[e - 1].is_ascii_whitespace() {
+        e -= 1;
+    }
+    (s, e)
+}
+
+fn span_kind_to_tag(k: SpanKind) -> HitSpanTag {
+    match k {
+        SpanKind::Comment | SpanKind::DirectiveComment => HitSpanTag::Comment,
+        SpanKind::String => HitSpanTag::String,
+        SpanKind::Import => HitSpanTag::Import,
+        SpanKind::ReExport => HitSpanTag::ReExport,
+    }
 }
 
 fn span_tag_priority(tag: Option<HitSpanTag>) -> u8 {
@@ -927,6 +1033,315 @@ fn span_tag_priority(tag: Option<HitSpanTag>) -> u8 {
     }
 }
 
+fn is_comment_or_string(o: &Outline, byte_off: usize) -> bool {
+    matches!(
+        o.span_kind_at(byte_off.min(u32::MAX as usize) as u32),
+        Some(SpanKind::Comment | SpanKind::DirectiveComment | SpanKind::String)
+    )
+}
+
+fn is_comment_span(o: &Outline, byte_off: usize) -> bool {
+    matches!(
+        o.span_kind_at(byte_off.min(u32::MAX as usize) as u32),
+        Some(SpanKind::Comment | SpanKind::DirectiveComment)
+    )
+}
+
+fn scan_balanced(
+    o: &Outline,
+    line_start: usize,
+    line: &[u8],
+    start: usize,
+    open: u8,
+    close: u8,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < line.len() {
+        if !is_comment_or_string(o, line_start + i) {
+            if line[i] == open {
+                depth += 1;
+            } else if line[i] == close {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_inline_attrs(src: &Source, o: &Outline, line_start: usize, line: &[u8]) -> usize {
+    let mut pos = 0;
+    loop {
+        while pos < line.len() && line[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= line.len() || is_comment_span(o, line_start + pos) {
+            return line.len();
+        }
+        if line[pos..].starts_with(b"#[") {
+            let Some(next) = scan_balanced(o, line_start, line, pos + 1, b'[', b']') else {
+                return line.len();
+            };
+            pos = next;
+            continue;
+        }
+        if line[pos] == b'@' && src.lang != Some(LangId::ObjC) {
+            pos += 1;
+            while pos < line.len()
+                && (line[pos].is_ascii_alphanumeric() || matches!(line[pos], b'_' | b'.' | b'$'))
+            {
+                pos += 1;
+            }
+            let after_ident = pos;
+            while pos < line.len() && line[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < line.len() && line[pos] == b'(' {
+                let Some(next) = scan_balanced(o, line_start, line, pos, b'(', b')') else {
+                    return line.len();
+                };
+                pos = next;
+            } else {
+                pos = after_ident;
+            }
+            continue;
+        }
+        return pos;
+    }
+}
+
+fn update_delim_depth(
+    mut depth: i32,
+    o: &Outline,
+    line_start: usize,
+    line: &[u8],
+) -> (i32, Option<usize>) {
+    let mut closed_at = None;
+    for (i, &b) in line.iter().enumerate() {
+        if is_comment_or_string(o, line_start + i) {
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth = (depth - 1).max(0);
+                if depth == 0 {
+                    closed_at = Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    (depth, closed_at)
+}
+
+fn has_code_after(o: &Outline, line_start: usize, line: &[u8], from: usize) -> bool {
+    let mut i = from;
+    while i < line.len() && line[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i < line.len() && !is_comment_span(o, line_start + i)
+}
+
+fn decl_header_line(src: &Source, o: &Outline, s: &Symbol) -> u32 {
+    let mut row = s.def;
+    let mut depth = 0i32;
+    while row <= s.end {
+        let Some((line_start, line)) = source_line(src, row) else {
+            break;
+        };
+        if depth > 0 {
+            let (next_depth, closed_at) = update_delim_depth(depth, o, line_start, line);
+            depth = next_depth;
+            if depth == 0
+                && let Some(pos) = closed_at
+                && has_code_after(o, line_start, line, pos)
+            {
+                return row;
+            }
+            row += 1;
+            continue;
+        }
+        let leading = line.iter().take_while(|b| b.is_ascii_whitespace()).count();
+        let trimmed = &line[leading..];
+        if trimmed.is_empty() || is_comment_span(o, line_start + leading) {
+            row += 1;
+            continue;
+        }
+        let is_attr = trimmed.starts_with(b"#[")
+            || (trimmed.starts_with(b"@") && src.lang != Some(LangId::ObjC));
+        if is_attr {
+            let rest = skip_inline_attrs(src, o, line_start, line);
+            if rest < line.len() {
+                return row;
+            }
+            let (next_depth, _) = update_delim_depth(0, o, line_start + leading, trimmed);
+            depth = next_depth;
+            row += 1;
+            continue;
+        }
+        return row;
+    }
+    s.def
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+fn word_at(line: &[u8], pos: usize, kw: &[u8]) -> bool {
+    if !line[pos..].starts_with(kw) {
+        return false;
+    }
+    let before_ok = pos == 0 || !is_ident_byte(line[pos - 1]);
+    let end = pos + kw.len();
+    let after_ok = end == line.len() || !is_ident_byte(line[end]);
+    before_ok && after_ok
+}
+
+fn preceding_word_is(line: &[u8], pos: usize, kw: &[u8]) -> bool {
+    let mut end = pos;
+    while end > 0 && line[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if end < kw.len() || &line[end - kw.len()..end] != kw {
+        return false;
+    }
+    end == kw.len() || !is_ident_byte(line[end - kw.len() - 1])
+}
+
+fn find_decl_name_span(
+    src: &Source,
+    o: &Outline,
+    s: &Symbol,
+    line_start: usize,
+    line: &[u8],
+) -> Option<(usize, usize)> {
+    let name = s.name.as_bytes();
+    if name.is_empty() || name == b"_" {
+        return None;
+    }
+    let mut scan_start = skip_inline_attrs(src, o, line_start, line);
+    if scan_start >= line.len() {
+        return None;
+    }
+    if src.lang == Some(LangId::Go) && word_at(line, scan_start, b"func") {
+        let mut p = scan_start + 4;
+        while p < line.len() && line[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p < line.len()
+            && line[p] == b'('
+            && let Some(after_recv) = scan_balanced(o, line_start, line, p, b'(', b')')
+        {
+            scan_start = after_recv;
+        }
+    }
+    let mut header_end = line.len();
+    let mut j = scan_start;
+    while j < line.len() {
+        if is_comment_span(o, line_start + j) {
+            header_end = j;
+            break;
+        }
+        if matches!(
+            o.span_kind_at((line_start + j).min(u32::MAX as usize) as u32),
+            Some(SpanKind::String)
+        ) {
+            j += 1;
+            continue;
+        }
+        let b = line[j];
+        if b == b'('
+            && src.lang == Some(LangId::Rust)
+            && preceding_word_is(line, j, b"pub")
+            && let Some(after_vis) = scan_balanced(o, line_start, line, j, b'(', b')')
+        {
+            j = after_vis;
+            continue;
+        }
+        if matches!(b, b'(' | b'{' | b'=' | b';' | b'<' | b'[') {
+            header_end = j;
+            break;
+        }
+        if b == b':' && !matches!(src.lang, Some(LangId::Lua | LangId::Luau)) {
+            let prev_colon = j > 0 && line[j - 1] == b':';
+            let next_colon = j + 1 < line.len() && line[j + 1] == b':';
+            if !prev_colon && !next_colon {
+                header_end = j;
+                break;
+            }
+        }
+        if word_at(line, j, b"extends") || word_at(line, j, b"implements") {
+            header_end = j;
+            break;
+        }
+        j += 1;
+    }
+    let header = &line[scan_start..header_end];
+    let mut found = None;
+    let mut off = 0;
+    while off + name.len() <= header.len() {
+        let Some(rel) = memchr::memmem::find(&header[off..], name) else {
+            break;
+        };
+        let pos = scan_start + off + rel;
+        let end = pos + name.len();
+        let left_ok = pos == 0 || !is_ident_byte(line[pos - 1]);
+        let right_ok = end == line.len() || !is_ident_byte(line[end]);
+        if left_ok
+            && right_ok
+            && o.span_kind_at((line_start + pos).min(u32::MAX as usize) as u32)
+                .is_none()
+        {
+            found = Some((pos, end));
+        }
+        off += rel + 1;
+    }
+    found
+}
+
+fn match_decl_name(
+    src: &Source,
+    o: &Outline,
+    s: &Symbol,
+    line0: u32,
+    matcher: &RegexMatcher,
+) -> Option<bool> {
+    if matches!(
+        s.kind,
+        Kind::Impl | Kind::Heading | Kind::Key | Kind::Section
+    ) {
+        return None;
+    }
+    if decl_header_line(src, o, s) != line0 {
+        return None;
+    }
+    let (line_start, line) = source_line(src, line0)?;
+    let (ns, ne) = find_decl_name_span(src, o, s, line_start, line)?;
+    let mut best: Option<bool> = None;
+    let _ = matcher.find_iter(line, |m| {
+        let (ms, me) = trim_match_bounds(line, m.start(), m.end());
+        if ms < me && ms < ne && ns < me {
+            let k1 = o.span_kind_at((line_start + ms).min(u32::MAX as usize) as u32);
+            let k2 = o.span_kind_at((line_start + me - 1).min(u32::MAX as usize) as u32);
+            if k1.is_none() && k2.is_none() {
+                if ms == ns && me == ne {
+                    best = Some(true);
+                    return false;
+                }
+                best = Some(false);
+            }
+        }
+        true
+    });
+    best
+}
+
 fn classify_line_span(
     src: &Source,
     o: &Outline,
@@ -936,33 +1351,34 @@ fn classify_line_span(
     if o.spans.is_empty() {
         return None;
     }
-    let &start = src.lines.get(line0 as usize)?;
-    let start = start as usize;
+    let (start, line_bytes) = source_line(src, line0)?;
     if start >= src.data.len() {
         return None;
     }
-    let mut end = src
-        .lines
-        .get(line0 as usize + 1)
-        .map(|&x| x as usize)
-        .unwrap_or(src.data.len())
-        .min(src.data.len());
-    if end > start && src.data[end - 1] == b'\n' {
-        end -= 1;
-    }
-    if end > start && src.data[end - 1] == b'\r' {
-        end -= 1;
-    }
-    let line_bytes = &src.data[start..end];
     let mut best: Option<Option<HitSpanTag>> = None;
     let _ = matcher.find_iter(line_bytes, |m| {
-        let byte_off = (start + m.start()).min(u32::MAX as usize) as u32;
-        let tag = o.span_kind_at(byte_off).map(|k| match k {
-            SpanKind::Comment | SpanKind::DirectiveComment => HitSpanTag::Comment,
-            SpanKind::String => HitSpanTag::String,
-            SpanKind::Import => HitSpanTag::Import,
-            SpanKind::ReExport => HitSpanTag::ReExport,
-        });
+        let (ms, me) = trim_match_bounds(line_bytes, m.start(), m.end());
+        let tag = if ms < me {
+            let k1 = o
+                .span_kind_at((start + ms).min(u32::MAX as usize) as u32)
+                .map(span_kind_to_tag);
+            let k2 = o
+                .span_kind_at((start + me - 1).min(u32::MAX as usize) as u32)
+                .map(span_kind_to_tag);
+            match (k1, k2) {
+                (Some(t1), Some(t2)) => {
+                    if span_tag_priority(Some(t1)) <= span_tag_priority(Some(t2)) {
+                        Some(t1)
+                    } else {
+                        Some(t2)
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            o.span_kind_at((start + m.start()).min(u32::MAX as usize) as u32)
+                .map(span_kind_to_tag)
+        };
         if best.is_none_or(|b| span_tag_priority(tag) < span_tag_priority(b)) {
             best = Some(tag);
         }
@@ -986,7 +1402,7 @@ fn classify_hit(
             sym,
             span: None,
             is_def: false,
-            tier: u8::MAX,
+            tier: HitTier::Context,
         };
     }
     let code = is_code_lang(src);
@@ -1004,43 +1420,36 @@ fn classify_hit(
         (None, Some(o)) => file_is_test(o),
         _ => false,
     };
-    let is_def = code
-        && span.is_none()
-        && match (sym, o) {
-            (Some(i), Some(o)) => {
-                let s = &o.symbols[i];
-                s.def == line0 && !matches!(s.kind, Kind::Heading | Kind::Key | Kind::Section)
-            }
-            _ => false,
-        };
-    let name_def = is_def
-        && match (sym, o) {
-            (Some(i), Some(o)) => {
-                let s = &o.symbols[i];
-                s.kind != Kind::Impl && matcher.is_match(s.name.as_bytes()).unwrap_or(false)
-            }
-            _ => false,
-        };
+    let decl_match = if code && !ast && span.is_none() {
+        match (sym, src, o) {
+            (Some(i), Some(s), Some(o)) => match_decl_name(s, o, &o.symbols[i], line0, matcher),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let is_def = decl_match.is_some();
+    let exact_def = decl_match == Some(true);
     let tier = if md {
-        11
+        HitTier::Doc
     } else if !code {
-        5
+        HitTier::Plain
     } else if in_test {
         match span {
-            None if is_def => 6,
-            None => 7,
-            Some(HitSpanTag::ReExport | HitSpanTag::Import) => 8,
-            Some(HitSpanTag::String | HitSpanTag::Comment) => 12,
+            None if is_def => HitTier::TestDef,
+            None => HitTier::TestUsage,
+            Some(HitSpanTag::ReExport | HitSpanTag::Import) => HitTier::TestImport,
+            Some(HitSpanTag::String | HitSpanTag::Comment) => HitTier::TestLiteral,
         }
     } else {
         match span {
-            None if name_def => 0,
-            None if is_def => 1,
-            None => 2,
-            Some(HitSpanTag::ReExport) => 3,
-            Some(HitSpanTag::Import) => 4,
-            Some(HitSpanTag::String) => 9,
-            Some(HitSpanTag::Comment) => 10,
+            None if exact_def => HitTier::ProdExactDef,
+            None if is_def => HitTier::ProdDef,
+            None => HitTier::ProdUsage,
+            Some(HitSpanTag::ReExport) => HitTier::ProdReExport,
+            Some(HitSpanTag::Import) => HitTier::ProdImport,
+            Some(HitSpanTag::String) => HitTier::ProdString,
+            Some(HitSpanTag::Comment) => HitTier::ProdComment,
         }
     };
     HitMeta {
@@ -1072,13 +1481,43 @@ fn rank_hits(hits: Vec<RankedHit>, output: Output) -> Vec<RankedHit> {
                 hunks.last_mut().unwrap().push(item);
             }
         }
+        if output == Output::Scopes {
+            let mut buckets: Vec<(Option<usize>, Vec<RankedHit>)> = Vec::new();
+            for hunk in hunks {
+                let sym = hunk
+                    .iter()
+                    .find(|(h, _)| h.is_match)
+                    .or_else(|| hunk.first())
+                    .and_then(|(_, m)| m.sym);
+                if let Some(s) = sym {
+                    if let Some((_, b)) = buckets.iter_mut().find(|(k, _)| *k == Some(s)) {
+                        b.extend(hunk);
+                    } else {
+                        buckets.push((Some(s), hunk));
+                    }
+                } else {
+                    buckets.push((None, hunk));
+                }
+            }
+            buckets.sort_by_key(|(_, g)| {
+                let best = g
+                    .iter()
+                    .filter(|(h, _)| h.is_match)
+                    .map(|(_, m)| m.tier)
+                    .min()
+                    .unwrap_or(HitTier::Context);
+                let first = g.first().map(|(h, _)| h.line).unwrap_or(u32::MAX);
+                (best, first)
+            });
+            return buckets.into_iter().flat_map(|(_, g)| g).collect();
+        }
         hunks.sort_by_key(|g| {
             let best = g
                 .iter()
                 .filter(|(h, _)| h.is_match)
                 .map(|(_, m)| m.tier)
                 .min()
-                .unwrap_or(u8::MAX);
+                .unwrap_or(HitTier::Context);
             let first = g.first().map(|(h, _)| h.line).unwrap_or(u32::MAX);
             (best, first)
         });
@@ -1110,80 +1549,142 @@ fn rank_hits(hits: Vec<RankedHit>, output: Output) -> Vec<RankedHit> {
             .filter(|(h, _)| h.is_match)
             .map(|(_, m)| m.tier)
             .min()
-            .unwrap_or(u8::MAX);
+            .unwrap_or(HitTier::Context);
         let first = g.iter().map(|(h, _)| h.line).min().unwrap_or(u32::MAX);
         (best, first)
     });
     groups.into_iter().flat_map(|(_, g)| g).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
+fn apply_code_only_filter(
+    f: &mut FileHits,
+    classified: &mut Vec<RankedHit>,
+    context: usize,
+) -> bool {
+    let orig_match_hits = classified.iter().filter(|(h, _)| h.is_match).count();
+    let kept_match_lines: Vec<u32> = classified
+        .iter()
+        .filter(|(h, m)| h.is_match && !m.span.is_some_and(HitSpanTag::is_non_code_literal))
+        .map(|(h, _)| h.line)
+        .collect();
+    let kept_match_hits = kept_match_lines.len();
+    let unseen = f.matches.saturating_sub(orig_match_hits);
+    if kept_match_hits == 0 && unseen == 0 {
+        return false;
+    }
+    let ctx = context as u32;
+    let mut filtered = Vec::with_capacity(classified.len());
+    for (mut h, mut m) in classified.drain(..) {
+        if h.is_match && m.span.is_some_and(HitSpanTag::is_non_code_literal) {
+            if context > 0
+                && kept_match_lines
+                    .iter()
+                    .any(|&ml| h.line.abs_diff(ml) <= ctx)
+            {
+                h.is_match = false;
+                m.span = None;
+                m.is_def = false;
+                m.tier = HitTier::Context;
+                filtered.push((h, m));
+            }
+            continue;
+        }
+        if !h.is_match {
+            if context > 0
+                && kept_match_lines
+                    .iter()
+                    .any(|&ml| h.line.abs_diff(ml) <= ctx)
+            {
+                filtered.push((h, m));
+            }
+            continue;
+        }
+        filtered.push((h, m));
+    }
+    *classified = filtered;
+    let dropped = orig_match_hits.saturating_sub(kept_match_hits);
+    f.matches = f.matches.saturating_sub(dropped).max(kept_match_hits);
+    f.matches > 0
+}
+
 fn analyze_file(
     mut f: FileHits,
     src: Option<Arc<Source>>,
     outline: Option<Arc<Outline>>,
     scopes: Option<ScopeIndex>,
-    matcher: &RegexMatcher,
-    ast: bool,
-    code_only: bool,
-    context: usize,
-    output: Output,
-    orig_idx: usize,
-) -> Option<AnalyzedFile> {
+    ctx: &AnalyzeCtx<'_>,
+) -> Option<ParsedFile> {
     let raw = ordered_hits(&f);
     let mut classified: Vec<RankedHit> = raw
         .into_iter()
         .map(|h| {
-            let meta = classify_hit(&h, &f.path, src.as_ref(), outline.as_ref(), matcher, ast);
+            let meta = classify_hit(
+                &h,
+                &f.path,
+                src.as_ref(),
+                outline.as_ref(),
+                ctx.matcher,
+                ctx.req.ast,
+            );
             (h, meta)
         })
         .collect();
-    if code_only && !ast && is_code_lang(src.as_ref()) && outline.is_some() {
-        let orig_match_hits = classified.iter().filter(|(h, _)| h.is_match).count();
-        classified
-            .retain(|(h, m)| !h.is_match || !m.span.is_some_and(HitSpanTag::is_non_code_literal));
-        let kept_match_lines: Vec<u32> = classified
-            .iter()
-            .filter(|(h, _)| h.is_match)
-            .map(|(h, _)| h.line)
-            .collect();
-        if kept_match_lines.is_empty() {
-            return None;
-        }
-        if context > 0 {
-            let ctx = context as u32;
-            classified.retain(|(h, _)| {
-                h.is_match
-                    || kept_match_lines
-                        .iter()
-                        .any(|&ml| h.line.abs_diff(ml) <= ctx)
-            });
-        }
-        let kept_match_hits = kept_match_lines.len();
-        if f.hits.len() < MAX_HITS_PER_FILE {
-            f.matches = kept_match_hits;
-        } else {
-            let dropped = orig_match_hits.saturating_sub(kept_match_hits);
-            f.matches = f.matches.saturating_sub(dropped).max(kept_match_hits);
-        }
+    if ctx.req.code_only
+        && !ctx.req.ast
+        && is_code_lang(src.as_ref())
+        && outline.is_some()
+        && !apply_code_only_filter(&mut f, &mut classified, ctx.context)
+    {
+        return None;
     }
     let best_tier = classified
         .iter()
         .filter(|(h, _)| h.is_match)
         .map(|(_, m)| m.tier)
         .min()
-        .unwrap_or(u8::MAX);
-    let ranked = rank_hits(classified, output);
-    Some(AnalyzedFile {
+        .unwrap_or(HitTier::Plain);
+    let ranked = rank_hits(classified, ctx.req.output);
+    Some(ParsedFile {
         file: f,
         src,
         outline,
         scopes,
         ranked,
         best_tier,
-        orig_idx,
-        parsed: true,
     })
+}
+
+pub(crate) fn filter_code_only_file(
+    e: &Engine,
+    mut f: FileHits,
+    matcher: &RegexMatcher,
+    req: &SearchRequest,
+    context: usize,
+) -> Option<(FileHits, Option<Arc<Outline>>)> {
+    let src = e.load_text(&f.path).ok();
+    let outline = if e.limits.expired() {
+        None
+    } else {
+        src.as_ref()
+            .filter(|s| s.data.len() <= MAX_GROUP_BYTES)
+            .and_then(|s| e.outline(s))
+    };
+    if !req.code_only || req.ast || !is_code_lang(src.as_ref()) || outline.is_none() {
+        return Some((f, outline));
+    }
+    let raw = ordered_hits(&f);
+    let mut classified: Vec<RankedHit> = raw
+        .into_iter()
+        .map(|h| {
+            let meta = classify_hit(&h, &f.path, src.as_ref(), outline.as_ref(), matcher, false);
+            (h, meta)
+        })
+        .collect();
+    if !apply_code_only_filter(&mut f, &mut classified, context) {
+        return None;
+    }
+    f.hits = classified.into_iter().map(|(h, _)| h).collect();
+    Some((f, outline))
 }
 
 fn push_hit_line(out: &mut String, h: &Hit, span: Option<HitSpanTag>, matcher: &RegexMatcher) {
@@ -1254,18 +1755,18 @@ fn owner(o: &Outline, line0: u32) -> Option<usize> {
     o.innermost_at(line0)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_file(
     e: &Engine,
-    f: &FileHits,
-    src: Option<&Arc<Source>>,
-    o: Option<&Arc<Outline>>,
-    scopes: Option<&ScopeIndex>,
-    ranked: &[RankedHit],
+    v: &FileView<'_>,
     output: Output,
     matcher: &RegexMatcher,
     numbers_budget: usize,
 ) -> String {
+    let f = v.file;
+    let src = v.src;
+    let o = v.outline;
+    let scopes = v.scopes;
+    let ranked = v.ranked;
     let mut out = String::new();
     push_file_header(&mut out, e, f, src, o, output == Output::Files);
     if output == Output::Files {
@@ -1418,20 +1919,16 @@ struct SymbolQuote {
     response: String,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn price_symbols_file(
     e: &Engine,
-    f: &FileHits,
-    src: Option<&Arc<Source>>,
-    outline: Option<&Arc<Outline>>,
-    ranked: &[RankedHit],
+    v: &FileView<'_>,
     matcher: &RegexMatcher,
     per_file_cap: usize,
     quote: &mut SymbolQuote,
 ) -> bool {
-    let o = outline.map(|o| o.as_ref());
-    let owners = hit_owners_from_ranked(ranked);
-    if let (Some(src), Some(o)) = (src, o) {
+    let o = v.outline.map(|o| o.as_ref());
+    let owners = hit_owners_from_ranked(v.ranked);
+    if let (Some(src), Some(o)) = (v.src, o) {
         for &i in &owners {
             let s = &o.symbols[i];
             if s.end.saturating_sub(s.start) <= SYMBOL_INLINE_MAX_SPAN {
@@ -1447,27 +1944,17 @@ fn price_symbols_file(
             }
         }
     }
-    let block = render_file(
-        e,
-        f,
-        src,
-        outline,
-        None,
-        ranked,
-        Output::Symbols,
-        matcher,
-        per_file_cap,
-    );
+    let block = render_file(e, v, Output::Symbols, matcher, per_file_cap);
     let overflow = block.contains("more in this file (search with path=");
     quote.response.push_str(&block);
     overflow
 }
 
-fn resolve_auto_iter<'a>(
+fn resolve_auto_sources<'a>(
     e: &Engine,
-    items: impl Iterator<Item = AutoItem<'a>>,
+    sources: impl Iterator<Item = AutoSource<'a>>,
     preamble: &str,
-    matcher: &RegexMatcher,
+    ctx: &AnalyzeCtx<'_>,
     budget_tokens: usize,
     max_bytes: usize,
 ) -> Output {
@@ -1487,14 +1974,51 @@ fn resolve_auto_iter<'a>(
         complete: false,
     };
     let mut finished = true;
-    for (f, src, outline, ranked) in items {
-        let owners = hit_owners_from_ranked(&ranked);
+    for item in sources {
+        let owned_src;
+        let owned_outline;
+        let owned_ranked;
+        let view = match item {
+            AutoSource::Parsed(p) => p.view(),
+            AutoSource::Raw(f) => {
+                owned_src = e.load_text(&f.path).ok();
+                owned_outline = owned_src
+                    .as_ref()
+                    .filter(|s| s.data.len() <= MAX_GROUP_BYTES)
+                    .and_then(|s| e.outline(s));
+                owned_ranked = rank_hits(
+                    ordered_hits(f)
+                        .into_iter()
+                        .map(|h| {
+                            let m = classify_hit(
+                                &h,
+                                &f.path,
+                                owned_src.as_ref(),
+                                owned_outline.as_ref(),
+                                ctx.matcher,
+                                ctx.req.ast,
+                            );
+                            (h, m)
+                        })
+                        .collect(),
+                    Output::Auto,
+                );
+                FileView {
+                    file: f,
+                    src: owned_src.as_ref(),
+                    outline: owned_outline.as_ref(),
+                    scopes: None,
+                    ranked: &owned_ranked,
+                }
+            }
+        };
+        let owners = hit_owners_from_ranked(view.ranked);
         census.distinct += owners.len();
         census.inlineable += owners
             .iter()
             .filter(|&&i| {
-                src.is_some()
-                    && outline.as_ref().is_some_and(|o| {
+                view.src.is_some()
+                    && view.outline.is_some_and(|o| {
                         o.symbols[i].end.saturating_sub(o.symbols[i].start)
                             <= SYMBOL_INLINE_MAX_SPAN
                     })
@@ -1504,16 +2028,7 @@ fn resolve_auto_iter<'a>(
             finished = false;
             break;
         }
-        if price_symbols_file(
-            e,
-            f,
-            src.as_ref(),
-            outline.as_ref(),
-            &ranked,
-            matcher,
-            per_file_cap,
-            &mut quote,
-        ) {
+        if price_symbols_file(e, &view, ctx.matcher, per_file_cap, &mut quote) {
             census.per_file_overflow = true;
             if !full {
                 finished = false;
@@ -1558,29 +2073,23 @@ pub(crate) fn resolve_auto(
     files: &[FileHits],
     preamble: &str,
     matcher: &RegexMatcher,
+    req: &SearchRequest,
     budget_tokens: usize,
     max_bytes: usize,
 ) -> Output {
-    let iter = files.iter().map(|f| {
-        let src = e.load_text(&f.path).ok();
-        let outline = src
-            .as_ref()
-            .filter(|s| s.data.len() <= MAX_GROUP_BYTES)
-            .and_then(|s| e.outline(s));
-        let ranked = rank_hits(
-            ordered_hits(f)
-                .into_iter()
-                .map(|h| {
-                    let m =
-                        classify_hit(&h, &f.path, src.as_ref(), outline.as_ref(), matcher, false);
-                    (h, m)
-                })
-                .collect(),
-            Output::Auto,
-        );
-        (f, src, outline, ranked)
-    });
-    resolve_auto_iter(e, iter, preamble, matcher, budget_tokens, max_bytes)
+    let ctx = AnalyzeCtx {
+        matcher,
+        req,
+        context: 0,
+    };
+    resolve_auto_sources(
+        e,
+        files.iter().map(AutoSource::Raw),
+        preamble,
+        &ctx,
+        budget_tokens,
+        max_bytes,
+    )
 }
 
 fn no_matches_message(e: &Engine, req: &SearchRequest, scope: &str, searched: usize) -> String {
@@ -1622,12 +2131,9 @@ pub fn search(e: &Engine, req: &SearchRequest) -> String {
 fn load_and_analyze(
     e: &Engine,
     f: FileHits,
-    orig_idx: usize,
-    matcher: &RegexMatcher,
-    req: &SearchRequest,
-    context: usize,
+    ctx: &AnalyzeCtx<'_>,
     eager_scopes: bool,
-) -> Option<AnalyzedFile> {
+) -> Option<ParsedFile> {
     let src = e.load_text(&f.path).ok();
     let (outline, scopes) = if e.limits.expired() {
         (None, None)
@@ -1647,18 +2153,7 @@ fn load_and_analyze(
             .and_then(|s| e.outline(s));
         (o, None)
     };
-    analyze_file(
-        f,
-        src,
-        outline,
-        scopes,
-        matcher,
-        req.ast,
-        req.code_only,
-        context,
-        req.output,
-        orig_idx,
-    )
+    analyze_file(f, src, outline, scopes, ctx)
 }
 
 fn search_request(e: &Engine, req: &SearchRequest) -> String {
@@ -1715,6 +2210,11 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
     if sc.files.is_empty() {
         return no_matches_message(e, req, &scope, sc.searched);
     }
+    let ctx = AnalyzeCtx {
+        matcher: &matcher,
+        req,
+        context,
+    };
     let eager_scopes = req.output == Output::Scopes && sc.files.len() <= 32;
     let mut indexed: Vec<(usize, FileHits)> = sc.files.into_iter().enumerate().collect();
     let parse_count = if req.code_only {
@@ -1729,41 +2229,42 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
         });
     }
     let tail = indexed.split_off(parse_count);
-    let mut analyzed: Vec<AnalyzedFile> = indexed
+    let mut entries: Vec<EntrySlot> = indexed
         .into_par_iter()
         .filter_map(|(orig_idx, f)| {
-            load_and_analyze(e, f, orig_idx, &matcher, req, context, eager_scopes)
+            let parsed = load_and_analyze(e, f, &ctx, eager_scopes)?;
+            let tier = parsed.best_tier;
+            Some(EntrySlot {
+                entry: SearchEntry::Parsed(parsed),
+                tier,
+                orig_idx,
+            })
         })
         .collect();
     for (orig_idx, f) in tail {
-        let best_tier = if crate::lang::detect(&f.path, &[]) == Some(LangId::Markdown) {
-            11
+        let tier = if crate::lang::detect(&f.path, &[]) == Some(LangId::Markdown) {
+            HitTier::Doc
         } else {
-            5
+            HitTier::Plain
         };
-        analyzed.push(AnalyzedFile {
-            file: f,
-            src: None,
-            outline: None,
-            scopes: None,
-            ranked: Vec::new(),
-            best_tier,
+        entries.push(EntrySlot {
+            entry: SearchEntry::Pending(f),
+            tier,
             orig_idx,
-            parsed: false,
         });
     }
-    analyzed.sort_by_key(|a| (a.best_tier, a.orig_idx));
-    if analyzed.is_empty() {
+    entries.sort_by_key(|a| (a.tier, a.orig_idx));
+    if entries.is_empty() {
         if let Some(a) = &ast {
             return a.nothing(e, &req.pattern, &scope);
         }
         return no_matches_message(e, req, &scope, sc.searched);
     }
-    let total: usize = analyzed.iter().map(|a| a.file.matches).sum();
+    let total: usize = entries.iter().map(|a| a.file().matches).sum();
     let mut out = format!(
         "{} in {} for {}{}\n",
         plural(total, "match"),
-        plural(analyzed.len(), "file"),
+        plural(entries.len(), "file"),
         match &ast {
             Some(a) => a.title(&req.pattern),
             None => format!("/{}/", req.pattern),
@@ -1785,85 +2286,71 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
         }
     }
     let output = if req.output == Output::Auto {
-        let iter = analyzed.iter().map(|a| {
-            if a.parsed {
-                (&a.file, a.src.clone(), a.outline.clone(), a.ranked.clone())
-            } else {
-                let src = e.load_text(&a.file.path).ok();
-                let outline = src
-                    .as_ref()
-                    .filter(|s| s.data.len() <= MAX_GROUP_BYTES)
-                    .and_then(|s| e.outline(s));
-                let ranked = rank_hits(
-                    ordered_hits(&a.file)
-                        .into_iter()
-                        .map(|h| {
-                            let m = classify_hit(
-                                &h,
-                                &a.file.path,
-                                src.as_ref(),
-                                outline.as_ref(),
-                                &matcher,
-                                req.ast,
-                            );
-                            (h, m)
-                        })
-                        .collect(),
-                    Output::Auto,
-                );
-                (&a.file, src, outline, ranked)
-            }
+        let sources = entries.iter().map(|slot| match &slot.entry {
+            SearchEntry::Parsed(p) => AutoSource::Parsed(p),
+            SearchEntry::Pending(f) => AutoSource::Raw(f),
         });
-        resolve_auto_iter(e, iter, &out, &matcher, budget, max_bytes)
+        resolve_auto_sources(e, sources, &out, &ctx, budget, max_bytes)
     } else {
         req.output
     };
     let per_file_cap = (max_bytes / 2).max(2000);
     let mut rendered_files = 0usize;
-    let mut consumed_idx = 0usize;
-    for (k, a) in analyzed.iter_mut().enumerate() {
-        if !a.parsed {
-            let f = std::mem::replace(
-                &mut a.file,
-                FileHits {
-                    path: PathBuf::new(),
-                    hits: Vec::new(),
-                    matches: 0,
-                },
-            );
-            let Some(fresh) = load_and_analyze(
-                e,
-                f,
-                a.orig_idx,
-                &matcher,
-                req,
-                context,
-                output == Output::Scopes,
-            ) else {
-                consumed_idx = k + 1;
-                continue;
-            };
-            *a = fresh;
-        }
+    let mut iter = entries.into_iter();
+    let mut overflow: Vec<EntrySlot> = Vec::new();
+    while let Some(slot) = iter.next() {
+        let mut parsed = match slot.entry {
+            SearchEntry::Parsed(p) => p,
+            SearchEntry::Pending(f) => {
+                if output == Output::Files && !req.code_only {
+                    let src = e.load_text(&f.path).ok();
+                    let mut block = String::new();
+                    push_file_header(&mut block, e, &f, src.as_ref(), None, true);
+                    if out.len() + block.len() > max_bytes && rendered_files > 0 {
+                        overflow.push(EntrySlot {
+                            entry: SearchEntry::Pending(f),
+                            tier: slot.tier,
+                            orig_idx: slot.orig_idx,
+                        });
+                        overflow.extend(iter);
+                        break;
+                    }
+                    let (cut, was_cut) =
+                        render::cut_lines(&block, max_bytes.saturating_sub(out.len()));
+                    out.push_str(cut);
+                    if was_cut {
+                        out.push_str("⋯ truncated\n");
+                    }
+                    if let Some(s) = &src {
+                        e.remember(s);
+                    }
+                    rendered_files += 1;
+                    continue;
+                }
+                let Some(p) = load_and_analyze(e, f, &ctx, output == Output::Scopes) else {
+                    continue;
+                };
+                p
+            }
+        };
         if output == Output::Scopes
-            && a.scopes.is_none()
-            && let Some(src) = a.src.as_ref().filter(|s| s.data.len() <= MAX_GROUP_BYTES)
+            && parsed.scopes.is_none()
+            && let Some(src) = parsed
+                .src
+                .as_ref()
+                .filter(|s| s.data.len() <= MAX_GROUP_BYTES)
             && let Some((_, Some(tree))) = e.outline_with_tree(src)
         {
-            a.scopes = Some(ScopeIndex::build(&tree));
+            parsed.scopes = Some(ScopeIndex::build(&tree));
         }
-        let block = render_file(
-            e,
-            &a.file,
-            a.src.as_ref(),
-            a.outline.as_ref(),
-            a.scopes.as_ref(),
-            &a.ranked,
-            output,
-            &matcher,
-            per_file_cap,
-        );
+        let block = render_file(e, &parsed.view(), output, &matcher, per_file_cap);
         if out.len() + block.len() > max_bytes && rendered_files > 0 {
+            overflow.push(EntrySlot {
+                entry: SearchEntry::Parsed(parsed),
+                tier: slot.tier,
+                orig_idx: slot.orig_idx,
+            });
+            overflow.extend(iter);
             break;
         }
         let (cut, was_cut) = render::cut_lines(&block, max_bytes.saturating_sub(out.len()));
@@ -1871,21 +2358,20 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
         if was_cut {
             out.push_str("⋯ truncated\n");
         }
-        if let Some(s) = &a.src {
+        if let Some(s) = &parsed.src {
             e.remember(s);
         }
         rendered_files += 1;
-        consumed_idx = k + 1;
     }
-    if consumed_idx < analyzed.len() {
-        let rest = &analyzed[consumed_idx..];
-        let mut t = format!("… {} more files: ", rest.len());
-        for (i, a) in rest.iter().enumerate() {
+    if !overflow.is_empty() {
+        let mut t = format!("… {} more files: ", overflow.len());
+        for (i, a) in overflow.iter().enumerate() {
+            let f = a.file();
             let item = format!(
                 "{}{} ({})",
                 if i > 0 { ", " } else { "" },
-                e.ws.display(&a.file.path),
-                a.file.matches
+                e.ws.display(&f.path),
+                f.matches
             );
             if out.len() + t.len() + item.len() > max_bytes + 400 {
                 t.push_str(", …");

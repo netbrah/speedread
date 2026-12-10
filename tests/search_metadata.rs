@@ -797,6 +797,14 @@ fn def_line_comment_is_not_tagged_def_and_type_def_outranks_impl_and_param() {
         "{out}"
     );
     assert!(
+        !out.contains("[def] pub fn consume"),
+        "param type must not be tagged [def]:\n{out}"
+    );
+    assert!(
+        !out.contains("[def] impl Default for CustomToken"),
+        "impl block must not be tagged [def]:\n{out}"
+    );
+    assert!(
         out.contains("1\tpub fn unrelated() { // CustomToken\t[comment]\n"),
         "{out}"
     );
@@ -807,6 +815,260 @@ fn def_line_comment_is_not_tagged_def_and_type_def_outranks_impl_and_param() {
 
     let filtered = fx.run(&["search", "--code-only", "CustomToken"]);
     assert!(!filtered.contains("a_comment_on_def.rs"), "{filtered}");
+    assert!(
+        filtered.starts_with("3 matches in 3 files for /CustomToken/\n"),
+        "{filtered}"
+    );
+}
+
+#[test]
+fn one_liner_caller_and_ast_one_liner_do_not_get_def() {
+    let fx = Fx::new("one-liner");
+    fx.write("a_caller.rs", "pub fn caller() { widget_op(); }\n");
+    fx.write("z_def.rs", "pub fn widget_op() -> i32 { 1 }\n");
+
+    let out = fx.run(&["search", "widget_op"]);
+    assert_eq!(file_order(&out), vec!["z_def.rs", "a_caller.rs"], "{out}");
+    assert!(
+        out.contains("[1-1] [def] pub fn widget_op() -> i32\n"),
+        "{out}"
+    );
+    assert!(!out.contains("[def] pub fn caller"), "{out}");
+
+    let ast_fx = Fx::new("ast-one-liner");
+    ast_fx.write("src/main.rs", "fn main() { x.unwrap() }\n");
+    let ast_out = ast_fx.run(&["search", "--ast", "$X.unwrap()"]);
+    assert!(ast_out.contains("[1-1] fn main()\n"), "{ast_out}");
+    assert!(!ast_out.contains("[def]"), "{ast_out}");
+}
+
+#[test]
+fn decorated_python_and_ts_declarations_tag_name_not_decorator() {
+    let fx = Fx::new("decorated-def");
+    fx.write("a_call.py", "def caller(obj):\n    return obj.run_task()\n");
+    fx.write(
+        "z_decl.py",
+        "class Worker:\n    @deprecated\n    def run_task(self):\n        return 1\n",
+    );
+    fx.write(
+        "a_use.ts",
+        "export function make() {\n  return new DecoratedBox();\n}\n",
+    );
+    fx.write(
+        "z_decl.ts",
+        "@CustomDec\nexport class DecoratedBox {\n  value = 1;\n}\n",
+    );
+
+    let py_name = fx.run(&["search", "run_task"]);
+    assert_eq!(
+        file_order(&py_name),
+        vec!["z_decl.py", "a_call.py"],
+        "{py_name}"
+    );
+    assert!(
+        py_name.contains("[2-4] [def] [deprecated] def run_task(self) (in Worker)\n"),
+        "{py_name}"
+    );
+
+    let py_dec = fx.run(&["search", "deprecated", "z_decl.py"]);
+    assert!(!py_dec.contains("[def]"), "{py_dec}");
+
+    let ts_name = fx.run(&["search", "DecoratedBox"]);
+    assert_eq!(
+        file_order(&ts_name),
+        vec!["z_decl.ts", "a_use.ts"],
+        "{ts_name}"
+    );
+    assert!(
+        ts_name.contains("[1-4] [def] @CustomDec export class DecoratedBox\n"),
+        "{ts_name}"
+    );
+
+    let ts_dec = fx.run(&["search", "CustomDec", "z_decl.ts"]);
+    assert!(!ts_dec.contains("[def]"), "{ts_dec}");
+}
+
+#[test]
+fn code_only_with_context_demotes_adjacent_comment_preserving_contiguity() {
+    let fx = Fx::new("ctx-contiguity");
+    fx.write(
+        "src/lib.rs",
+        "\
+pub fn flow() {
+    let a = 1;
+    let b = 2;
+    let c = 3;
+    // target_call comment
+    target_call();
+    let d = 4;
+    let e = 5;
+    let f = 6;
+    // target_call far comment
+    let g = 7;
+}
+",
+    );
+
+    let out = fx.run(&["search", "--code-only", "-C", "2", "target_call"]);
+    assert!(
+        out.starts_with("1 match in 1 file for /target_call/\n"),
+        "{out}"
+    );
+    let nums: Vec<&str> = hit_lines(&out)
+        .iter()
+        .map(|l| l.split('\t').next().unwrap())
+        .collect();
+    assert_eq!(nums, vec!["4", "5", "6", "7", "8"], "{out}");
+    assert!(out.contains("5\t    // target_call comment\n"), "{out}");
+    assert!(!out.contains("[comment]"), "{out}");
+    assert!(!out.contains("far comment"), "{out}");
+}
+
+#[test]
+fn scopes_with_context_preserves_line_order_for_mixed_tiers() {
+    let fx = Fx::new("scopes-ctx");
+    fx.write(
+        "src/lib.rs",
+        "\
+pub fn process(flag: bool) {
+    if flag {
+        let before_comment = 1;
+        // work_step comment
+        let after_comment = 2;
+        let middle = 3;
+        let before_call = 4;
+        work_step();
+        let after_call = 5;
+        let _ = (before_comment, after_comment, middle, before_call, after_call);
+    }
+}
+",
+    );
+
+    let out = fx.run(&["search", "work_step", "--output", "scopes", "-C", "1"]);
+    let nums: Vec<u32> = hit_lines(&out)
+        .iter()
+        .map(|l| l.split('\t').next().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(nums, vec![2, 3, 4, 5, 7, 8, 9], "{out}");
+}
+
+#[test]
+fn json_code_only_filters_comments_and_strings_and_updates_auto() {
+    let fx = Fx::new("json-code-only");
+    fx.write(
+        "src/noise.rs",
+        "pub fn n1() {\n    // json_needle\n}\npub fn n2() {\n    let s = \"json_needle\";\n    let _ = s;\n}\npub fn n3() {\n    // json_needle\n}\n",
+    );
+    fx.write(
+        "src/real.rs",
+        "pub fn json_needle() -> i32 {\n    // json_needle doc\n    1\n}\n",
+    );
+    fx.write("docs/note.md", "# json_needle\n");
+
+    let raw = fx.run(&["search", "json_needle", "--json"]);
+    assert!(raw.contains("src/noise.rs"), "{raw}");
+    assert!(raw.contains("// json_needle doc"), "{raw}");
+
+    let filtered = fx.run(&["search", "json_needle", "--json", "--code-only"]);
+    let records: Vec<Value> = filtered
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2, "{filtered}");
+    assert!(!filtered.contains("src/noise.rs"), "{filtered}");
+    assert!(!filtered.contains("// json_needle doc"), "{filtered}");
+    assert!(
+        records
+            .iter()
+            .any(|r| r["path"] == "src/real.rs" && r["line"] == 1),
+        "{filtered}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| r["path"] == "docs/note.md" && r["line"] == 1),
+        "{filtered}"
+    );
+
+    let files_json = fx.run(&[
+        "search",
+        "json_needle",
+        "--json",
+        "--code-only",
+        "--output",
+        "files",
+    ]);
+    assert!(!files_json.contains("src/noise.rs"), "{files_json}");
+    assert!(files_json.contains("\"matches\":1"), "{files_json}");
+
+    let auto_json = fx.run(&[
+        "search",
+        "json_needle",
+        "--json",
+        "--code-only",
+        "--output",
+        "auto",
+        "src/noise.rs",
+        "src/real.rs",
+    ]);
+    assert!(auto_json.contains("\"symbol\""), "{auto_json}");
+    assert!(!auto_json.contains("src/noise.rs"), "{auto_json}");
+}
+
+#[test]
+fn deprecated_equals_whitespace_match_go_receiver_and_400_hit_cap() {
+    let fx = Fx::new("precision");
+    fx.write(
+        "src/dep.rs",
+        "#![deprecated = \"crate old\"]\n\n#[deprecated = \"use new_op\"]\npub fn old_op() {\n    //   ws_needle\n    let s = \"ws_needle\";\n    let _ = s;\n}\n",
+    );
+    fx.write(
+        "src/srv.go",
+        "package srv\n\ntype Server struct{}\n\nfunc (s *Server) Handle() {}\n",
+    );
+    let mut big = String::from("pub fn huge() {\n");
+    for _ in 0..410 {
+        big.push_str("    // cap_needle\n");
+    }
+    big.push_str("    cap_needle();\n}\n");
+    fx.write("src/big.rs", &big);
+
+    let dep = fx.run(&["search", "old_op", "src/dep.rs"]);
+    assert!(dep.contains("[deprecated = \"crate old\"]"), "{dep}");
+    assert!(dep.contains("[def] [deprecated = \"use new_op\"]"), "{dep}");
+
+    let ws_comment = fx.run(&["search", ".*ws_needle", "src/dep.rs"]);
+    assert!(
+        ws_comment.contains("5\t    //   ws_needle\t[comment]\n"),
+        "{ws_comment}"
+    );
+    let ws_string = fx.run(&["search", " \"ws_needle\"", "src/dep.rs"]);
+    assert!(
+        ws_string.contains("6\t    let s = \"ws_needle\";\t[string]\n"),
+        "{ws_string}"
+    );
+    let ws_filtered = fx.run(&["search", "--code-only", " \"ws_needle\"", "src/dep.rs"]);
+    assert!(ws_filtered.starts_with("No matches for"), "{ws_filtered}");
+
+    let go_handle = fx.run(&["search", "Handle", "src/srv.go"]);
+    assert!(
+        go_handle.contains("[5-5] [def] func (s *Server) Handle()\n"),
+        "{go_handle}"
+    );
+    let go_server = fx.run(&["search", "Server", "src/srv.go"]);
+    assert!(
+        go_server.contains("[3-3] [def] type Server\n"),
+        "{go_server}"
+    );
+    assert!(
+        !go_server.contains("[def] func (s *Server) Handle()"),
+        "{go_server}"
+    );
+
+    let capped = fx.run(&["search", "--code-only", "cap_needle", "src/big.rs"]);
+    assert!(capped.contains("==> src/big.rs @"), "{capped}");
+    assert!(capped.contains("more matches in this file"), "{capped}");
 }
 
 #[test]

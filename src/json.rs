@@ -169,12 +169,24 @@ pub fn search(e: &Engine, req: &SearchRequest, w: &mut impl Write) -> Result<usi
             req.max_matches.max(1),
         )
     };
+    let (files, pre_outlines): (Vec<_>, Option<Vec<Option<std::sync::Arc<Outline>>>>) =
+        if req.code_only && !req.ast {
+            let kept: Vec<_> = sc
+                .files
+                .into_par_iter()
+                .filter_map(|f| search::filter_code_only_file(e, f, &matcher, req, context))
+                .collect();
+            let (fs, os): (Vec<_>, Vec<_>) = kept.into_iter().unzip();
+            (fs, Some(os))
+        } else {
+            (sc.files, None)
+        };
     let output = if req.output == Output::Auto {
-        let total: usize = sc.files.iter().map(|f| f.matches).sum();
+        let total: usize = files.iter().map(|f| f.matches).sum();
         let preamble = format!(
             "{} in {} for /{}/{}\n",
             crate::util::plural(total, "match"),
-            crate::util::plural(sc.files.len(), "file"),
+            crate::util::plural(files.len(), "file"),
             req.pattern,
             if sc.stopped {
                 format!(
@@ -187,9 +199,10 @@ pub fn search(e: &Engine, req: &SearchRequest, w: &mut impl Write) -> Result<usi
         );
         search::resolve_auto(
             e,
-            &sc.files,
+            &files,
             &preamble,
             &matcher,
+            req,
             e.budget(req.budget),
             e.bytes_for(e.budget(req.budget)),
         )
@@ -197,23 +210,26 @@ pub fn search(e: &Engine, req: &SearchRequest, w: &mut impl Write) -> Result<usi
         req.output
     };
     let need_outline = output != Output::Files;
-    let outlines: Vec<Option<std::sync::Arc<Outline>>> = sc
-        .files
-        .par_iter()
-        .map(|f| {
-            if !need_outline {
-                return None;
-            }
-            let src = e.load_text(&f.path).ok()?;
-            if src.data.len() > search::MAX_GROUP_BYTES {
-                return None;
-            }
-            e.outline(&src)
-        })
-        .collect();
+    let outlines: Vec<Option<std::sync::Arc<Outline>>> = match pre_outlines {
+        Some(os) if need_outline => os,
+        Some(_) => vec![None; files.len()],
+        None => files
+            .par_iter()
+            .map(|f| {
+                if !need_outline {
+                    return None;
+                }
+                let src = e.load_text(&f.path).ok()?;
+                if src.data.len() > search::MAX_GROUP_BYTES {
+                    return None;
+                }
+                e.outline(&src)
+            })
+            .collect(),
+    };
     let mut n = 0;
     let err = |x: io::Error| x.to_string();
-    for (f, o) in sc.files.iter().zip(&outlines) {
+    for (f, o) in files.iter().zip(&outlines) {
         let shown = e.ws.display(&f.path);
         let owner = |line: u32| -> Option<usize> {
             o.as_ref()
