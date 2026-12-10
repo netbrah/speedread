@@ -45,7 +45,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from agent_eval import COMMON, session_usage, tok  # noqa: E402
-from adoption import classify_call, effective_name, is_speedread_name, prompt_violations  # noqa: E402
+from adoption import classify_call, effective_name, is_counted_speedread_tool, prompt_violations  # noqa: E402
 
 CONDITIONS = ("baseline", "available", "preferred", "exclusive")
 PREFER = ("\n\nUse the speedread MCP tools (read, search, map) to read, search and navigate code; "
@@ -213,7 +213,7 @@ def analyze(task, events, ws):
             first_seen = i
         # The decisive file was shown collapsed (skeleton/outline header) before
         # the decisive line itself was ever shown.
-        if first_seen is None and is_speedread_name(effective_name(t["tool"], t.get("args"))) and any(
+        if first_seen is None and is_counted_speedread_tool(effective_name(t["tool"], t.get("args"))) and any(
                 m.group(1).rstrip(":") in (dec["file"], "./" + dec["file"]) or m.group(1).endswith("/" + dec["file"])
                 for m in COLLAPSED_HEADER.finditer(r)):
             collapsed_first = True

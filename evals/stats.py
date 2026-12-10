@@ -14,13 +14,13 @@ import json
 import sys
 from pathlib import Path
 
-import numpy as np
-
 METRICS = [("input_tokens", "Input tokens"), ("api_ms", "Model time"), ("model_calls", "Model calls"),
            ("cost_aiu", "Cost (AIU)"), ("session_ms", "Session time")]
 
 
 def table(recs, base, seed=0, n=20000):
+    import numpy as np
+
     rng = np.random.default_rng(seed)
     conds = [c for c in dict.fromkeys(r["condition"] for r in recs) if c != base]
     order = ["available", "preferred", "exclusive", "speedread", "dropin"]
@@ -44,11 +44,6 @@ def table(recs, base, seed=0, n=20000):
     return "\n".join(rows)
 
 
-def _mean(xs):
-    xs = [x for x in xs if x is not None]
-    return float(np.mean(xs)) if xs else None
-
-
 def adoption_table(recs, base="baseline", arm="dropin", seed=0, n=20000):
     """Task-clustered bootstrap CI for adoption and score differences.
 
@@ -57,6 +52,8 @@ def adoption_table(recs, base="baseline", arm="dropin", seed=0, n=20000):
     this interval. ``arm`` may be ``dropin`` or ``available`` (same unprompted
     setup). Prints one block per model.
     """
+    import numpy as np
+
     rng = np.random.default_rng(seed)
     models = sorted({r.get("model") or "" for r in recs})
     lines = ["| Model | Arm | Metric | Estimate | 95% CI (task-clustered) | Half-width | Tasks |",

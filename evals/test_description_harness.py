@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Dry checks for the description harness. No model calls."""
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -33,15 +34,18 @@ class AdoptionTests(unittest.TestCase):
         return adoption.classify_call(tool, args or {})
 
     def test_speedread_names(self):
-        self.assertEqual(self.kind("speedread-read"), "speedread")
-        self.assertEqual(self.kind("speedread-search"), "speedread")
-        self.assertEqual(self.kind("speedread-map"), "speedread")
-        self.assertEqual(self.kind("speedread__read"), "speedread")
-        self.assertEqual(self.kind("speedread__search"), "speedread")
-        self.assertEqual(self.kind("speedread__map"), "speedread")
+        for name in (
+            "speedread-read", "speedread-search", "speedread-map",
+            "speedread__read", "speedread__search", "speedread__map",
+        ):
+            self.assertTrue(adoption.is_counted_speedread_tool(name), name)
+            self.assertEqual(self.kind(name), "speedread", name)
         # trace is leaving and context did not land: reported, not counted.
         for name in ("speedread-trace", "speedread__trace", "speedread__context", "speedread-context"):
+            self.assertIsNotNone(adoption.speedread_leaf(name), name)
+            self.assertFalse(adoption.is_counted_speedread_tool(name), name)
             self.assertEqual(self.kind(name), "other", name)
+        self.assertFalse(adoption.is_counted_speedread_tool("read_file"))
         extra = adoption.summarize_calls([
             {"tool": "speedread__read"},
             {"tool": "speedread__trace"},
@@ -269,6 +273,7 @@ class SmokeShapeTests(unittest.TestCase):
         self.assertEqual(both["usage_source"], "grok usage")
 
 
+@unittest.skipUnless(importlib.util.find_spec("numpy") is not None, "numpy is not installed")
 class StatsTests(unittest.TestCase):
     def test_cluster_bootstrap_runs(self):
         recs = []
