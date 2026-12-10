@@ -190,6 +190,8 @@ pub struct SearchArgs {
     /// Grammar of an `ast` pattern.
     #[serde(default, alias = "language")]
     pub lang: Option<String>,
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub code_only: Option<bool>,
     /// Absolute directory that relative paths and the default scope resolve
     /// against for this call.
     #[serde(default, alias = "cwd")]
@@ -312,6 +314,7 @@ impl JsonSchema for SearchArgs {
                 "budget": {"type": "integer", "description": "Max tokens (default 8000)."},
                 "ast": {"type": "boolean", "description": "Pattern is code matched against syntax, not text: `$X` is any one node, `$$$ARGS` any number, e.g. `$X.unwrap()` or `router.$METHOD($$$ARGS)`. Skips comments and strings."},
                 "lang": {"type": "string", "description": "Language of an ast pattern, e.g. rust, ts (default: every language in scope that parses it)."},
+                "code_only": {"type": "boolean", "description": "Skip comment/string hits in code."},
                 "base_dir": {"type": "string", "description": BASE_DIR_DESC}
             },
             "required": ["pattern"]
@@ -635,6 +638,7 @@ impl Server {
             max_matches: 5000,
             ast: args.ast.unwrap_or(false),
             lang: args.lang,
+            code_only: args.code_only.unwrap_or(false),
         };
         let limits = engine.limits.clone();
         blocking(ctx, limits, move || crate::search::search(&engine, &req)).await
