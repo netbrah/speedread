@@ -714,9 +714,8 @@ impl Server {
     }
 }
 
-// `self.tool_router`, not `Self::tool_router()`: the instance copy is where
-// `SPEEDREAD_DESCRIPTION_FILE` replaces descriptions. With the variable unset
-// the copy is exactly what the macro built.
+// `self.tool_router`, not `Self::tool_router()`: the instance copy carries
+// `configure_schemas` updates and optional `SPEEDREAD_DESCRIPTION_FILE` overrides.
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
