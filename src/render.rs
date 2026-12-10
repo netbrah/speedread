@@ -6,7 +6,7 @@
 //! whitespace unambiguous for exact-match edits.
 
 use crate::lang::LangId;
-use crate::outline::{Outline, Symbol};
+use crate::outline::{Outline, SpanKind, Symbol};
 use crate::source::Source;
 
 /// Lines longer than this are cut (minified/generated content).
@@ -119,12 +119,13 @@ pub fn collapse_ranges(outline: &Outline, a: usize, b: usize) -> Vec<(usize, usi
         .map(|(x, y)| (x as usize, y as usize))
         .filter(|&(x, y)| x >= a && y <= b && y >= x)
         .collect();
-    v.sort_unstable();
+    v.sort_unstable_by(|x, y| x.0.cmp(&y.0).then_with(|| y.1.cmp(&x.1)));
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(v.len());
     for r in v {
-        if let Some(last) = out.last()
+        if let Some(last) = out.last_mut()
             && r.0 <= last.1
         {
+            last.1 = last.1.max(r.1);
             continue;
         }
         out.push(r);
@@ -139,31 +140,57 @@ pub fn skeleton(src: &Source, outline: &Outline, a: usize, b: usize, numbers: bo
     render_elided(src, a, b, numbers, &ranges)
 }
 
+const SINGLE_LINE_COMMENT_MIN_SAVINGS: usize = 8;
+
+fn is_code_lang(lang: Option<LangId>) -> bool {
+    lang.is_some_and(|l| !l.is_structured_data())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LineKind {
     Blank,
-    Comment,
     Import,
     Other,
 }
 
-fn line_kind(lang: Option<LangId>, line: &[u8]) -> LineKind {
+fn line_has_directive_comment(outline: &Outline, src: &Source, line_idx: usize) -> bool {
+    let start = src.offset_of_line(line_idx) as u32;
+    let end = start.saturating_add(src.line(line_idx).len() as u32);
+    if start == end || outline.spans.is_empty() {
+        return false;
+    }
+    let idx = outline.spans.partition_point(|s| s.end <= start);
+    for span in &outline.spans[idx..] {
+        if span.start >= end {
+            break;
+        }
+        if span.kind == SpanKind::DirectiveComment {
+            return true;
+        }
+    }
+    false
+}
+
+fn line_kind(outline: &Outline, src: &Source, line_idx: usize) -> LineKind {
+    let line = src.line(line_idx);
     let t = trim_start(line);
     if t.is_empty() {
         return LineKind::Blank;
     }
-    let hash_comments = matches!(
-        lang,
-        Some(LangId::Python | LangId::Ruby | LangId::Bash | LangId::Yaml | LangId::Toml)
-    );
+    let Some(lang) = src.lang.filter(|l| !l.is_structured_data()) else {
+        return LineKind::Other;
+    };
+    let leading = line.len() - t.len();
+    let first_byte = src.offset_of_line(line_idx).saturating_add(leading) as u32;
+    if matches!(
+        outline.span_kind_at(first_byte),
+        Some(SpanKind::String | SpanKind::Comment | SpanKind::DirectiveComment)
+    ) || line_has_directive_comment(outline, src, line_idx)
+    {
+        return LineKind::Other;
+    }
     let starts = |p: &[u8]| t.starts_with(p);
-    let lua = matches!(lang, Some(LangId::Lua | LangId::Luau));
-    if starts(b"//") || starts(b"/*") || starts(b"*") || starts(b"--") && lua {
-        return LineKind::Comment;
-    }
-    if hash_comments && starts(b"#") && !starts(b"#!") {
-        return LineKind::Comment;
-    }
+    let lua = matches!(lang, LangId::Lua | LangId::Luau);
     if starts(b"use ")
         || starts(b"pub use ")
         || starts(b"import ")
@@ -190,9 +217,116 @@ fn trim_start(b: &[u8]) -> &[u8] {
     &b[n..]
 }
 
-/// Compact skeleton: a skeleton that additionally collapses comment blocks of
-/// 3+ lines and import runs of 4+ lines to their first line — license
-/// headers and long doc comments are the bulk of many "skeletons".
+fn marker_bytes(src: &Source, x: usize, y: usize, numbers: bool) -> usize {
+    let num_prefix = if numbers {
+        digits(x + 1) + 1 + digits(y + 1) + 1
+    } else {
+        0
+    };
+    num_prefix + leading_ws(src.line(x)).len() + "⋯\n".len()
+}
+
+fn rendered_lines_bytes(src: &Source, x: usize, y: usize, numbers: bool) -> usize {
+    let mut total = 0;
+    for i in x..=y {
+        if numbers {
+            total += digits(i + 1) + 1;
+        }
+        total += src.line(i).len().min(MAX_LINE) + 1;
+    }
+    total
+}
+
+fn should_elide_comment(src: &Source, cs: usize, ce: usize, numbers: bool) -> bool {
+    let marker = marker_bytes(src, cs, ce, numbers);
+    let kept = rendered_lines_bytes(src, cs, ce, numbers);
+    if ce > cs {
+        kept > marker
+    } else {
+        kept >= marker + SINGLE_LINE_COMMENT_MIN_SAVINGS
+    }
+}
+
+fn merge_adjacent_ranges(ranges: &mut Vec<(usize, usize)>) {
+    if ranges.is_empty() {
+        return;
+    }
+    ranges.sort_unstable_by(|x, y| x.0.cmp(&y.0).then_with(|| y.1.cmp(&x.1)));
+    let mut out = 0;
+    for i in 1..ranges.len() {
+        let (a, b) = ranges[i];
+        if a <= ranges[out].1.saturating_add(1) {
+            ranges[out].1 = ranges[out].1.max(b);
+        } else {
+            out += 1;
+            ranges[out] = (a, b);
+        }
+    }
+    ranges.truncate(out + 1);
+}
+
+fn range_overlaps(sorted: &[(usize, usize)], a: usize, b: usize) -> bool {
+    if a > b {
+        return false;
+    }
+    let idx = sorted.partition_point(|r| r.1 < a);
+    idx < sorted.len() && sorted[idx].0 <= b
+}
+
+fn touches_any(sorted: &[(usize, usize)], a: usize, b: usize) -> bool {
+    range_overlaps(sorted, a.saturating_sub(1), b.saturating_add(1))
+}
+
+fn subtract_ranges(ranges: &[(usize, usize)], exclude: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut ei = 0;
+    for &(mut s, e) in ranges {
+        while ei < exclude.len() && exclude[ei].1 < s {
+            ei += 1;
+        }
+        let mut k = ei;
+        let mut covered = false;
+        while k < exclude.len() && exclude[k].0 <= e {
+            let (es, ee) = exclude[k];
+            if es > s {
+                out.push((s, es - 1));
+            }
+            if ee >= e {
+                covered = true;
+                break;
+            }
+            s = ee + 1;
+            k += 1;
+        }
+        if !covered && s <= e {
+            out.push((s, e));
+        }
+    }
+    out
+}
+
+fn bridge_blank_comments(
+    src: &Source,
+    comments: Vec<(usize, usize)>,
+    base: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(comments.len());
+    for (s, e) in comments {
+        if let Some(prev) = out.last_mut() {
+            let gap_start = prev.1 + 1;
+            if gap_start >= s
+                || (!range_overlaps(base, gap_start, s - 1)
+                    && (gap_start..s).all(|k| trim_start(src.line(k)).is_empty()))
+            {
+                prev.1 = prev.1.max(e);
+                continue;
+            }
+        }
+        out.push((s, e));
+    }
+    out
+}
+
 pub fn compact_skeleton(
     src: &Source,
     outline: &Outline,
@@ -200,9 +334,18 @@ pub fn compact_skeleton(
     b: usize,
     numbers: bool,
 ) -> String {
-    let bodies = collapse_ranges(outline, a, b);
-    let last = b.min(src.line_count().saturating_sub(1));
-    let mut extra: Vec<(usize, usize)> = Vec::new();
+    if src.lines.is_empty() || a > b {
+        return String::new();
+    }
+    let last = b.min(src.line_count() - 1);
+    if a > last {
+        return String::new();
+    }
+    let bodies = collapse_ranges(outline, a, last);
+    if !is_code_lang(src.lang) {
+        return render_elided(src, a, last, numbers, &bodies);
+    }
+    let mut imports: Vec<(usize, usize)> = Vec::new();
     let mut i = a;
     let mut bi = 0;
     while i <= last {
@@ -213,37 +356,61 @@ pub fn compact_skeleton(
             i = bodies[bi].1 + 1;
             continue;
         }
-        let kind = line_kind(src.lang, src.line(i));
-        if matches!(kind, LineKind::Comment | LineKind::Import) {
+        if line_kind(outline, src, i) == LineKind::Import {
             let mut j = i;
             while j < last {
                 let next = j + 1;
                 if bi < bodies.len() && bodies[bi].0 <= next {
                     break;
                 }
-                let k = line_kind(src.lang, src.line(next));
-                if k == kind || (kind == LineKind::Import && k == LineKind::Blank) {
+                let k = line_kind(outline, src, next);
+                if matches!(k, LineKind::Import | LineKind::Blank) {
                     j = next;
                 } else {
                     break;
                 }
             }
-            while j > i && line_kind(src.lang, src.line(j)) == LineKind::Blank {
+            while j > i && line_kind(outline, src, j) == LineKind::Blank {
                 j -= 1;
             }
-            let min = if kind == LineKind::Comment { 3 } else { 4 };
-            if j + 1 - i >= min {
-                extra.push((i + 1, j));
+            if j + 1 - i >= 4 {
+                imports.push((i + 1, j));
             }
             i = j + 1;
             continue;
         }
         i += 1;
     }
-    let mut ranges = bodies;
-    ranges.extend(extra);
-    ranges.sort_unstable();
-    render_elided(src, a, b, numbers, &ranges)
+    let mut base = bodies;
+    base.extend(imports);
+    merge_adjacent_ranges(&mut base);
+
+    let mut clipped_comments: Vec<(usize, usize)> = outline
+        .elide_comments
+        .iter()
+        .filter_map(|&(s, e)| {
+            let s = s as usize;
+            let e = e as usize;
+            if e < a || s > last {
+                return None;
+            }
+            let cs = s.max(a);
+            let ce = e.min(last);
+            (cs <= ce).then_some((cs, ce))
+        })
+        .collect();
+    merge_adjacent_ranges(&mut clipped_comments);
+    let outside_base = subtract_ranges(&clipped_comments, &base);
+    let comments = bridge_blank_comments(src, outside_base, &base);
+
+    let mut ranges = base.clone();
+    for (cs, ce) in comments {
+        if touches_any(&base, cs, ce) || should_elide_comment(src, cs, ce, numbers) {
+            ranges.push((cs, ce));
+        }
+    }
+    merge_adjacent_ranges(&mut ranges);
+    render_elided(src, a, last, numbers, &ranges)
 }
 
 fn render_elided(
@@ -253,24 +420,35 @@ fn render_elided(
     numbers: bool,
     ranges: &[(usize, usize)],
 ) -> String {
-    let mut out = String::with_capacity(src.span_bytes(a, b) / 3 + 64);
+    if src.lines.is_empty() || a > b {
+        return String::new();
+    }
+    let last = b.min(src.line_count() - 1);
+    if a > last {
+        return String::new();
+    }
+    let mut out = String::with_capacity(src.span_bytes(a, last) / 3 + 64);
     let mut i = a;
     let mut ri = 0;
-    let last = b.min(src.line_count().saturating_sub(1));
     while i <= last {
-        if ri < ranges.len() && ranges[ri].0 == i {
-            let (x, y) = ranges[ri];
-            if numbers {
-                push_num(&mut out, x + 1);
-                out.push('-');
-                push_num(&mut out, y + 1);
-                out.push('\t');
-            }
-            out.push_str(&String::from_utf8_lossy(leading_ws(src.line(x))));
-            out.push_str("⋯\n");
-            i = y + 1;
+        while ri < ranges.len() && ranges[ri].1 < i {
             ri += 1;
-            continue;
+        }
+        if ri < ranges.len() && ranges[ri].0 == i {
+            let (x, y) = (ranges[ri].0, ranges[ri].1.min(last));
+            ri += 1;
+            if marker_bytes(src, x, y, numbers) < rendered_lines_bytes(src, x, y, numbers) {
+                if numbers {
+                    push_num(&mut out, x + 1);
+                    out.push('-');
+                    push_num(&mut out, y + 1);
+                    out.push('\t');
+                }
+                out.push_str(&String::from_utf8_lossy(leading_ws(src.line(x))));
+                out.push_str("⋯\n");
+                i = y + 1;
+                continue;
+            }
         }
         push_line(&mut out, i + 1, src.line(i), numbers, MAX_LINE);
         i += 1;
@@ -435,7 +613,24 @@ pub fn cut_lines(s: &str, max_bytes: usize) -> (&str, bool) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::outline::parse_outline;
+    use crate::source::Stamp;
+
+    fn make_source(name: &str, text: &str) -> Source {
+        Source::from_bytes(
+            PathBuf::from(name),
+            text.as_bytes().to_vec(),
+            Stamp {
+                len: text.len() as u64,
+                mtime_ns: 0,
+                ino: 0,
+                dev: 0,
+            },
+        )
+    }
 
     #[test]
     fn numbers_and_cuts() {
@@ -450,5 +645,92 @@ mod tests {
         push_text(&mut t, "héllo world".as_bytes(), 2);
         assert!(t.starts_with('h') && t.contains("[+"));
         assert_eq!(cut_lines("a\nbb\nccc\n", 6), ("a\nbb\n", true));
+    }
+
+    #[test]
+    fn range_algebra_handles_overlaps_and_splits() {
+        let mut v = vec![(5, 7), (1, 3), (4, 5), (10, 12), (10, 15)];
+        merge_adjacent_ranges(&mut v);
+        assert_eq!(v, vec![(1, 7), (10, 15)]);
+
+        assert_eq!(subtract_ranges(&[(0, 5)], &[(1, 5)]), vec![(0, 0)]);
+        assert_eq!(subtract_ranges(&[(0, 5)], &[(2, 3)]), vec![(0, 1), (4, 5)]);
+        assert_eq!(
+            subtract_ranges(&[(0, 5)], &[(0, 5)]),
+            Vec::<(usize, usize)>::new()
+        );
+        assert_eq!(
+            subtract_ranges(&[(0, 10), (12, 15)], &[(5, 13)]),
+            vec![(0, 4), (14, 15)]
+        );
+    }
+
+    #[test]
+    fn collapse_ranges_same_start_keeps_outermost() {
+        let outline = Outline {
+            elide: vec![(2, 5), (2, 9), (4, 7)],
+            ..Outline::default()
+        };
+        assert_eq!(collapse_ranges(&outline, 0, 20), vec![(2, 9)]);
+    }
+
+    #[test]
+    fn empty_and_inverted_ranges_do_not_panic() {
+        let empty = make_source("empty.rs", "");
+        let outline = Outline::default();
+        assert_eq!(skeleton(&empty, &outline, 0, 0, true), "");
+        assert_eq!(compact_skeleton(&empty, &outline, 0, 0, true), "");
+
+        let src = make_source("small.rs", "fn a() {}\n");
+        assert_eq!(skeleton(&src, &outline, 5, 2, true), "");
+        assert_eq!(compact_skeleton(&src, &outline, 5, 2, true), "");
+        assert_eq!(compact_skeleton(&src, &outline, 5, 8, true), "");
+    }
+
+    #[test]
+    fn single_line_short_comment_kept_and_long_comment_elided() {
+        let text = concat!(
+            "// hi\n",
+            "pub fn a() -> i32 { 1 }\n",
+            "// This standalone explanation describes the invariant in unnecessary length.\n",
+            "pub fn b() -> i32 { 2 }\n",
+            "// two-line prose A\n",
+            "// two-line prose B\n",
+            "pub fn c() -> i32 { 3 }\n",
+        );
+        let src = make_source("sample.rs", text);
+        let outline = parse_outline(LangId::Rust, &src.data, &src.lines).unwrap();
+        let last = src.line_count() - 1;
+        let compact = compact_skeleton(&src, &outline, 0, last, true);
+        assert!(compact.contains("1\t// hi\n"), "{compact}");
+        assert!(compact.contains("3-3\t⋯\n"), "{compact}");
+        assert!(!compact.contains("unnecessary length"), "{compact}");
+        assert!(compact.contains("5-6\t⋯\n"), "{compact}");
+        assert!(!compact.contains("two-line prose"), "{compact}");
+    }
+
+    #[test]
+    fn blank_lines_between_comments_bridge_without_crossing_directives() {
+        let text = concat!(
+            "// Prose block one line one.\n",
+            "// Prose block one line two.\n",
+            "\n",
+            "// Prose block two line one.\n",
+            "\n",
+            "// SAFETY: must never be bridged or elided\n",
+            "\n",
+            "// Prose block three is long enough to elide cleanly.\n",
+            "pub fn run() {}\n",
+        );
+        let src = make_source("bridge.rs", text);
+        let outline = parse_outline(LangId::Rust, &src.data, &src.lines).unwrap();
+        let last = src.line_count() - 1;
+        let compact = compact_skeleton(&src, &outline, 0, last, true);
+        assert!(compact.contains("1-4\t⋯\n"), "{compact}");
+        assert!(
+            compact.contains("6\t// SAFETY: must never be bridged or elided\n"),
+            "{compact}"
+        );
+        assert!(compact.contains("8-8\t⋯\n"), "{compact}");
     }
 }
