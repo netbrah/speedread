@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -215,6 +216,43 @@ class ParseAgyStreamTests(unittest.TestCase):
         self.assertEqual(parsed["num_turns"], 1)
         self.assertEqual(parsed["model_calls"], 2)
         self.assertEqual(parsed["usage"]["cache_read_tokens"], 900)
+        self.assertEqual(parsed["truncations"], 0)
+
+    def test_counts_tool_output_truncations_without_double_counting(self):
+        events = [
+            {"event": "step_update", "step_update": {
+                "step_index": 1, "step_type": "tool", "state": "RUNNING",
+                "tool_name": "read_file",
+                "tool_info": {"name": "read_file", "parameters": {"Path": "a.rs"}, "output": "The tool's output was truncated"},
+            }},
+            {"event": "step_update", "step_update": {
+                "step_index": 1, "step_type": "tool", "state": "DONE",
+                "tool_name": "read_file",
+                "tool_info": {"name": "read_file", "parameters": {"Path": "a.rs"}, "output": "line1\nThe tool's output was truncated"},
+            }},
+            {"event": "step_update", "step_update": {
+                "step_index": 1, "step_type": "tool", "state": "DONE",
+                "tool_name": "read_file",
+                "tool_info": {"name": "read_file", "parameters": {"Path": "a.rs"}, "output": "line1\nThe tool's output was truncated"},
+            }},
+            {"event": "step_update", "step_update": {
+                "step_index": 2, "step_type": "tool", "state": "DONE",
+                "tool_name": "run_command",
+                "tool_info": {
+                    "name": "run_command",
+                    "parameters": {"CommandLine": "cat huge.log"},
+                    "output": "The tool's output was truncated\n...\nthe tool's output was truncated",
+                },
+            }},
+            {"event": "step_update", "step_update": {
+                "step_index": 3, "step_type": "tool", "state": "DONE",
+                "tool_name": "mcp_speedread-netbrah_speedread_read",
+                "tool_info": {"name": "mcp_speedread-netbrah_speedread_read", "parameters": {"targets": ["a.rs"]}, "output": "==> a.rs"},
+            }},
+        ]
+        parsed = agy_eval.parse_agy_stream(self._ndjson(events))
+        self.assertEqual(len(parsed["calls"]), 3)
+        self.assertEqual(parsed["truncations"], 3)
 
 
 class WorkspaceStagingTests(unittest.TestCase):
@@ -309,6 +347,137 @@ class WorkspaceStagingTests(unittest.TestCase):
                 )
             self.assertEqual(set(tmp.iterdir()), before)
 
+    def test_candidate_and_plugin_bin_inject_env_without_mutating_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            fake_repo = tmp / "repo"
+            (fake_repo / "src").mkdir(parents=True)
+            (fake_repo / "src" / "lib.rs").write_text("pub fn ok() {}\n")
+            plugin_src = fake_repo / "plugins" / "speedread-netbrah"
+            (plugin_src / ".antigravity-plugin").mkdir(parents=True)
+            (plugin_src / ".antigravity-plugin" / "plugin.json").write_text('{"name":"speedread-netbrah"}\n')
+            orig_mcp = json.dumps({
+                "mcpServers": {
+                    "speedread": {
+                        "command": "sh",
+                        "args": ["${PLUGIN_ROOT}/skills/speedread/scripts/speedread.sh", "mcp"],
+                        "tools": {"read": {"eager": True}},
+                    }
+                }
+            }, indent=2) + "\n"
+            (plugin_src / "mcp_config.json").write_text(orig_mcp)
+
+            cand_bin = tmp / "speedread-candidate"
+            cand_bin.write_text("#!/bin/sh\nexit 0\n")
+            cand_bin.chmod(0o755)
+            plug_bin = tmp / "speedread-release"
+            plug_bin.write_text("#!/bin/sh\nexit 0\n")
+            plug_bin.chmod(0o755)
+            non_exec = tmp / "not-exec"
+            non_exec.write_text("hi\n")
+            non_exec.chmod(0o644)
+
+            ws_cand = agy_eval.prepare_workspace(
+                fake_repo, "candidate", root_dir=tmp, candidate_bin=cand_bin
+            )
+            cand_cfg = json.loads(
+                (ws_cand / ".agents" / "plugins" / "speedread-netbrah" / "mcp_config.json").read_text()
+            )
+            self.assertEqual(
+                cand_cfg["mcpServers"]["speedread"]["env"]["SPEEDREAD_BIN"],
+                str(cand_bin.resolve()),
+            )
+            self.assertEqual((plugin_src / "mcp_config.json").read_text(), orig_mcp)
+
+            ws_plug_pinned = agy_eval.prepare_workspace(
+                fake_repo, "plugin", root_dir=tmp, plugin_bin=plug_bin
+            )
+            plug_cfg = json.loads(
+                (ws_plug_pinned / ".agents" / "plugins" / "speedread-netbrah" / "mcp_config.json").read_text()
+            )
+            self.assertEqual(
+                plug_cfg["mcpServers"]["speedread"]["env"]["SPEEDREAD_BIN"],
+                str(plug_bin.resolve()),
+            )
+
+            ws_plug_default = agy_eval.prepare_workspace(fake_repo, "plugin", root_dir=tmp)
+            default_cfg = json.loads(
+                (ws_plug_default / ".agents" / "plugins" / "speedread-netbrah" / "mcp_config.json").read_text()
+            )
+            self.assertNotIn("env", default_cfg["mcpServers"]["speedread"])
+            self.assertEqual((plugin_src / "mcp_config.json").read_text(), orig_mcp)
+
+            with self.assertRaises(ValueError):
+                agy_eval.prepare_workspace(fake_repo, "candidate", root_dir=tmp)
+            with self.assertRaises(ValueError):
+                agy_eval.prepare_workspace(fake_repo, "candidate", root_dir=tmp, candidate_bin=non_exec)
+
+    def test_bench_multi_repo_resolution_and_task_fixtures_staging(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            default_repo = tmp / "speedread"
+            (default_repo / "src").mkdir(parents=True)
+            (default_repo / "src" / "lib.rs").write_text("pub fn a() {}\n")
+            (default_repo / "seed.txt").write_text("seeded\n")
+            bench = tmp / "bench"
+            (bench / "flask" / "src").mkdir(parents=True)
+            (bench / "flask" / "src" / "app.py").write_text("x = 1\n")
+
+            self.assertEqual(
+                agy_eval.resolve_task_repo({"id": "t0"}, default_repo, bench_dir=bench),
+                default_repo.resolve(),
+            )
+            self.assertEqual(
+                agy_eval.resolve_task_repo({"id": "t1", "repo": "speedread"}, default_repo, bench_dir=bench),
+                default_repo.resolve(),
+            )
+            self.assertEqual(
+                agy_eval.resolve_task_repo({"id": "t2", "repo": "flask"}, default_repo, bench_dir=bench),
+                (bench / "flask").resolve(),
+            )
+            with self.assertRaises(FileNotFoundError):
+                agy_eval.resolve_task_repo({"id": "t3", "repo": "flask"}, default_repo, bench_dir=None)
+            with self.assertRaises(FileNotFoundError):
+                agy_eval.resolve_task_repo({"id": "t4", "repo": "missing"}, default_repo, bench_dir=bench)
+
+            fixtures = {
+                "notes/info.md": "# Hello\n",
+                "copied/seed.txt": {"from": "seed.txt"},
+                "logs/app.log": {
+                    "kind": "log",
+                    "total_lines": 120,
+                    "entries": {"77": "2026-11-18T03:01:17Z ERROR code=E_TEST"},
+                },
+                "data/events.json": {
+                    "kind": "json_array",
+                    "count": 50,
+                    "meta": {"service": "test"},
+                    "overrides": {"23": {"id": "evt-0023", "severity": "critical", "reason": "boom"}},
+                },
+            }
+            ws = agy_eval.prepare_workspace(
+                bench / "flask",
+                "baseline",
+                root_dir=tmp,
+                fixtures=fixtures,
+                fixture_root=default_repo,
+            )
+            self.assertTrue((ws / "src" / "app.py").is_file())
+            self.assertEqual((ws / "notes" / "info.md").read_text(), "# Hello\n")
+            self.assertEqual((ws / "copied" / "seed.txt").read_text(), "seeded\n")
+            log_lines = (ws / "logs" / "app.log").read_text().splitlines()
+            self.assertEqual(len(log_lines), 120)
+            self.assertEqual(log_lines[76], "2026-11-18T03:01:17Z ERROR code=E_TEST")
+            events = json.loads((ws / "data" / "events.json").read_text())
+            self.assertEqual(events["service"], "test")
+            self.assertEqual(len(events["events"]), 50)
+            self.assertEqual(events["events"][23]["severity"], "critical")
+
+            with self.assertRaises(ValueError):
+                agy_eval.stage_task_fixtures(ws, {"../escape.txt": "bad"})
+            with self.assertRaises(ValueError):
+                agy_eval.stage_task_fixtures(ws, {"/tmp/escape.txt": "bad"})
+
 
 class TasksAndGradingTests(unittest.TestCase):
     def test_scoped_tasks_are_unprompted_and_match_repo_facts(self):
@@ -338,6 +507,61 @@ class TasksAndGradingTests(unittest.TestCase):
         struct_lines = (REPO / "src" / "structural.rs").read_text().splitlines()
         self.assertIn("MAX_GROUP_BYTES", struct_lines[472])
         self.assertIn("MAX_GROUP_BYTES", struct_lines[736])
+
+    def test_roadmap_tasks_are_valid_unprompted_and_stageable(self):
+        suite = json.loads((HERE / "agy_roadmap_tasks.json").read_text())
+        tasks = suite["tasks"]
+        self.assertEqual(len(tasks), 24)
+        ids = [t["id"] for t in tasks]
+        self.assertEqual(len(ids), len(set(ids)))
+
+        expected_phases = {
+            "control",
+            "phase-2-search",
+            "phase-3-map",
+            "phase-4-structured",
+            "phase-5-render",
+            "phase-6-markdown",
+        }
+        self.assertEqual({t.get("phase") for t in tasks}, expected_phases)
+
+        forbidden_rx = re.compile(
+            r"\b(speedread|mcp|skeleton|outline|trace|read_file|run_command)\b",
+            re.I,
+        )
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            for idx, task in enumerate(tasks):
+                self.assertTrue(task.get("category"), task["id"])
+                self.assertTrue(task.get("repo"), task["id"])
+                self.assertEqual(adoption.prompt_violations(task["prompt"]), [], task["id"])
+                self.assertIsNone(forbidden_rx.search(task["prompt"]), task["id"])
+                self.assertTrue(task.get("graders"), task["id"])
+                for pat in task["graders"]:
+                    re.compile(pat, re.I)
+                score, passed, hits = agy_eval.grade(task, task["reference"])
+                self.assertTrue(passed, f"{task['id']} reference failed hits={hits}")
+                self.assertEqual(score, 1.0)
+                if task.get("fixtures"):
+                    ws = tmp / f"fx-{idx}"
+                    ws.mkdir()
+                    staged = agy_eval.stage_task_fixtures(ws, task["fixtures"], repo_root=REPO)
+                    self.assertTrue(all(p.is_file() for p in staged))
+
+        search_lines = (REPO / "src" / "search.rs").read_text().splitlines()
+        self.assertIn("pub fn choose_auto(", search_lines[126])
+        self.assertIn("match choose_auto(", search_lines[1095])
+        self.assertIn("fn choose_auto_boundary_is_the_closed_inequality()", search_lines[1547])
+        lib_mods = re.findall(r"^pub mod \w+;", (REPO / "src" / "lib.rs").read_text(), re.M)
+        self.assertEqual(len(lib_mods), 22)
+        self.assertIn("mimalloc::MiMalloc", (REPO / "src" / "main.rs").read_text())
+        self.assertIn(
+            "memory_a_request_freed_is_returned_to_the_system",
+            (REPO / "docs" / "specs" / "02-bounded-discovery.md").read_text(),
+        )
+        self.assertIn("1455 ms", (REPO / "docs" / "specs" / "eval.md").read_text())
+        self.assertIn("0.2.0-netbrah.2", (REPO / "docs" / "specs" / "07-distribution.md").read_text())
+        self.assertIn("--cwd", (REPO / "docs" / "specs" / "01-path-and-scope-contract.md").read_text())
 
 
 class EndToEndDryRunTests(unittest.TestCase):
@@ -411,7 +635,221 @@ class EndToEndDryRunTests(unittest.TestCase):
             self.assertIn("Pass rate", md)
             self.assertIn("Model calls", md)
             self.assertIn("Cache read tokens", md)
+            self.assertIn("Truncations (total)", md)
             self.assertIn("src-search-choose-auto", md)
+
+    def test_parallel_jobs_bench_candidate_and_bootstrap_end_to_end(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            default_repo = tmp / "speedread"
+            (default_repo / "src").mkdir(parents=True)
+            (default_repo / "src" / "lib.rs").write_text("pub fn ok() {}\n")
+            plugin_src = default_repo / "plugins" / "speedread-netbrah"
+            (plugin_src / ".antigravity-plugin").mkdir(parents=True)
+            (plugin_src / ".antigravity-plugin" / "plugin.json").write_text('{"name":"speedread-netbrah"}\n')
+            (plugin_src / "mcp_config.json").write_text(json.dumps({
+                "mcpServers": {
+                    "speedread": {
+                        "command": "sh",
+                        "args": ["speedread.sh", "mcp"],
+                        "tools": {"read": {"eager": True}},
+                    }
+                }
+            }) + "\n")
+
+            bench = tmp / "bench"
+            (bench / "repo-a").mkdir(parents=True)
+            (bench / "repo-a" / "main.py").write_text("VALUE = 42\n")
+
+            cand_bin = tmp / "fake-candidate"
+            cand_bin.write_text("#!/bin/sh\nexit 0\n")
+            cand_bin.chmod(0o755)
+
+            stub = tmp / "fake_agy.py"
+            stub.write_text(textwrap.dedent("""\
+                #!/usr/bin/env python3
+                import json, time
+                from pathlib import Path
+                time.sleep(0.03)
+                cfg = json.loads((Path.cwd() / ".agents" / "plugins" / "speedread-netbrah" / "mcp_config.json").read_text())
+                is_cand = "SPEEDREAD_BIN" in (cfg["mcpServers"]["speedread"].get("env") or {})
+                has_fx = (Path.cwd() / "logs" / "sample.log").is_file()
+                out_text = "ok" if is_cand else "The tool's output was truncated"
+                print(json.dumps({"event": "step_update", "step_update": {
+                    "step_index": 0, "step_type": "agent_response", "state": "DONE",
+                }}))
+                print(json.dumps({"event": "step_update", "step_update": {
+                    "step_index": 1, "step_type": "tool", "state": "DONE",
+                    "tool_name": "mcp_speedread-netbrah_speedread_read",
+                    "tool_info": {
+                        "name": "mcp_speedread-netbrah_speedread_read",
+                        "parameters": {"targets": ["main.py"]},
+                        "output": out_text,
+                    },
+                }}))
+                print(json.dumps({"event": "step_update", "step_update": {
+                    "step_index": 2, "step_type": "agent_response", "state": "DONE",
+                }}))
+                resp = "E_FX" if has_fx else "VALUE=42"
+                print(json.dumps({"event": "result", "result": {
+                    "conversation_id": "c-par",
+                    "status": "SUCCESS",
+                    "response": resp,
+                    "duration_seconds": 1.0 if is_cand else 2.0,
+                    "num_turns": 1,
+                    "usage": {
+                        "input_tokens": 400 if is_cand else 1000,
+                        "output_tokens": 20,
+                        "thinking_tokens": 5,
+                        "cache_read_tokens": 100,
+                        "total_tokens": 420 if is_cand else 1020,
+                    },
+                }}))
+            """))
+            stub.chmod(0o755)
+
+            tasks = [
+                {
+                    "id": "t-repo-a",
+                    "phase": "control",
+                    "repo": "repo-a",
+                    "category": "control: py",
+                    "prompt": "What is VALUE in main.py?",
+                    "graders": ["42"],
+                    "reference": "VALUE=42",
+                },
+                {
+                    "id": "t-fixture",
+                    "phase": "phase-4-structured",
+                    "repo": "speedread",
+                    "category": "structured: log",
+                    "prompt": "Find error code in logs/sample.log.",
+                    "graders": ["E_FX"],
+                    "reference": "E_FX",
+                    "fixtures": {"logs/sample.log": "ERROR E_FX\n"},
+                },
+            ]
+            out_dir = tmp / "out"
+            (out_dir / "transcripts").mkdir(parents=True)
+            args = agy_eval.build_arg_parser().parse_args([
+                "--bench", str(bench),
+                "--conditions", "plugin,candidate",
+                "--candidate-bin", str(cand_bin),
+                "--jobs", "2",
+                "--trials", "1",
+                "--out", str(out_dir),
+            ])
+            recs = agy_eval.run_suite(
+                tasks, ["plugin", "candidate"], args, out_dir, default_repo, agy_bin=str(stub)
+            )
+            self.assertEqual(len(recs), 4)
+            self.assertEqual(
+                [(r["task"], r["condition"]) for r in recs],
+                [
+                    ("t-repo-a", "plugin"),
+                    ("t-repo-a", "candidate"),
+                    ("t-fixture", "plugin"),
+                    ("t-fixture", "candidate"),
+                ],
+            )
+            self.assertTrue(all(r["pass"] for r in recs))
+            self.assertEqual(len((out_dir / "trials.jsonl").read_text().splitlines()), 4)
+            self.assertEqual(sum(r["truncations"] for r in recs if r["condition"] == "plugin"), 2)
+            self.assertEqual(sum(r["truncations"] for r in recs if r["condition"] == "candidate"), 0)
+
+            summary = agy_eval.summarize(recs, tasks, bootstrap_n=500, bootstrap_seed=7)
+            self.assertEqual(summary["bootstrap"]["baseline"], "plugin")
+            cand_boot = summary["bootstrap"]["comparisons"]["candidate"]
+            self.assertAlmostEqual(cand_boot["input_tokens"]["ratio_medians"], 0.4)
+            self.assertAlmostEqual(cand_boot["input_tokens"]["ratio_means"], 0.4)
+            self.assertEqual(cand_boot["input_tokens"]["lower_on_tasks"], 2)
+            self.assertEqual(cand_boot["input_tokens"]["paired_tasks"], 2)
+            self.assertEqual(cand_boot["duration_seconds"]["lower_on_tasks"], 2)
+            self.assertIn("control", summary["phases"])
+            self.assertIn("phase-4-structured", summary["phases"])
+            self.assertIn("control: py", summary["categories"])
+
+            md = agy_eval.markdown(summary, {
+                "model": "gemini-4-carbon-low", "tasks": 2, "trials": 1, "date": "2026-12-10",
+            })
+            self.assertIn("## Bootstrap 95% CI vs `plugin`", md)
+            self.assertIn("## Per phase", md)
+            self.assertIn("## Per category", md)
+            self.assertIn("phase-4-structured", md)
+            self.assertIn("Truncations (total)", md)
+
+
+class BootstrapStatsTests(unittest.TestCase):
+    def _rec(self, task, cond, inp, mcalls, tcalls, dur, phase="control", cat="c1", trunc=0):
+        return {
+            "task": task,
+            "phase": phase,
+            "category": cat,
+            "condition": cond,
+            "trial": 0,
+            "pass": True,
+            "score": 1.0,
+            "used_speedread": cond != "baseline",
+            "speedread_share": 1.0 if cond != "baseline" else 0.0,
+            "speedread_steps": tcalls if cond != "baseline" else 0,
+            "native_steps": 0 if cond != "baseline" else tcalls,
+            "shell_steps": 0,
+            "tool_calls": tcalls,
+            "model_calls": mcalls,
+            "num_turns": 1,
+            "input_tokens": inp,
+            "cache_read_tokens": 0,
+            "output_tokens": 50,
+            "thinking_tokens": 0,
+            "total_tokens": inp + 50,
+            "duration_seconds": dur,
+            "wall_s": dur,
+            "hook_overwrites": 0,
+            "hook_denials": 0,
+            "truncations": trunc,
+        }
+
+    def test_bootstrap_ci_bounds_determinism_and_baseline_selection(self):
+        tasks = [
+            {"id": "t1", "phase": "control", "category": "c1"},
+            {"id": "t2", "phase": "control", "category": "c1"},
+            {"id": "t3", "phase": "phase-2-search", "category": "c2"},
+        ]
+        recs = [
+            self._rec("t1", "baseline", 1000, 4, 4, 4.0),
+            self._rec("t2", "baseline", 2000, 6, 6, 8.0),
+            self._rec("t3", "baseline", 3000, 8, 8, 12.0, phase="phase-2-search", cat="c2"),
+            self._rec("t1", "plugin", 500, 2, 2, 2.0),
+            self._rec("t2", "plugin", 1000, 3, 3, 4.0),
+            self._rec("t3", "plugin", 3500, 8, 9, 10.0, phase="phase-2-search", cat="c2"),
+        ]
+        s1 = agy_eval.summarize(recs, tasks, bootstrap_n=800, bootstrap_seed=42)
+        s2 = agy_eval.summarize(recs, tasks, bootstrap_n=800, bootstrap_seed=42)
+        self.assertEqual(s1["bootstrap"], s2["bootstrap"])
+        self.assertEqual(s1["bootstrap"]["baseline"], "baseline")
+        pm = s1["bootstrap"]["comparisons"]["plugin"]
+        for key in ("input_tokens", "model_calls", "tool_calls", "duration_seconds"):
+            m = pm[key]
+            lo, hi = m["ratio_medians_ci"]
+            self.assertLessEqual(lo, m["ratio_medians"])
+            self.assertLessEqual(m["ratio_medians"], hi)
+            mlo, mhi = m["ratio_means_ci"]
+            self.assertLessEqual(mlo, m["ratio_means"])
+            self.assertLessEqual(m["ratio_means"], mhi)
+        self.assertEqual(pm["input_tokens"]["lower_on_tasks"], 2)
+        self.assertEqual(pm["input_tokens"]["paired_tasks"], 3)
+        self.assertEqual(pm["duration_seconds"]["lower_on_tasks"], 3)
+
+        single = agy_eval.summarize(
+            [r for r in recs if r["condition"] == "plugin"], tasks, bootstrap_n=200
+        )
+        self.assertNotIn("bootstrap", single)
+
+        override = agy_eval.summarize(
+            recs, tasks, baseline_condition="plugin", bootstrap_n=200, bootstrap_seed=0
+        )
+        self.assertEqual(override["bootstrap"]["baseline"], "plugin")
+        self.assertIn("baseline", override["bootstrap"]["comparisons"])
 
 
 if __name__ == "__main__":
