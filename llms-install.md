@@ -6,7 +6,7 @@ The current release is `v0.2.1-netbrah.1`, a full release, so GitHub's `releases
 
 ## 1. Install the binary
 
-On Cursor, Claude, or Grok, prefer the plugin at [`plugins/speedread-netbrah/`](plugins/speedread-netbrah/). Per-host commands are in [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md). The plugin starts the server with `--unrestricted`.
+On Cursor, Claude, Antigravity, or Grok, prefer the plugin at [`plugins/speedread-netbrah/`](plugins/speedread-netbrah/). Per-host commands are in [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md). The plugin starts the server with `--unrestricted`.
 
 Otherwise use the first option that works:
 
@@ -35,6 +35,7 @@ The server command is `speedread mcp`. It needs no API keys or environment varia
 | GitHub Copilot CLI | `copilot mcp add speedread -- speedread mcp` |
 | Claude Code | `claude mcp add --scope user speedread -- speedread mcp`, or the plugin in [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md) |
 | Cursor | the plugin at [`plugins/speedread-netbrah/`](plugins/speedread-netbrah/) ([steps](docs/DISTRIBUTION.md#cursor)). Hand config: `{"mcpServers": {"speedread": {"command": "speedread", "args": ["mcp"]}}}` |
+| Google Antigravity | the plugin at [`plugins/speedread-netbrah/`](plugins/speedread-netbrah/) ([steps](docs/DISTRIBUTION.md#google-antigravity)). Hand config (`~/.gemini/config/mcp_config.json`): `{"mcpServers": {"speedread": {"command": "speedread", "args": ["mcp"]}}}` |
 | Cline, Gemini CLI | add `{"mcpServers": {"speedread": {"command": "speedread", "args": ["mcp"]}}}` to the client's MCP settings |
 | VS Code | `.vscode/mcp.json`: `{"servers": {"speedread": {"type": "stdio", "command": "speedread", "args": ["mcp"]}}}` |
 | Codex CLI | `~/.codex/config.toml`: `[mcp_servers.speedread]` with `command = "speedread"` and `args = ["mcp"]` |

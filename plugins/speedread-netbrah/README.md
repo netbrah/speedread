@@ -2,8 +2,8 @@
 
 > **Fork of [https://github.com/brennengreen/speedread](https://github.com/brennengreen/speedread) by Brennen Green.** The MIT license is preserved. Maintained by netbrah.
 
-One plugin folder for Claude Code, Claude Cowork, Cursor, Grok Build and
-Perplexity Computer. It gives the agent four read-only tools for code —
+One plugin folder for Claude Code, Claude Cowork, Cursor, Google Antigravity,
+Grok Build and Perplexity Computer. It gives the agent four read-only tools for code —
 `read`, `search`, `trace`, `map` — that return the part of a codebase a
 question needs within a token budget: the function around each search hit, a
 large file's skeleton, a symbol's callers and implementations, or only what
@@ -13,9 +13,11 @@ changed since the last read. What the fork changes is in [docs/FORK.md](https://
 
 | File | Read by | Purpose |
 |---|---|---|
+| `.antigravity-plugin/plugin.json` | Google Antigravity | manifest |
 | `.claude-plugin/plugin.json` | Claude Code, Claude Cowork, Grok Build (fallback) | manifest |
 | `.cursor-plugin/plugin.json` | Cursor | manifest |
 | `plugin.json` | Perplexity Computer, Grok Build, Agent Plugins clients | manifest |
+| `mcp_config.json` | Google Antigravity | starts the local server |
 | `.mcp.json` | Claude Code, Claude Cowork, Grok Build | starts the local server |
 | `mcp.json` | Cursor | starts the local server |
 | `skills/speedread/SKILL.md` | every host | when and how to use the tools or the CLI |
@@ -31,7 +33,7 @@ prompts: "map /path/to/repo", "who calls `parse_header` in /path/to/repo?",
 "read `src/server.rs#Server.start` and what it calls".
 
 Hosts that start local MCP servers (Claude Code, Cowork sessions on your
-computer, Cursor, Grok Build) get the four tools. Perplexity Computer does not
+computer, Cursor, Google Antigravity, Grok Build) get the four tools. Perplexity Computer does not
 start local servers, so there the skill drives the same binary as a command
 line inside its sandbox.
 
