@@ -65,6 +65,38 @@ impl Kind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Visibility {
+    #[default]
+    Unknown,
+    Public,
+    Private,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocLink {
+    pub label: String,
+    pub target: String,
+    pub anchor: Option<String>,
+    pub line: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpanKind {
+    Comment,
+    DirectiveComment,
+    String,
+    Import,
+    ReExport,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ByteSpan {
+    pub start: u32,
+    pub end: u32,
+    pub kind: SpanKind,
+}
+
 #[derive(Clone, Debug)]
 pub struct Symbol {
     pub kind: Kind,
@@ -85,6 +117,11 @@ pub struct Symbol {
     pub collapse: Option<(u32, u32)>,
     pub parent: Option<u32>,
     pub depth: u16,
+    pub visibility: Visibility,
+    pub is_test: bool,
+    pub attrs: Vec<String>,
+    pub container_sig: Option<String>,
+    pub value_shape: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -95,6 +132,11 @@ pub struct Outline {
     pub elide: Vec<(u32, u32)>,
     /// Parsed as Luau, including `.lua` files that only Luau can parse.
     pub luau: bool,
+    pub module_doc: Option<String>,
+    pub file_attrs: Vec<String>,
+    pub links: Vec<DocLink>,
+    pub spans: Vec<ByteSpan>,
+    pub elide_comments: Vec<(u32, u32)>,
 }
 
 impl Outline {
@@ -102,21 +144,53 @@ impl Outline {
         self.symbols.is_empty()
     }
 
+    pub fn span_kind_at(&self, byte_offset: u32) -> Option<SpanKind> {
+        let idx = self.spans.partition_point(|s| s.start <= byte_offset);
+        if idx > 0 {
+            let span = self.spans[idx - 1];
+            if byte_offset < span.end {
+                return Some(span.kind);
+            }
+        }
+        None
+    }
+
     /// Approximate memory held, for cache accounting.
     pub fn heap_bytes(&self) -> usize {
-        let strings: usize = self
+        let sym_heap: usize = self
             .symbols
             .iter()
             .map(|s| {
                 s.name.capacity()
                     + s.label.capacity()
                     + s.scope.as_ref().map_or(0, |x| x.capacity())
+                    + s.attrs.capacity() * std::mem::size_of::<String>()
+                    + s.attrs.iter().map(|a| a.capacity()).sum::<usize>()
+                    + s.container_sig.as_ref().map_or(0, |x| x.capacity())
+                    + s.value_shape.as_ref().map_or(0, |x| x.capacity())
             })
             .sum();
+        let file_attrs_heap = self.file_attrs.capacity() * std::mem::size_of::<String>()
+            + self.file_attrs.iter().map(|a| a.capacity()).sum::<usize>();
+        let links_heap = self.links.capacity() * std::mem::size_of::<DocLink>()
+            + self
+                .links
+                .iter()
+                .map(|l| {
+                    l.label.capacity()
+                        + l.target.capacity()
+                        + l.anchor.as_ref().map_or(0, |a| a.capacity())
+                })
+                .sum::<usize>();
         // Each heap string also costs an allocator header.
         self.symbols.capacity() * (std::mem::size_of::<Symbol>() + 32)
-            + strings
-            + self.elide.capacity() * 8
+            + sym_heap
+            + self.module_doc.as_ref().map_or(0, |x| x.capacity())
+            + file_attrs_heap
+            + links_heap
+            + self.spans.capacity() * std::mem::size_of::<ByteSpan>()
+            + self.elide.capacity() * std::mem::size_of::<(u32, u32)>()
+            + self.elide_comments.capacity() * std::mem::size_of::<(u32, u32)>()
             + 128
     }
 
@@ -564,23 +638,36 @@ pub fn parse_outline_with_tree(
         return Some((crate::structured::outline(lang, src, lines), None));
     }
     let (tree, cleaned, lang) = parse_best(lang, src)?;
+    let orig_src = src;
     let src: &[u8] = cleaned.as_deref().unwrap_or(src);
     let mut ex = Extractor {
         lang,
         src,
+        orig_src,
         lines,
         syms: Vec::new(),
         elide: Vec::new(),
+        module_doc: None,
+        file_attrs: Vec::new(),
+        spans: Vec::new(),
+        elide_comments: Vec::new(),
     };
     let root = tree.root_node();
+    ex.extract_file_metadata(root);
     ex.run(root);
     if lang == LangId::Python {
         ex.elide_docstring(root);
     }
+    ex.collect_spans_and_comments(root);
     let outline = Outline {
         symbols: ex.syms,
         elide: ex.elide,
         luau: lang == LangId::Luau,
+        module_doc: ex.module_doc,
+        file_attrs: ex.file_attrs,
+        links: Vec::new(),
+        spans: ex.spans,
+        elide_comments: ex.elide_comments,
     };
     Some((outline, Some(tree)))
 }
@@ -604,13 +691,20 @@ struct Def<'t> {
 struct Extractor<'a> {
     lang: LangId,
     src: &'a [u8],
+    orig_src: &'a [u8],
     lines: &'a [u32],
     syms: Vec<Symbol>,
     elide: Vec<(u32, u32)>,
+    module_doc: Option<String>,
+    file_attrs: Vec<String>,
+    spans: Vec<ByteSpan>,
+    elide_comments: Vec<(u32, u32)>,
 }
 
 const MAX_NAME: usize = 120;
 const MAX_LABEL: usize = 180;
+const MAX_DOC: usize = 120;
+const MAX_ATTR: usize = 120;
 
 impl<'a> Extractor<'a> {
     fn run(&mut self, root: Node<'_>) {
@@ -1535,6 +1629,7 @@ impl<'a> Extractor<'a> {
         } else {
             d.name.clone()
         };
+        let (visibility, is_test, attrs, container_sig) = self.extract_symbol_metadata(d, parent);
         self.syms.push(Symbol {
             kind: d.kind,
             name,
@@ -1546,8 +1641,675 @@ impl<'a> Extractor<'a> {
             collapse,
             parent,
             depth,
+            visibility,
+            is_test,
+            attrs,
+            container_sig,
+            value_shape: None,
         });
         (self.syms.len() - 1) as u32
+    }
+
+    fn extract_file_metadata(&mut self, root: Node<'_>) {
+        match self.lang {
+            LangId::Rust => self.extract_rust_file_metadata(root),
+            LangId::Go => self.extract_go_file_metadata(root),
+            LangId::Python => self.extract_python_file_metadata(root),
+            _ => {}
+        }
+    }
+
+    fn extract_rust_file_metadata(&mut self, root: Node<'_>) {
+        let mut cursor = root.walk();
+        let mut doc_lines: Vec<String> = Vec::new();
+        let mut doc_last_row: Option<usize> = None;
+        let mut scanning_doc = true;
+        for child in root.named_children(&mut cursor) {
+            let k = child.kind();
+            if k == "inner_attribute_item" {
+                if let Some(attr) = normalize_rust_attr(self.text(child)) {
+                    self.file_attrs.push(attr);
+                }
+                if !doc_lines.is_empty() {
+                    scanning_doc = false;
+                }
+                continue;
+            }
+            if !scanning_doc {
+                continue;
+            }
+            match k {
+                "shebang" => {}
+                "line_comment" => {
+                    let t = self.text(child);
+                    if let Some(rest) = t.strip_prefix("//!") {
+                        let row = child.start_position().row;
+                        if let Some(prev) = doc_last_row
+                            && row > prev + 1
+                        {
+                            scanning_doc = false;
+                            continue;
+                        }
+                        let trimmed = rest.trim();
+                        if trimmed.is_empty() {
+                            if !doc_lines.is_empty() {
+                                scanning_doc = false;
+                            }
+                        } else {
+                            doc_lines.push(trimmed.to_string());
+                        }
+                        doc_last_row = Some(row);
+                    } else if !doc_lines.is_empty() {
+                        scanning_doc = false;
+                    }
+                }
+                "block_comment" => {
+                    let t = self.text(child);
+                    if doc_lines.is_empty()
+                        && let Some(inner) =
+                            t.strip_prefix("/*!").and_then(|s| s.strip_suffix("*/"))
+                    {
+                        self.module_doc = extract_block_doc_sentence(inner);
+                        scanning_doc = false;
+                    } else if !doc_lines.is_empty() {
+                        scanning_doc = false;
+                    }
+                }
+                _ => {
+                    scanning_doc = false;
+                }
+            }
+        }
+        if self.module_doc.is_none() && !doc_lines.is_empty() {
+            self.module_doc = first_sentence(&doc_lines.join(" "));
+        }
+    }
+
+    fn extract_go_file_metadata(&mut self, root: Node<'_>) {
+        let mut cursor = root.walk();
+        let mut pkg_node: Option<Node<'_>> = None;
+        for child in root.named_children(&mut cursor) {
+            match child.kind() {
+                "comment" => {
+                    let t = self.text(child).trim();
+                    if let Some(rest) = t.strip_prefix("//go:build") {
+                        let attr = format!("go:build{}", rest);
+                        self.file_attrs.push(clip_chars(&squash(&attr), MAX_ATTR));
+                    } else if let Some(rest) = t
+                        .strip_prefix("// +build")
+                        .or_else(|| t.strip_prefix("//+build"))
+                    {
+                        let attr = format!("+build{}", rest);
+                        self.file_attrs.push(clip_chars(&squash(&attr), MAX_ATTR));
+                    }
+                }
+                "package_clause" => {
+                    pkg_node = Some(child);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(pkg) = pkg_node else {
+            return;
+        };
+        let mut comments: Vec<Node<'_>> = Vec::new();
+        let mut expected_row = pkg.start_position().row;
+        let mut cur = pkg;
+        while let Some(prev) = cur.prev_named_sibling() {
+            if prev.kind() != "comment" || end_row(prev) + 1 < expected_row {
+                break;
+            }
+            let t = self.text(prev);
+            if is_directive_comment(LangId::Go, t) {
+                break;
+            }
+            comments.push(prev);
+            expected_row = prev.start_position().row;
+            cur = prev;
+        }
+        if comments.is_empty() {
+            return;
+        }
+        comments.reverse();
+        let mut para: Vec<String> = Vec::new();
+        for c in comments {
+            let t = self.text(c);
+            if let Some(rest) = t.strip_prefix("//") {
+                let line = rest.trim();
+                if line.is_empty() {
+                    if !para.is_empty() {
+                        break;
+                    }
+                } else {
+                    para.push(line.to_string());
+                }
+            } else if let Some(inner) = t.strip_prefix("/*").and_then(|s| s.strip_suffix("*/")) {
+                for line in inner.lines() {
+                    let cleaned = line.trim().trim_start_matches('*').trim();
+                    if cleaned.is_empty() {
+                        if !para.is_empty() {
+                            break;
+                        }
+                    } else {
+                        para.push(cleaned.to_string());
+                    }
+                }
+                break;
+            }
+        }
+        if para.first().is_some_and(|l| l.starts_with("Package ")) {
+            self.module_doc = first_sentence(&para.join(" "));
+        }
+    }
+
+    fn extract_python_file_metadata(&mut self, root: Node<'_>) {
+        let mut cursor = root.walk();
+        let Some(first_stmt) = root
+            .named_children(&mut cursor)
+            .find(|c| c.kind() != "comment")
+        else {
+            return;
+        };
+        if let Some(s) = python_plain_docstring_node(first_stmt, self.src) {
+            self.module_doc = extract_python_docstring_sentence(self.text(s));
+        }
+    }
+
+    fn extract_symbol_metadata(
+        &self,
+        d: &Def<'_>,
+        parent: Option<u32>,
+    ) -> (Visibility, bool, Vec<String>, Option<String>) {
+        let parent_test = parent.is_some_and(|p| self.syms[p as usize].is_test);
+        match self.lang {
+            LangId::Rust => self.rust_metadata(d, parent, parent_test),
+            LangId::TypeScript | LangId::Tsx | LangId::JavaScript => {
+                self.js_metadata(d, parent_test)
+            }
+            LangId::Python => self.python_metadata(d, parent_test),
+            LangId::Go => self.go_metadata(d),
+            _ => (
+                Visibility::Unknown,
+                d.kind == Kind::Test || parent_test,
+                Vec::new(),
+                None,
+            ),
+        }
+    }
+
+    fn rust_metadata(
+        &self,
+        d: &Def<'_>,
+        parent: Option<u32>,
+        parent_test: bool,
+    ) -> (Visibility, bool, Vec<String>, Option<String>) {
+        let attrs = self.collect_preceding_attrs(d.outer, "attribute_item", normalize_rust_attr);
+        let vis = if let Some(v) = self.rust_node_visibility(d.last) {
+            v
+        } else if d.last.kind() == "impl_item" {
+            Visibility::Unknown
+        } else if self.in_rust_trait_impl(d.last) {
+            Visibility::Public
+        } else if self.in_rust_trait(d.last) {
+            parent.map_or(Visibility::Private, |p| self.syms[p as usize].visibility)
+        } else if d.kind == Kind::Macro {
+            if attrs.iter().any(|a| a == "macro_export") {
+                Visibility::Public
+            } else {
+                Visibility::Private
+            }
+        } else {
+            Visibility::Private
+        };
+        let file_is_test = self.file_attrs.iter().any(|a| is_rust_test_attr(a));
+        let is_test = parent_test || file_is_test || attrs.iter().any(|a| is_rust_test_attr(a));
+        let container_sig = match d.last.kind() {
+            "impl_item" => self.header_sig(d.last.start_byte(), d.body, d.last.end_byte()),
+            "trait_item" if has_child_kind(d.last, &["trait_bounds", "where_clause"]) => {
+                let start = first_child_byte_skipping(d.last, &["visibility_modifier"])
+                    .unwrap_or_else(|| d.last.start_byte());
+                self.header_sig(start, d.body, d.last.end_byte())
+            }
+            _ => None,
+        };
+        (vis, is_test, attrs, container_sig)
+    }
+
+    fn js_metadata(
+        &self,
+        d: &Def<'_>,
+        parent_test: bool,
+    ) -> (Visibility, bool, Vec<String>, Option<String>) {
+        let mut attrs =
+            self.collect_preceding_attrs(d.outer, "decorator", normalize_decorator_attr);
+        if d.outer.id() != d.last.id() {
+            self.push_child_decorators(d.outer, &mut attrs);
+        }
+        self.push_child_decorators(d.last, &mut attrs);
+
+        let vis = match d.last.kind() {
+            "call_expression" | "pair" => Visibility::Unknown,
+            "method_definition"
+            | "method_signature"
+            | "abstract_method_signature"
+            | "public_field_definition"
+            | "field_definition" => {
+                let restricted = self.js_member_is_private(d.last, &d.name);
+                if restricted {
+                    Visibility::Private
+                } else {
+                    Visibility::Public
+                }
+            }
+            _ => {
+                if is_js_exported(d.last) {
+                    Visibility::Public
+                } else {
+                    Visibility::Private
+                }
+            }
+        };
+        let is_test = d.kind == Kind::Test || parent_test;
+        let container_sig = match d.last.kind() {
+            "class_declaration" | "abstract_class_declaration" | "interface_declaration" => {
+                let start = first_child_byte_skipping(d.last, &["decorator"])
+                    .unwrap_or_else(|| d.last.start_byte());
+                self.header_sig(start, d.body, d.last.end_byte())
+            }
+            _ => None,
+        };
+        (vis, is_test, attrs, container_sig)
+    }
+
+    fn python_metadata(
+        &self,
+        d: &Def<'_>,
+        parent_test: bool,
+    ) -> (Visibility, bool, Vec<String>, Option<String>) {
+        let mut attrs = Vec::new();
+        if d.outer.kind() == "decorated_definition" {
+            self.push_child_decorators(d.outer, &mut attrs);
+        }
+        let vis = if !d.name.starts_with('_')
+            || (d.name.len() > 4 && d.name.starts_with("__") && d.name.ends_with("__"))
+        {
+            Visibility::Public
+        } else {
+            Visibility::Private
+        };
+        let is_test = parent_test
+            || d.name.starts_with("test_")
+            || (d.kind == Kind::Class && d.name.starts_with("Test"))
+            || attrs.iter().any(|a| a.starts_with("pytest.mark"));
+        let container_sig = if d.last.kind() == "class_definition"
+            && d.last
+                .child_by_field_name("superclasses")
+                .is_some_and(|s| s.named_child_count() > 0)
+        {
+            self.header_sig(d.last.start_byte(), d.body, d.last.end_byte())
+        } else {
+            None
+        };
+        (vis, is_test, attrs, container_sig)
+    }
+
+    fn go_metadata(&self, d: &Def<'_>) -> (Visibility, bool, Vec<String>, Option<String>) {
+        let vis = match d.name.chars().next() {
+            Some(c) if c.is_uppercase() => Visibility::Public,
+            Some(_) => Visibility::Private,
+            None => Visibility::Unknown,
+        };
+        let is_test = d.kind == Kind::Function && is_go_test_name(&d.name);
+        (vis, is_test, Vec::new(), None)
+    }
+
+    fn rust_node_visibility(&self, n: Node<'_>) -> Option<Visibility> {
+        let mut c = n.walk();
+        let vis = n
+            .named_children(&mut c)
+            .find(|ch| ch.kind() == "visibility_modifier")?;
+        if self.text(vis).trim() == "pub" {
+            Some(Visibility::Public)
+        } else {
+            Some(Visibility::Private)
+        }
+    }
+
+    fn in_rust_trait_impl(&self, n: Node<'_>) -> bool {
+        n.parent()
+            .filter(|p| p.kind() == "declaration_list")
+            .and_then(|p| p.parent())
+            .is_some_and(|g| g.kind() == "impl_item" && g.child_by_field_name("trait").is_some())
+    }
+
+    fn in_rust_trait(&self, n: Node<'_>) -> bool {
+        n.parent()
+            .filter(|p| p.kind() == "declaration_list")
+            .and_then(|p| p.parent())
+            .is_some_and(|g| g.kind() == "trait_item")
+    }
+
+    fn js_member_is_private(&self, n: Node<'_>, name: &str) -> bool {
+        if name.starts_with('#') {
+            return true;
+        }
+        if n.child_by_field_name("name")
+            .is_some_and(|nm| nm.kind() == "private_property_identifier")
+        {
+            return true;
+        }
+        let mut c = n.walk();
+        n.named_children(&mut c).any(|ch| {
+            ch.kind() == "accessibility_modifier"
+                && matches!(self.text(ch).trim(), "private" | "protected")
+        })
+    }
+
+    fn collect_preceding_attrs(
+        &self,
+        outer: Node<'_>,
+        attr_kind: &str,
+        normalize: fn(&str) -> Option<String>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = outer;
+        while let Some(prev) = cur.prev_named_sibling() {
+            let k = prev.kind();
+            if k == attr_kind {
+                if let Some(a) = normalize(self.text(prev)) {
+                    out.push(a);
+                }
+                cur = prev;
+                continue;
+            }
+            if is_comment_kind(k) && self.is_standalone_line_start(prev) {
+                cur = prev;
+                continue;
+            }
+            break;
+        }
+        out.reverse();
+        out
+    }
+
+    fn push_child_decorators(&self, n: Node<'_>, out: &mut Vec<String>) {
+        let mut c = n.walk();
+        for ch in n.named_children(&mut c) {
+            if ch.kind() == "decorator"
+                && let Some(a) = normalize_decorator_attr(self.text(ch))
+            {
+                out.push(a);
+            }
+        }
+    }
+
+    fn header_sig(
+        &self,
+        from: usize,
+        body: Option<Node<'_>>,
+        fallback_end: usize,
+    ) -> Option<String> {
+        let to = match body {
+            Some(b) if b.start_byte() > from => b.start_byte(),
+            _ => fallback_end.min(from + 400),
+        };
+        if to <= from {
+            return None;
+        }
+        let s = make_label(&self.src[from..to], self.comment_prefix());
+        if s.is_empty() {
+            None
+        } else {
+            Some(clip_chars(&s, MAX_NAME))
+        }
+    }
+
+    fn is_standalone_line_start(&self, n: Node<'_>) -> bool {
+        let row = n.start_position().row;
+        let Some(&line_start) = self.lines.get(row) else {
+            return false;
+        };
+        let s = line_start as usize;
+        let e = n.start_byte().min(self.orig_src.len());
+        !self.orig_src[s.min(e)..e]
+            .iter()
+            .any(|b| !b.is_ascii_whitespace())
+    }
+
+    fn is_whole_line_node(&self, n: Node<'_>) -> bool {
+        if !self.is_standalone_line_start(n) {
+            return false;
+        }
+        let er = end_row(n);
+        let line_end = self
+            .lines
+            .get(er + 1)
+            .map(|&x| x as usize)
+            .unwrap_or(self.orig_src.len());
+        let after_start = n.end_byte().min(line_end);
+        !self.orig_src[after_start..line_end]
+            .iter()
+            .any(|b| !b.is_ascii_whitespace())
+    }
+
+    fn collect_spans_and_comments(&mut self, root: Node<'_>) {
+        enum SpanWork<'t> {
+            Visit(Node<'t>),
+            Emit(usize, usize, SpanKind),
+        }
+
+        let mut stack: Vec<SpanWork<'_>> = vec![SpanWork::Visit(root)];
+        let mut kids: Vec<Node<'_>> = Vec::new();
+        let mut holes: Vec<Node<'_>> = Vec::new();
+        let mut segs: Vec<SpanWork<'_>> = Vec::new();
+
+        while let Some(item) = stack.pop() {
+            match item {
+                SpanWork::Emit(s, e, kind) => self.push_span(s, e, kind),
+                SpanWork::Visit(node) => {
+                    let k = node.kind();
+                    if is_comment_kind(k) {
+                        self.handle_comment_node(node);
+                        continue;
+                    }
+                    if let Some(imp_kind) = self.import_or_reexport_kind(node) {
+                        self.handle_import_node(node, imp_kind);
+                        continue;
+                    }
+                    if is_span_string_kind(self.lang, k) {
+                        holes.clear();
+                        let mut c = node.walk();
+                        for ch in node.named_children(&mut c) {
+                            if is_string_hole_kind(ch.kind()) {
+                                holes.push(ch);
+                            }
+                        }
+                        if holes.is_empty() {
+                            self.push_span(node.start_byte(), node.end_byte(), SpanKind::String);
+                        } else {
+                            segs.clear();
+                            let mut pos = node.start_byte();
+                            for &h in &holes {
+                                if h.start_byte() > pos {
+                                    segs.push(SpanWork::Emit(
+                                        pos,
+                                        h.start_byte(),
+                                        SpanKind::String,
+                                    ));
+                                }
+                                segs.push(SpanWork::Visit(h));
+                                pos = h.end_byte();
+                            }
+                            if node.end_byte() > pos {
+                                segs.push(SpanWork::Emit(pos, node.end_byte(), SpanKind::String));
+                            }
+                            for seg in segs.drain(..).rev() {
+                                stack.push(seg);
+                            }
+                        }
+                        continue;
+                    }
+                    if self.lang == LangId::Python && is_python_docstring_container(node) {
+                        self.record_python_elidable_docstring(node);
+                    }
+                    kids.clear();
+                    let mut c = node.walk();
+                    kids.extend(node.named_children(&mut c));
+                    for &ch in kids.iter().rev() {
+                        stack.push(SpanWork::Visit(ch));
+                    }
+                }
+            }
+        }
+        merge_line_ranges(&mut self.elide_comments);
+    }
+
+    fn handle_comment_node(&mut self, node: Node<'_>) {
+        let orig = std::str::from_utf8(
+            &self.orig_src[node.start_byte().min(self.orig_src.len())
+                ..node.end_byte().min(self.orig_src.len())],
+        )
+        .unwrap_or("");
+        if self.lang == LangId::Luau && orig.starts_with('@') {
+            return;
+        }
+        let kind = if node.kind() == "hash_bang_line"
+            || node.kind() == "shebang"
+            || is_directive_comment(self.lang, orig)
+        {
+            SpanKind::DirectiveComment
+        } else {
+            SpanKind::Comment
+        };
+        self.push_span(node.start_byte(), node.end_byte(), kind);
+        if kind == SpanKind::Comment
+            && !is_non_elidable_doc_comment(self.lang, orig)
+            && self.is_whole_line_node(node)
+        {
+            self.elide_comments
+                .push((node.start_position().row as u32, end_row(node) as u32));
+        }
+    }
+
+    fn handle_import_node(&mut self, node: Node<'_>, imp_kind: SpanKind) {
+        let mut comments: Vec<Node<'_>> = Vec::new();
+        let mut scan: Vec<Node<'_>> = vec![node];
+        let mut tmp: Vec<Node<'_>> = Vec::new();
+        while let Some(cur) = scan.pop() {
+            if is_comment_kind(cur.kind()) {
+                comments.push(cur);
+                continue;
+            }
+            tmp.clear();
+            let mut c = cur.walk();
+            tmp.extend(cur.named_children(&mut c));
+            for &ch in tmp.iter().rev() {
+                scan.push(ch);
+            }
+        }
+        if comments.is_empty() {
+            self.push_span(node.start_byte(), node.end_byte(), imp_kind);
+            return;
+        }
+        let mut pos = node.start_byte();
+        for c in comments {
+            if c.start_byte() > pos {
+                self.push_span(pos, c.start_byte(), imp_kind);
+            }
+            self.handle_comment_node(c);
+            pos = c.end_byte();
+        }
+        if node.end_byte() > pos {
+            self.push_span(pos, node.end_byte(), imp_kind);
+        }
+    }
+
+    fn import_or_reexport_kind(&self, node: Node<'_>) -> Option<SpanKind> {
+        let k = node.kind();
+        match self.lang {
+            LangId::Rust => match k {
+                "use_declaration" | "extern_crate_declaration" => {
+                    if self.rust_node_visibility(node) == Some(Visibility::Public) {
+                        Some(SpanKind::ReExport)
+                    } else {
+                        Some(SpanKind::Import)
+                    }
+                }
+                _ => None,
+            },
+            LangId::TypeScript | LangId::Tsx | LangId::JavaScript => match k {
+                "import_statement" | "import_alias" => Some(SpanKind::Import),
+                "export_statement" if node.child_by_field_name("source").is_some() => {
+                    Some(SpanKind::ReExport)
+                }
+                _ => None,
+            },
+            LangId::Python => match k {
+                "import_statement" | "import_from_statement" | "future_import_statement" => {
+                    Some(SpanKind::Import)
+                }
+                _ => None,
+            },
+            LangId::Go => (k == "import_declaration").then_some(SpanKind::Import),
+            LangId::Scala => match k {
+                "import_declaration" => Some(SpanKind::Import),
+                "export_declaration" => Some(SpanKind::ReExport),
+                _ => None,
+            },
+            _ => match k {
+                "import_declaration"
+                | "import_header"
+                | "preproc_include"
+                | "preproc_import"
+                | "module_import"
+                | "using_directive"
+                | "namespace_use_declaration" => Some(SpanKind::Import),
+                _ => None,
+            },
+        }
+    }
+
+    fn record_python_elidable_docstring(&mut self, container: Node<'_>) {
+        let mut cursor = container.walk();
+        let mut first_stmt: Option<Node<'_>> = None;
+        let mut non_comment_count = 0usize;
+        for ch in container.named_children(&mut cursor) {
+            if ch.kind() == "comment" {
+                continue;
+            }
+            if first_stmt.is_none() {
+                first_stmt = Some(ch);
+            }
+            non_comment_count += 1;
+            if non_comment_count >= 2 {
+                break;
+            }
+        }
+        if non_comment_count < 2 {
+            return;
+        }
+        let Some(stmt) = first_stmt else {
+            return;
+        };
+        if python_plain_docstring_node(stmt, self.src).is_some() && self.is_whole_line_node(stmt) {
+            self.elide_comments
+                .push((stmt.start_position().row as u32, end_row(stmt) as u32));
+        }
+    }
+
+    fn push_span(&mut self, start: usize, end: usize, kind: SpanKind) {
+        if start >= end {
+            return;
+        }
+        let start = u32::try_from(start).unwrap_or(u32::MAX);
+        let end = u32::try_from(end).unwrap_or(u32::MAX);
+        if let Some(last) = self.spans.last()
+            && start < last.end
+        {
+            return;
+        }
+        self.spans.push(ByteSpan { start, end, kind });
     }
 
     /// Extend a definition upward over adjacent doc comments / attributes.
@@ -1831,6 +2593,359 @@ fn make_label(raw: &[u8], comment: &str) -> String {
         .replace("[ ", "[")
         .replace(" ]", "]");
     clip(&l, MAX_LABEL)
+}
+
+fn clip_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let end = s.char_indices().nth(keep).map_or(s.len(), |(idx, _)| idx);
+    format!("{}…", s[..end].trim_end())
+}
+
+fn first_sentence(text: &str) -> Option<String> {
+    let squashed = squash(text);
+    if squashed.is_empty() {
+        return None;
+    }
+    let bytes = squashed.as_bytes();
+    let mut end = squashed.len();
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(b, b'.' | b'!' | b'?') {
+            let next = bytes.get(i + 1).copied();
+            if next.is_none() || next.is_some_and(|c| c.is_ascii_whitespace()) {
+                end = i + 1;
+                break;
+            }
+        }
+    }
+    Some(clip_chars(&squashed[..end], MAX_DOC))
+}
+
+fn extract_block_doc_sentence(inner: &str) -> Option<String> {
+    let mut para = Vec::new();
+    for line in inner.lines() {
+        let cleaned = line.trim().trim_start_matches('*').trim();
+        if cleaned.is_empty() {
+            if !para.is_empty() {
+                break;
+            }
+        } else {
+            para.push(cleaned);
+        }
+    }
+    first_sentence(&para.join(" "))
+}
+
+fn normalize_attr_body(raw: &str) -> Option<String> {
+    let s = squash(raw)
+        .replace("( ", "(")
+        .replace(" )", ")")
+        .replace(",)", ")")
+        .replace("[ ", "[")
+        .replace(" ]", "]");
+    let s = s.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(clip_chars(s, MAX_ATTR))
+    }
+}
+
+fn normalize_rust_attr(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let inner = t
+        .strip_prefix("#![")
+        .or_else(|| t.strip_prefix("#["))
+        .and_then(|s| s.strip_suffix(']'))?;
+    normalize_attr_body(inner)
+}
+
+fn normalize_decorator_attr(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let inner = t.strip_prefix('@').unwrap_or(t);
+    normalize_attr_body(inner)
+}
+
+fn is_rust_test_attr(attr: &str) -> bool {
+    if let Some(inner) = attr.strip_prefix("cfg(").and_then(|s| s.strip_suffix(')')) {
+        return cfg_has_test(inner);
+    }
+    let path = attr.split('(').next().unwrap_or(attr).trim();
+    matches!(
+        path,
+        "test"
+            | "bench"
+            | "rstest"
+            | "tokio::test"
+            | "async_std::test"
+            | "wasm_bindgen_test"
+            | "test_case"
+    ) || path.ends_with("::test")
+        || path.ends_with("::rstest")
+        || path.ends_with("::bench")
+}
+
+fn cfg_has_test(inner: &str) -> bool {
+    let t = inner.trim();
+    if t == "test" {
+        return true;
+    }
+    let Some(args) = t.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, b) in args.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                if cfg_has_test(&args[start..i]) {
+                    return true;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    cfg_has_test(&args[start..])
+}
+
+fn is_go_test_name(name: &str) -> bool {
+    for prefix in ["Test", "Benchmark", "Fuzz", "Example"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            return rest.chars().next().is_none_or(|c| !c.is_lowercase());
+        }
+    }
+    false
+}
+
+fn is_js_exported(mut n: Node<'_>) -> bool {
+    while let Some(p) = n.parent() {
+        match p.kind() {
+            "export_statement" => return true,
+            "lexical_declaration" | "variable_declaration" | "ambient_declaration" => n = p,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn has_child_kind(n: Node<'_>, kinds: &[&str]) -> bool {
+    let mut c = n.walk();
+    n.named_children(&mut c)
+        .any(|ch| kinds.contains(&ch.kind()))
+}
+
+fn first_child_byte_skipping(n: Node<'_>, skip: &[&str]) -> Option<usize> {
+    let mut c = n.walk();
+    n.children(&mut c)
+        .find(|ch| !skip.contains(&ch.kind()))
+        .map(|ch| ch.start_byte())
+}
+
+fn parse_python_plain_string(raw: &str) -> Option<&str> {
+    let q_idx = raw.find(['"', '\''])?;
+    let prefix = &raw[..q_idx];
+    if prefix
+        .bytes()
+        .any(|b| matches!(b.to_ascii_lowercase(), b'f' | b'b' | b't'))
+    {
+        return None;
+    }
+    let rest = &raw[q_idx..];
+    for delim in ["\"\"\"", "'''", "\"", "'"] {
+        if let Some(inner) = rest.strip_prefix(delim).and_then(|s| s.strip_suffix(delim)) {
+            return Some(inner);
+        }
+    }
+    None
+}
+
+fn python_plain_docstring_node<'t>(stmt: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
+    if stmt.kind() != "expression_statement" || stmt.named_child_count() != 1 {
+        return None;
+    }
+    let s = stmt.named_child(0)?;
+    if s.kind() != "string" {
+        return None;
+    }
+    let raw = std::str::from_utf8(&src[s.start_byte()..s.end_byte()]).ok()?;
+    parse_python_plain_string(raw)?;
+    Some(s)
+}
+
+fn extract_python_docstring_sentence(raw: &str) -> Option<String> {
+    let inner = parse_python_plain_string(raw)?;
+    let mut para = Vec::new();
+    for line in inner.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            if !para.is_empty() {
+                break;
+            }
+        } else {
+            para.push(t);
+        }
+    }
+    first_sentence(&para.join(" "))
+}
+
+fn is_python_docstring_container(node: Node<'_>) -> bool {
+    match node.kind() {
+        "module" => true,
+        "block" => node
+            .parent()
+            .is_some_and(|p| matches!(p.kind(), "class_definition" | "function_definition")),
+        _ => false,
+    }
+}
+
+fn is_comment_kind(k: &str) -> bool {
+    matches!(
+        k,
+        "comment"
+            | "line_comment"
+            | "block_comment"
+            | "multiline_comment"
+            | "html_comment"
+            | "hash_bang_line"
+            | "shebang"
+    )
+}
+
+fn is_span_string_kind(lang: LangId, k: &str) -> bool {
+    match lang {
+        LangId::Rust => matches!(k, "string_literal" | "raw_string_literal"),
+        LangId::TypeScript | LangId::Tsx | LangId::JavaScript => {
+            matches!(k, "string" | "template_string")
+        }
+        LangId::Python => k == "string",
+        LangId::Go => matches!(k, "interpreted_string_literal" | "raw_string_literal"),
+        _ => matches!(
+            k,
+            "string"
+                | "string_literal"
+                | "raw_string_literal"
+                | "interpreted_string_literal"
+                | "template_string"
+                | "verbatim_string_literal"
+                | "interpolated_string_expression"
+                | "multiline_string_literal"
+                | "line_string_literal"
+                | "heredoc_body"
+                | "encapsed_string"
+                | "nowdoc_body"
+        ),
+    }
+}
+
+fn is_string_hole_kind(k: &str) -> bool {
+    k.contains("substitution") || k.contains("interpolat") || k == "expansion"
+}
+
+fn is_directive_comment(lang: LangId, raw: &str) -> bool {
+    let t = raw.trim();
+    if t.starts_with("#!") {
+        return true;
+    }
+    match lang {
+        LangId::Rust => {
+            t.contains("SAFETY:")
+                || t.contains("clippy::")
+                || t.contains("allow(")
+                || t.contains("cfg(")
+                || t.contains("rustfmt::")
+        }
+        LangId::TypeScript | LangId::Tsx | LangId::JavaScript => {
+            t.starts_with("///")
+                || t.contains("@ts-expect-error")
+                || t.contains("@ts-ignore")
+                || t.contains("@ts-nocheck")
+                || t.contains("@ts-check")
+                || t.contains("eslint-disable")
+                || t.contains("eslint-enable")
+                || t.contains("@jsx")
+                || t.contains("biome-ignore")
+                || t.contains("prettier-ignore")
+        }
+        LangId::Python => has_python_directive(t),
+        LangId::Go => {
+            t.starts_with("//go:")
+                || t.starts_with("// +build")
+                || t.starts_with("//+build")
+                || t.starts_with("//export ")
+                || t == "//export"
+                || t.starts_with("//line ")
+                || t.starts_with("//nolint")
+                || t.starts_with("// nolint")
+        }
+        _ => {
+            t.contains("SAFETY:")
+                || t.contains("nolint")
+                || t.contains("clang-format")
+                || t.contains("rubocop:")
+                || t.contains("shellcheck ")
+                || t.contains("pragma:")
+        }
+    }
+}
+
+fn is_non_elidable_doc_comment(lang: LangId, raw: &str) -> bool {
+    let t = raw.trim_start();
+    if t.starts_with("///") {
+        return true;
+    }
+    lang == LangId::Rust && (t.starts_with("//!") || t.starts_with("/**") || t.starts_with("/*!"))
+}
+
+fn has_python_directive(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("type: ignore")
+        || lower.contains("type:ignore")
+        || has_directive_token(&lower, "noqa")
+        || has_directive_token(&lower, "pragma:")
+        || has_directive_token(&lower, "pylint:")
+        || has_directive_token(&lower, "pyright:")
+        || has_directive_token(&lower, "fmt:")
+        || has_directive_token(&lower, "isort:")
+}
+
+fn has_directive_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(needle) {
+        let abs = offset + pos;
+        let before_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let after = abs + needle.len();
+        let after_ok =
+            needle.ends_with(':') || after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = abs + 1;
+    }
+    false
+}
+
+fn merge_line_ranges(ranges: &mut Vec<(u32, u32)>) {
+    if ranges.is_empty() {
+        return;
+    }
+    ranges.sort_unstable();
+    let mut out = 0;
+    for i in 1..ranges.len() {
+        let (a, b) = ranges[i];
+        if a <= ranges[out].1.saturating_add(1) {
+            ranges[out].1 = ranges[out].1.max(b);
+        } else {
+            out += 1;
+            ranges[out] = (a, b);
+        }
+    }
+    ranges.truncate(out + 1);
 }
 
 #[cfg(test)]

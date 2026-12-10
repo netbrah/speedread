@@ -1887,6 +1887,11 @@ fn synth_type(src: &Arc<Source>, t: Node<'_>) -> Def {
         collapse: None,
         parent: None,
         depth: 0,
+        visibility: crate::outline::Visibility::Unknown,
+        is_test: false,
+        attrs: Vec::new(),
+        container_sig: None,
+        value_shape: None,
     }];
     let body = t.child_by_field_name("body").or_else(|| {
         let mut cursor = t.walk();
@@ -1920,6 +1925,11 @@ fn synth_type(src: &Arc<Source>, t: Node<'_>) -> Def {
                 collapse: None,
                 parent: Some(0),
                 depth: 1,
+                visibility: crate::outline::Visibility::Unknown,
+                is_test: false,
+                attrs: Vec::new(),
+                container_sig: None,
+                value_shape: None,
             });
         }
     }
