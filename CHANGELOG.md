@@ -2,6 +2,16 @@
 
 Notable changes by release. Before 1.0, minor versions may change tool arguments and output formats.
 
+## Fork (`netbrah/speedread`, on upstream `37abea2`) — 0.2.1-netbrah.2
+
+Release notes: [docs/releases/v0.2.1-netbrah.2.md](docs/releases/v0.2.1-netbrah.2.md). Full GitHub release (not a pre-release).
+
+- `search output="auto"` (opt-in): inlines enclosing symbol bodies when at most 3 symbols match and they fit within 25 percent of the budget, and falls back to `matches` otherwise.
+- `read`: deduplicates batch targets resolving to the same canonical file, selection, and `@etag` (including symlinks, hard links, and glob overlaps) without shrinking the remaining budget.
+- `mcp`: `ReadArgs` now handles `path` alongside `targets` (scoping `base_dir` for valid directories under `--no-cwd-root` and `--restricted`, or merging file targets) instead of failing with `duplicate field targets`. `tools/list` strips repeated `$schema` fields and drops misleading `(default: workspace root)` wording on rootless servers.
+- `walk`: admits partial directory batches on macOS when a batch straddles `--max-walk` instead of rejecting the entire batch all-or-nothing.
+- Plugin: adds native Google Antigravity support (`.antigravity-plugin/plugin.json`, `mcp_config.json` with all four tools eager, always-on `rules/speedread.md` isolated from Cursor via `"rules": []`, and a `PreToolUse` guard in `hooks.json` plus `scripts/agy_pre_tool_use.py` for unbounded workspace source `read_file` calls above 800 lines or 46,080 bytes). Adds a scoped `evals/agy_eval.py` harness and filters `__pycache__` and `*.py[co]` from `speedread-netbrah-plugin.zip`.
+
 ## Fork (`netbrah/speedread`, on upstream `37abea2`) — 0.2.1-netbrah.1
 
 Release notes: [docs/releases/v0.2.1-netbrah.1.md](docs/releases/v0.2.1-netbrah.1.md). Full GitHub release (not a pre-release).
