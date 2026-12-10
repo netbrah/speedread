@@ -136,6 +136,8 @@ enum Cmd {
         /// language in scope that parses it.
         #[arg(long, value_name = "LANG", requires = "ast")]
         lang: Option<String>,
+        #[arg(long)]
+        code_only: bool,
     },
     /// Directory overview with line counts (and top-level symbols with --symbols).
     Map {
@@ -374,6 +376,7 @@ fn run() -> anyhow::Result<()> {
             json,
             ast,
             lang,
+            code_only,
         } => {
             let req = SearchRequest {
                 pattern,
@@ -400,6 +403,7 @@ fn run() -> anyhow::Result<()> {
                 max_matches: 5000,
                 ast,
                 lang,
+                code_only,
             };
             if json {
                 let max = if req.max_matches == 5000 {
