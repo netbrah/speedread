@@ -279,10 +279,14 @@ class WorkspaceStagingTests(unittest.TestCase):
                 '{"mcpServers":{"speedread":{"command":"sh","tools":{"read":{"eager":true}}}}}\n'
             )
             (plugin_src / "rules").mkdir(parents=True)
-            (plugin_src / "rules" / "speedread.md").write_text("---\ntrigger: always_on\n---\n")
+            (plugin_src / "rules" / "speedread.md").write_text(
+                "---\ntrigger: always_on\n---\nUse `mcp_speedread-netbrah_speedread_read`.\n"
+            )
             (plugin_src / "hooks.json").write_text('{"speedread-read-guard":{}}\n')
             (plugin_src / "scripts").mkdir(parents=True)
-            (plugin_src / "scripts" / "agy_pre_tool_use.py").write_text("#!/usr/bin/env python3\n")
+            (plugin_src / "scripts" / "agy_pre_tool_use.py").write_text(
+                "#!/usr/bin/env python3\nMSG = 'Call mcp_speedread-netbrah_speedread_read'\n"
+            )
             (plugin_src / "skills" / "speedread" / "scripts").mkdir(parents=True)
             (plugin_src / "skills" / "speedread" / "scripts" / "speedread.sh").write_text("#!/bin/sh\n")
 
@@ -290,7 +294,9 @@ class WorkspaceStagingTests(unittest.TestCase):
             (overlay / "rules").mkdir(parents=True)
             (overlay / "scripts").mkdir(parents=True)
             (overlay / "mcp_config.json").write_text('{"mcpServers":{"speedread":{"overlaid":true}}}\n')
-            (overlay / "rules" / "speedread.md").write_text("# speedread rule\n")
+            (overlay / "rules" / "speedread.md").write_text(
+                "# speedread rule\nCall `mcp_speedread-netbrah_speedread_search`.\n"
+            )
             (overlay / "hooks.json").write_text('{"speedread-read-guard":{}}\n')
             (overlay / "scripts" / "pretool.sh").write_text("#!/bin/sh\nexit 0\n")
             (overlay / "scripts" / "pretool.sh").chmod(0o644)
@@ -310,9 +316,14 @@ class WorkspaceStagingTests(unittest.TestCase):
             self.assertFalse((base_plug / "rules").exists())
             self.assertFalse((base_plug / "hooks.json").exists())
             self.assertFalse((base_plug / "skills").exists())
+            self.assertFalse((ws_base / ".agents" / "plugins" / "speedread-eval").exists())
 
             ws_avail = agy_eval.prepare_workspace(fake_repo, "available", overlay_dir=overlay, root_dir=tmp)
-            avail_plug = ws_avail / ".agents" / "plugins" / "speedread-netbrah"
+            avail_shadow = ws_avail / ".agents" / "plugins" / "speedread-netbrah"
+            self.assertFalse((avail_shadow / "mcp_config.json").exists())
+            avail_plug = ws_avail / ".agents" / "plugins" / "speedread-eval"
+            avail_meta = json.loads((avail_plug / ".antigravity-plugin" / "plugin.json").read_text())
+            self.assertEqual(avail_meta["name"], "speedread-eval")
             avail_mcp = json.loads((avail_plug / "mcp_config.json").read_text())
             self.assertNotIn("tools", avail_mcp["mcpServers"]["speedread"])
             self.assertFalse((avail_plug / "hooks.json").exists())
@@ -321,9 +332,22 @@ class WorkspaceStagingTests(unittest.TestCase):
             self.assertTrue((avail_plug / "skills" / "speedread" / "scripts" / "speedread.sh").is_file())
 
             ws_plug = agy_eval.prepare_workspace(fake_repo, "plugin", overlay_dir=overlay, root_dir=tmp)
-            plug_dst = ws_plug / ".agents" / "plugins" / "speedread-netbrah"
+            plug_shadow = ws_plug / ".agents" / "plugins" / "speedread-netbrah"
+            self.assertFalse((plug_shadow / "mcp_config.json").exists())
+            plug_dst = ws_plug / ".agents" / "plugins" / "speedread-eval"
             self.assertTrue(json.loads((plug_dst / "mcp_config.json").read_text())["mcpServers"]["speedread"]["overlaid"])
-            self.assertTrue((plug_dst / "rules" / "speedread.md").is_file())
+            self.assertIn(
+                "mcp_speedread-eval_speedread_search",
+                (plug_dst / "rules" / "speedread.md").read_text(),
+            )
+            self.assertNotIn(
+                "mcp_speedread-netbrah_speedread_",
+                (plug_dst / "rules" / "speedread.md").read_text(),
+            )
+            self.assertIn(
+                "mcp_speedread-eval_speedread_read",
+                (plug_dst / "scripts" / "agy_pre_tool_use.py").read_text(),
+            )
             self.assertTrue((plug_dst / "hooks.json").is_file())
             mode = (plug_dst / "scripts" / "pretool.sh").stat().st_mode
             self.assertTrue(bool(mode & stat.S_IXUSR))
@@ -336,7 +360,7 @@ class WorkspaceStagingTests(unittest.TestCase):
             (ext_repo / "src" / "main.py").write_text("print('hi')\n")
 
             ws_ext = agy_eval.prepare_workspace(ext_repo, "available", root_dir=tmp)
-            plug_dst = ws_ext / ".agents" / "plugins" / "speedread-netbrah"
+            plug_dst = ws_ext / ".agents" / "plugins" / "speedread-eval"
             self.assertTrue((plug_dst / "mcp_config.json").is_file())
             self.assertFalse((plug_dst / "hooks.json").exists())
 
@@ -380,8 +404,11 @@ class WorkspaceStagingTests(unittest.TestCase):
             ws_cand = agy_eval.prepare_workspace(
                 fake_repo, "candidate", root_dir=tmp, candidate_bin=cand_bin
             )
+            self.assertFalse(
+                (ws_cand / ".agents" / "plugins" / "speedread-netbrah" / "mcp_config.json").exists()
+            )
             cand_cfg = json.loads(
-                (ws_cand / ".agents" / "plugins" / "speedread-netbrah" / "mcp_config.json").read_text()
+                (ws_cand / ".agents" / "plugins" / "speedread-eval" / "mcp_config.json").read_text()
             )
             self.assertEqual(
                 cand_cfg["mcpServers"]["speedread"]["env"]["SPEEDREAD_BIN"],
@@ -393,7 +420,7 @@ class WorkspaceStagingTests(unittest.TestCase):
                 fake_repo, "plugin", root_dir=tmp, plugin_bin=plug_bin
             )
             plug_cfg = json.loads(
-                (ws_plug_pinned / ".agents" / "plugins" / "speedread-netbrah" / "mcp_config.json").read_text()
+                (ws_plug_pinned / ".agents" / "plugins" / "speedread-eval" / "mcp_config.json").read_text()
             )
             self.assertEqual(
                 plug_cfg["mcpServers"]["speedread"]["env"]["SPEEDREAD_BIN"],
@@ -402,7 +429,7 @@ class WorkspaceStagingTests(unittest.TestCase):
 
             ws_plug_default = agy_eval.prepare_workspace(fake_repo, "plugin", root_dir=tmp)
             default_cfg = json.loads(
-                (ws_plug_default / ".agents" / "plugins" / "speedread-netbrah" / "mcp_config.json").read_text()
+                (ws_plug_default / ".agents" / "plugins" / "speedread-eval" / "mcp_config.json").read_text()
             )
             self.assertNotIn("env", default_cfg["mcpServers"]["speedread"])
             self.assertEqual((plugin_src / "mcp_config.json").read_text(), orig_mcp)
@@ -571,15 +598,15 @@ class EndToEndDryRunTests(unittest.TestCase):
                 #!/usr/bin/env python3
                 import json, sys
                 from pathlib import Path
-                has_hooks = (Path.cwd() / ".agents" / "plugins" / "speedread-netbrah" / "hooks.json").exists()
+                has_hooks = (Path.cwd() / ".agents" / "plugins" / "speedread-eval" / "hooks.json").exists()
                 print(json.dumps({"event": "step_update", "step_update": {
                     "step_index": 0, "step_type": "agent_response", "state": "DONE",
                 }}))
                 print(json.dumps({"event": "step_update", "step_update": {
                     "step_index": 1, "step_type": "tool", "state": "DONE",
-                    "tool_name": "mcp_speedread-netbrah_speedread_read" if has_hooks else "read_file",
+                    "tool_name": "mcp_speedread-eval_speedread_read" if has_hooks else "read_file",
                     "tool_info": {
-                        "name": "mcp_speedread-netbrah_speedread_read" if has_hooks else "read_file",
+                        "name": "mcp_speedread-eval_speedread_read" if has_hooks else "read_file",
                         "parameters": {"targets": ["src/search.rs"]},
                         "output": "ok",
                     },
@@ -669,7 +696,7 @@ class EndToEndDryRunTests(unittest.TestCase):
                 import json, time
                 from pathlib import Path
                 time.sleep(0.03)
-                cfg = json.loads((Path.cwd() / ".agents" / "plugins" / "speedread-netbrah" / "mcp_config.json").read_text())
+                cfg = json.loads((Path.cwd() / ".agents" / "plugins" / "speedread-eval" / "mcp_config.json").read_text())
                 is_cand = "SPEEDREAD_BIN" in (cfg["mcpServers"]["speedread"].get("env") or {})
                 has_fx = (Path.cwd() / "logs" / "sample.log").is_file()
                 out_text = "ok" if is_cand else "The tool's output was truncated"
@@ -678,9 +705,9 @@ class EndToEndDryRunTests(unittest.TestCase):
                 }}))
                 print(json.dumps({"event": "step_update", "step_update": {
                     "step_index": 1, "step_type": "tool", "state": "DONE",
-                    "tool_name": "mcp_speedread-netbrah_speedread_read",
+                    "tool_name": "mcp_speedread-eval_speedread_read",
                     "tool_info": {
-                        "name": "mcp_speedread-netbrah_speedread_read",
+                        "name": "mcp_speedread-eval_speedread_read",
                         "parameters": {"targets": ["main.py"]},
                         "output": out_text,
                     },
