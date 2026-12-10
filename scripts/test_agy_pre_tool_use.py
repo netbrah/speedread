@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,10 +14,15 @@ HOOK_SCRIPT = PLUGIN_DIR / "scripts" / "agy_pre_tool_use.py"
 
 
 def load_hook_module():
-    spec = importlib.util.spec_from_file_location("agy_pre_tool_use", HOOK_SCRIPT)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    prev = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location("agy_pre_tool_use", HOOK_SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        sys.dont_write_bytecode = prev
 
 
 class TestAntigravityConfigFiles(unittest.TestCase):
@@ -55,23 +61,31 @@ class TestAntigravityConfigFiles(unittest.TestCase):
         self.assertIsInstance(handler["timeout"], int)
         self.assertGreater(handler["timeout"], 0)
 
-    def test_rules_agents_md_guardrails(self):
-        text = (PLUGIN_DIR / "rules" / "AGENTS.md").read_text()
-        body_lines = [line for line in text.splitlines() if line and not line.startswith("#")]
+    def test_rules_speedread_md_guardrails_and_cursor_isolation(self):
+        self.assertFalse((PLUGIN_DIR / "rules" / "AGENTS.md").exists())
+        text = (PLUGIN_DIR / "rules" / "speedread.md").read_text()
+        self.assertTrue(text.startswith("---\n"))
+        _, fm, body = text.split("---\n", 2)
+        self.assertIn("trigger: always_on", fm)
+        self.assertIn("description:", fm)
+        body_lines = [line for line in body.splitlines() if line and not line.startswith("#")]
         first_sentence = body_lines[0]
         self.assertIn("mcp_speedread-netbrah_speedread_read", first_sentence)
         self.assertIn("mcp_speedread-netbrah_speedread_search", first_sentence)
         self.assertIn("mcp_speedread-netbrah_speedread_map", first_sentence)
         self.assertIn("mcp_speedread-netbrah_speedread_trace", first_sentence)
-        self.assertIn("edit_file", text)
-        self.assertIn('output="matches"', text)
-        self.assertIn('output="symbols"', text)
-        self.assertNotIn('output="auto"', text)
-        self.assertIn("base_dir", text)
-        self.assertIn("Never pass `path` alongside `targets`", text)
-        self.assertNotIn("call_mcp_tool", text)
-        self.assertNotIn("small files", text.lower())
-        self.assertNotIn("tiny configs", text.lower())
+        self.assertIn("edit_file", body)
+        self.assertIn('output="matches"', body)
+        self.assertIn('output="symbols"', body)
+        self.assertNotIn('output="auto"', body)
+        self.assertIn("base_dir", body)
+        self.assertIn("Never pass `path` alongside `targets`", body)
+        self.assertNotIn("call_mcp_tool", body)
+        self.assertNotIn("small files", body.lower())
+        self.assertNotIn("tiny configs", body.lower())
+
+        cursor_manifest = json.loads((PLUGIN_DIR / ".cursor-plugin" / "plugin.json").read_text())
+        self.assertEqual(cursor_manifest.get("rules"), [])
 
 
 class TestPreToolUseGuard(unittest.TestCase):
@@ -220,6 +234,20 @@ class TestPreToolUseGuard(unittest.TestCase):
             self.mod.decide(self._payload(outside, ws=scratch_ws, artifact_dir=art_dir)),
             {"decision": "allow"},
         )
+
+    def test_multi_root_workspace_suggests_matching_base_dir(self):
+        ws2 = Path(self.tmp.name) / "repo-two"
+        ws2.mkdir()
+        f = ws2 / "big.rs"
+        f.write_text("fn f() {}\n" * 900)
+        payload = {
+            "toolCall": {"name": "read_file", "args": {"Path": str(f)}},
+            "cwd": str(self.ws),
+            "workspacePaths": [str(self.ws), str(ws2)],
+        }
+        res = self.mod.decide(payload)
+        self.assertEqual(res["decision"], "deny")
+        self.assertIn(f'base_dir="{os.path.realpath(ws2)}"', res["reason"])
 
     def test_escape_hatch_and_fail_open_via_hooks_json_command(self):
         f = self.ws / "big.go"

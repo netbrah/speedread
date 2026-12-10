@@ -158,7 +158,7 @@ def decide(payload: dict) -> dict:
     if not exceeds_single_call_ceiling(path, st.st_size, start_i):
         return ALLOW
 
-    ws_root = ws[0] if ws else os.path.realpath(cwd)
+    ws_root = next((w for w in ws if is_under(path, w)), ws[0]) if ws else os.path.realpath(cwd)
     size_kb = max(1, st.st_size // 1024)
     reason = (
         f"Source file exceeds read_file single-call limit ({MAX_LINES} lines or 46 KB, "

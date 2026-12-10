@@ -70,7 +70,7 @@ git clone --depth 1 https://github.com/netbrah/speedread /tmp/speedread-netbrah
 agy plugin install /tmp/speedread-netbrah/plugins/speedread-netbrah
 ```
 
-`agy plugin list` should then show `speedread-netbrah` enabled with 1 skill (`speedread`), 1 rule (`rules/AGENTS.md`), 1 MCP server (`speedread`, namespaced at runtime as `speedread-netbrah_speedread` with all 4 tools eager), and 1 `PreToolUse` hook (`speedread-read-guard`, disabled when `SPEEDREAD_HOOK_DISABLE=1`). For workspace-only installation, copy `plugins/speedread-netbrah` into `.agents/plugins/speedread-netbrah/`.
+`agy plugin list` should then show `speedread-netbrah` enabled with 1 skill (`speedread`), 1 rule (`rules/speedread.md`), 1 MCP server (`speedread`, namespaced at runtime as `speedread-netbrah_speedread` with all 4 tools eager), and 1 `PreToolUse` hook (`speedread-read-guard`, disabled when `SPEEDREAD_HOOK_DISABLE=1`). For workspace-only installation, copy `plugins/speedread-netbrah` into `.agents/plugins/speedread-netbrah/`.
 
 ### Grok Build
 

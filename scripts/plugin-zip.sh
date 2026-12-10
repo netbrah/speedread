@@ -17,8 +17,12 @@ if os.path.exists(out):
     os.remove(out)
 paths = []
 for d, dirs, files in os.walk(src):
-    dirs.sort()
-    paths += [os.path.join(d, f) for f in sorted(files)]
+    dirs[:] = sorted(x for x in dirs if x != "__pycache__")
+    paths += [
+        os.path.join(d, f)
+        for f in sorted(files)
+        if f != ".DS_Store" and not f.endswith((".pyc", ".pyo"))
+    ]
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
     for p in paths:
         # Fixed timestamp and explicit modes: the same tree gives the same zip, and the
