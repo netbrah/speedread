@@ -987,3 +987,203 @@ fn description_file_ignores_context_and_keeps_read() {
     assert!(!desc.contains_key("context"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn read_accepts_path_alongside_targets() {
+    let dir = std::env::temp_dir().join(format!("speedread-read-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("project/src")).unwrap();
+    std::fs::create_dir_all(dir.join("decoy/src")).unwrap();
+    std::fs::create_dir_all(dir.join("outside")).unwrap();
+    std::fs::write(
+        dir.join("project/src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("project/src/extra.rs"),
+        "pub const EXTRA: u32 = 9;\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("decoy/src/lib.rs"), "pub fn decoy() {}\n").unwrap();
+    std::fs::write(dir.join("outside/secret.rs"), "pub fn secret() {}\n").unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let project = dir.join("project");
+    let decoy = dir.join("decoy");
+    let outside = dir.join("outside");
+    let init_params = json!({"protocolVersion": "2025-06-18", "capabilities": {},
+                             "clientInfo": {"name": "test", "version": "0"}});
+
+    let open = |args: &[&str], cwd: Option<&std::path::Path>| {
+        let mut c = Client::spawn(args, cwd);
+        c.rpc("initialize", init_params.clone());
+        c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        c
+    };
+
+    let mut c = open(&["--root", project.to_str().unwrap(), "mcp"], None);
+
+    let out = c.call("read", json!({"targets": ["src/lib.rs#add"], "path": "."}));
+    assert!(out.contains("pub fn add(a: i32, b: i32) -> i32"), "{out}");
+    assert!(!out.contains("extra.rs"), "must not map `.`: {out}");
+
+    let out = c.call("read", json!({"targets": ["lib.rs#add"], "path": "src"}));
+    assert!(out.contains("pub fn add(a: i32, b: i32) -> i32"), "{out}");
+
+    let out = c.call(
+        "read",
+        json!({"target": "src/lib.rs", "path": "src/lib.rs"}),
+    );
+    assert_eq!(out.matches("==> src/lib.rs ").count(), 1, "{out}");
+
+    let out = c.call(
+        "read",
+        json!({"targets": ["src/lib.rs"], "path": "src/extra.rs"}),
+    );
+    assert!(out.contains("pub fn add") && out.contains("EXTRA"), "{out}");
+
+    let out = c.call("read", json!({"path": ["src/lib.rs", "src/extra.rs"]}));
+    assert!(out.contains("pub fn add") && out.contains("EXTRA"), "{out}");
+
+    let missing = c.rpc("tools/call", json!({"name": "read", "arguments": {}}));
+    assert!(
+        missing.get("error").is_some() || missing["result"]["isError"] == json!(true),
+        "empty read call must be rejected: {missing}"
+    );
+    drop(c);
+
+    let mut c = open(&["mcp", "--unrestricted", "--no-cwd-root"], Some(&decoy));
+
+    let out = c.call(
+        "read",
+        json!({"targets": ["src/lib.rs#add"], "path": project.to_str().unwrap()}),
+    );
+    assert!(out.contains("pub fn add(a: i32, b: i32) -> i32"), "{out}");
+    assert!(!out.contains("decoy"), "{out}");
+
+    let out = c.call("read", json!({"targets": ["src/lib.rs"], "path": "."}));
+    assert!(out.contains("no base directory"), "{out}");
+    assert!(!out.contains("decoy"), "{out}");
+
+    let abs_target = format!("{}#add", project.join("src/lib.rs").display());
+    let out = c.call("read", json!({"targets": [abs_target], "path": "."}));
+    assert!(out.contains("pub fn add(a: i32, b: i32) -> i32"), "{out}");
+    drop(c);
+
+    let mut c = open(
+        &["--restricted", "--root", project.to_str().unwrap(), "mcp"],
+        None,
+    );
+    let out = c.call(
+        "read",
+        json!({"targets": ["secret.rs"], "path": outside.to_str().unwrap()}),
+    );
+    assert!(out.contains("outside the workspace"), "{out}");
+    assert!(!out.contains("pub fn secret"), "{out}");
+
+    let out = c.call(
+        "read",
+        json!({"targets": ["src/lib.rs"], "path": outside.join("secret.rs").to_str().unwrap()}),
+    );
+    assert!(out.contains("outside the workspace"), "{out}");
+    assert!(!out.contains("pub fn secret"), "{out}");
+    drop(c);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tools_list_schemas_omit_dialect_and_adapt_to_rootless_server() {
+    let dir = std::env::temp_dir().join(format!("speedread-schemas-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let init_params = json!({"protocolVersion": "2025-06-18", "capabilities": {},
+                             "clientInfo": {"name": "test", "version": "0"}});
+
+    let list = |args: &[&str], cwd: Option<&std::path::Path>| -> Vec<Value> {
+        let mut c = Client::spawn(args, cwd);
+        c.rpc("initialize", init_params.clone());
+        c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        let listed = c.rpc("tools/list", json!({}));
+        listed["result"]["tools"].as_array().unwrap().clone()
+    };
+
+    let rooted = list(&["--root", dir.to_str().unwrap(), "mcp"], None);
+    for t in &rooted {
+        let s = &t["inputSchema"];
+        assert!(s.get("$schema").is_none(), "{}: {s}", t["name"]);
+        let base_desc = s["properties"]["base_dir"]["description"].as_str().unwrap();
+        assert!(
+            base_desc.contains("workspace root"),
+            "{}: {base_desc}",
+            t["name"]
+        );
+    }
+    let rooted_map = rooted.iter().find(|t| t["name"] == "map").unwrap();
+    assert!(
+        rooted_map["inputSchema"]["properties"]["path"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("workspace root")
+    );
+
+    for (label, args, cwd) in [
+        (
+            "--no-cwd-root",
+            vec!["mcp", "--unrestricted", "--no-cwd-root"],
+            Some(dir.as_path()),
+        ),
+        ("cwd /", vec!["mcp"], Some(std::path::Path::new("/"))),
+    ] {
+        let tools = list(&args, cwd);
+        for t in &tools {
+            let s = &t["inputSchema"];
+            assert!(s.get("$schema").is_none(), "{label} {}: {s}", t["name"]);
+            let serialized = s.to_string();
+            assert!(
+                !serialized.contains("workspace root"),
+                "{label} {} still advertises workspace root: {serialized}",
+                t["name"]
+            );
+            let base_desc = s["properties"]["base_dir"]["description"].as_str().unwrap();
+            assert!(
+                base_desc.contains("required"),
+                "{label} {} base_dir: {base_desc}",
+                t["name"]
+            );
+        }
+        let map = tools.iter().find(|t| t["name"] == "map").unwrap();
+        let map_path = map["inputSchema"]["properties"]["path"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            map_path.contains("base_dir"),
+            "{label} map.path: {map_path}"
+        );
+
+        let search = tools.iter().find(|t| t["name"] == "search").unwrap();
+        let search_paths = search["inputSchema"]["properties"]["paths"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            search_paths.contains("base_dir"),
+            "{label} search.paths: {search_paths}"
+        );
+    }
+
+    let with_base = list(
+        &["--no-cwd-root", "--base-dir", dir.to_str().unwrap(), "mcp"],
+        None,
+    );
+    let with_base_map = with_base.iter().find(|t| t["name"] == "map").unwrap();
+    assert!(with_base_map["inputSchema"].get("$schema").is_none());
+    assert!(
+        with_base_map["inputSchema"]["properties"]["path"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("workspace root")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

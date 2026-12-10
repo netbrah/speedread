@@ -44,26 +44,14 @@ const TRACE_DESC: &str = "Follow code relationships instead of searching and ope
 - impls: subclasses / trait, protocol and interface implementations (Go: structural); a method target lists each override
 Syntactic (tree-sitter), no type inference: same-named definitions are told apart by receiver, class and package; `?` marks unresolved receivers.";
 
-fn one_or_many<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum V {
-        One(String),
-        Many(Vec<String>),
+fn split_one_or_many(s: String) -> Vec<String> {
+    if s.trim_start().starts_with('[')
+        && let Ok(v) = serde_json::from_str::<Vec<String>>(&s)
+    {
+        v
+    } else {
+        vec![s]
     }
-    Ok(match V::deserialize(d)? {
-        V::One(s) => {
-            // Tolerate a JSON-encoded array passed as a string.
-            if s.trim_start().starts_with('[')
-                && let Ok(v) = serde_json::from_str::<Vec<String>>(&s)
-            {
-                v
-            } else {
-                vec![s]
-            }
-        }
-        V::Many(v) => v,
-    })
 }
 
 fn opt_one_or_many<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
@@ -76,7 +64,7 @@ fn opt_one_or_many<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>
     }
     Ok(match Option::<V>::deserialize(d)? {
         Some(V::One(s)) if s.is_empty() => None,
-        Some(V::One(s)) => Some(vec![s]),
+        Some(V::One(s)) => Some(split_one_or_many(s)),
         Some(V::Many(v)) => Some(v),
         Some(V::Null(())) | None => None,
     })
@@ -114,26 +102,61 @@ fn lenient_bool<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Erro
     })
 }
 
-#[derive(Debug, Deserialize)]
-pub struct ReadArgs {
+#[derive(Deserialize)]
+struct RawReadArgs {
     #[serde(
-        deserialize_with = "one_or_many",
+        default,
+        deserialize_with = "opt_one_or_many",
         alias = "paths",
-        alias = "path",
         alias = "files",
         alias = "target"
     )]
-    pub targets: Vec<String>,
+    targets: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "opt_one_or_many")]
+    path: Option<Vec<String>>,
     #[serde(default)]
-    pub mode: Option<Mode>,
+    mode: Option<Mode>,
     #[serde(default, deserialize_with = "lenient_usize")]
-    pub budget: Option<usize>,
+    budget: Option<usize>,
     #[serde(default, deserialize_with = "lenient_bool")]
+    line_numbers: Option<bool>,
+    #[serde(default, alias = "cwd")]
+    base_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "RawReadArgs")]
+pub struct ReadArgs {
+    pub targets: Vec<String>,
+    pub path: Option<Vec<String>>,
+    pub mode: Option<Mode>,
+    pub budget: Option<usize>,
     pub line_numbers: Option<bool>,
     /// Absolute directory that relative paths and the default scope resolve
     /// against for this call.
-    #[serde(default, alias = "cwd")]
     pub base_dir: Option<String>,
+}
+
+impl TryFrom<RawReadArgs> for ReadArgs {
+    type Error = &'static str;
+
+    fn try_from(raw: RawReadArgs) -> Result<Self, Self::Error> {
+        let (targets, path) = match (raw.targets, raw.path) {
+            (Some(t), p) if !t.is_empty() => (t, p.filter(|v| !v.is_empty())),
+            (Some(_), Some(p)) if !p.is_empty() => (p, None),
+            (Some(t), _) => (t, None),
+            (None, Some(p)) => (p, None),
+            (None, None) => return Err("missing field `targets`"),
+        };
+        Ok(ReadArgs {
+            targets,
+            path,
+            mode: raw.mode,
+            budget: raw.budget,
+            line_numbers: raw.line_numbers,
+            base_dir: raw.base_dir,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -225,6 +248,13 @@ pub struct TraceArgs {
     pub base_dir: Option<String>,
 }
 
+const BASE_DIR_DESC: &str = "Absolute base dir (default: workspace root).";
+const ROOTLESS_BASE_DIR_DESC: &str =
+    "Absolute base dir (required for relative paths or omitted scope).";
+const ROOTLESS_MAP_PATH_DESC: &str =
+    "Absolute dir (required unless base_dir is set); a file returns its outline.";
+const ROOTLESS_SEARCH_PATHS_DESC: &str = "Absolute files/dirs (required unless base_dir is set).";
+
 impl JsonSchema for TraceArgs {
     fn schema_name() -> Cow<'static, str> {
         "TraceArgs".into()
@@ -236,8 +266,8 @@ impl JsonSchema for TraceArgs {
                 "target": {"type": "string", "description": "`#Name`, `Type.method`, `path#Name` or `path:LINE`."},
                 "direction": {"type": "string", "enum": ["callers", "callees", "refs", "impls"], "description": "Default callers."},
                 "depth": {"type": "integer", "description": "Levels to follow, 1-3 (default 1)."},
-                "budget": {"type": "integer", "description": "Max response tokens (default 4000)."},
-                "base_dir": {"type": "string", "description": "Absolute directory that relative paths and the default scope resolve against (default: workspace root)."}
+                "budget": {"type": "integer", "description": "Max tokens (default 4000)."},
+                "base_dir": {"type": "string", "description": BASE_DIR_DESC}
             },
             "required": ["target"]
         })
@@ -254,9 +284,9 @@ impl JsonSchema for ReadArgs {
             "properties": {
                 "targets": {"type": "array", "items": {"type": "string"}, "description": "Everything to read, in one call (syntax above)."},
                 "mode": {"type": "string", "enum": ["auto", "full", "skeleton", "outline"], "description": "auto (default): full if it fits, else skeleton, else outline. full: never collapse (paginates). skeleton|outline: structure only."},
-                "budget": {"type": "integer", "description": "Max response tokens (default 8000)."},
+                "budget": {"type": "integer", "description": "Max tokens (default 8000)."},
                 "line_numbers": {"type": "boolean", "description": "Default true."},
-                "base_dir": {"type": "string", "description": "Absolute directory that relative paths and the default scope resolve against (default: workspace root)."}
+                "base_dir": {"type": "string", "description": BASE_DIR_DESC}
             },
             "required": ["targets"]
         })
@@ -279,10 +309,10 @@ impl JsonSchema for SearchArgs {
                 "case": {"type": "string", "enum": ["smart", "sensitive", "insensitive"], "description": "smart (default): insensitive unless the pattern has uppercase."},
                 "context": {"type": "integer", "description": "Context lines per hit (default 0)."},
                 "output": {"type": "string", "enum": ["matches", "symbols", "files", "scopes", "auto"], "description": "matches (default) | symbols: full source of each enclosing symbol | auto: symbols when a few enclosing symbols fit the budget, else matches | files: paths + counts | scopes: matches plus the enclosing loop/condition/branch header lines."},
-                "budget": {"type": "integer", "description": "Max response tokens (default 8000)."},
+                "budget": {"type": "integer", "description": "Max tokens (default 8000)."},
                 "ast": {"type": "boolean", "description": "Pattern is code matched against syntax, not text: `$X` is any one node, `$$$ARGS` any number, e.g. `$X.unwrap()` or `router.$METHOD($$$ARGS)`. Skips comments and strings."},
                 "lang": {"type": "string", "description": "Language of an ast pattern, e.g. rust, ts (default: every language in scope that parses it)."},
-                "base_dir": {"type": "string", "description": "Absolute directory that relative paths and the default scope resolve against (default: workspace root)."}
+                "base_dir": {"type": "string", "description": BASE_DIR_DESC}
             },
             "required": ["pattern"]
         })
@@ -301,11 +331,100 @@ impl JsonSchema for MapArgs {
                 "symbols": {"type": "boolean", "description": "Add each file's top-level definitions."},
                 "depth": {"type": "integer", "description": "Max depth to expand (default: as far as the budget allows)."},
                 "globs": {"type": "array", "items": {"type": "string"}, "description": "Include/exclude globs, e.g. [\"*.swift\"]."},
-                "budget": {"type": "integer", "description": "Max response tokens (default 3000)."},
-                "base_dir": {"type": "string", "description": "Absolute directory that relative paths and the default scope resolve against (default: workspace root)."}
+                "budget": {"type": "integer", "description": "Max tokens (default 3000)."},
+                "base_dir": {"type": "string", "description": BASE_DIR_DESC}
             }
         })
     }
+}
+
+fn set_prop_desc(schema: &mut rmcp::model::JsonObject, prop: &str, desc: &str) {
+    if let Some(obj) = schema
+        .get_mut("properties")
+        .and_then(|v| v.as_object_mut())
+        .and_then(|p| p.get_mut(prop))
+        .and_then(|v| v.as_object_mut())
+    {
+        obj.insert(
+            "description".to_string(),
+            serde_json::Value::String(desc.to_string()),
+        );
+    }
+}
+
+fn configure_schemas(router: &mut ToolRouter<Server>, rootless: bool) {
+    for (name, route) in router.map.iter_mut() {
+        let schema = Arc::make_mut(&mut route.attr.input_schema);
+        schema.remove("$schema");
+        if rootless {
+            set_prop_desc(schema, "base_dir", ROOTLESS_BASE_DIR_DESC);
+            match name.as_ref() {
+                "map" => set_prop_desc(schema, "path", ROOTLESS_MAP_PATH_DESC),
+                "search" => set_prop_desc(schema, "paths", ROOTLESS_SEARCH_PATHS_DESC),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn is_cur_dir(clean: &str) -> bool {
+    !clean.is_empty()
+        && std::path::Path::new(clean)
+            .components()
+            .all(|c| c == std::path::Component::CurDir)
+}
+
+fn resolve_read(engine: &Engine, args: ReadArgs) -> Result<(Engine, Vec<String>), String> {
+    let mut targets = args.targets;
+    let base_dir = args.base_dir.filter(|s| !s.trim().is_empty());
+    let Some(extra) = args.path.filter(|v| !v.is_empty()) else {
+        return Ok((engine.scoped(base_dir.as_deref())?, targets));
+    };
+
+    if extra.len() == 1 {
+        let raw = extra[0].trim();
+        let clean = crate::workspace::Workspace::clean(raw);
+        if clean.is_empty() {
+            return Ok((engine.scoped(base_dir.as_deref())?, targets));
+        }
+        if base_dir.is_none() {
+            match engine.ws.resolve(raw) {
+                Ok(canon) if canon.is_dir() => {
+                    let scoped = if engine.ws.base().as_ref() == Some(&canon) {
+                        engine.scoped(None)?
+                    } else {
+                        engine.scoped(Some(&canon.to_string_lossy()))?
+                    };
+                    return Ok((scoped, targets));
+                }
+                Err(crate::workspace::PathError::Outside(canon)) if canon.is_dir() => {
+                    return Err(format!(
+                        "base_dir is outside the workspace: {} ({})",
+                        canon.display(),
+                        crate::workspace::FENCE_HINT
+                    ));
+                }
+                Err(crate::workspace::PathError::NoBase(msg)) if is_cur_dir(&clean) => {
+                    if targets.iter().any(|t| engine.ws.needs_base(t)) {
+                        return Err(msg);
+                    }
+                    return Ok((engine.scoped(None)?, targets));
+                }
+                _ => {}
+            }
+        } else {
+            let scoped = engine.scoped(base_dir.as_deref())?;
+            if scoped.ws.resolve(raw).ok().as_ref() == scoped.ws.base().as_ref() {
+                return Ok((scoped, targets));
+            }
+            targets.extend(extra);
+            return Ok((scoped, targets));
+        }
+    }
+
+    let scoped = engine.scoped(base_dir.as_deref())?;
+    targets.extend(extra);
+    Ok((scoped, targets))
 }
 
 /// Client workspace roots (MCP `roots/list`) are fetched once, lazily, before
@@ -381,10 +500,12 @@ where
 #[tool_router]
 impl Server {
     pub fn new(engine: Arc<Engine>) -> Self {
+        let mut tool_router = Self::tool_router();
+        configure_schemas(&mut tool_router, engine.ws.base().is_none());
         Server {
             engine,
             roots: Arc::new(RootsState::default()),
-            tool_router: Self::tool_router(),
+            tool_router,
             instructions_override: None,
         }
     }
@@ -469,15 +590,18 @@ impl Server {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_roots(&ctx.peer).await;
-        let engine = match self.engine.scoped(args.base_dir.as_deref()) {
-            Ok(e) => e,
+        let mode = args.mode.unwrap_or_default();
+        let budget = args.budget;
+        let numbers = args.line_numbers.unwrap_or(true);
+        let (engine, targets) = match resolve_read(&self.engine, args) {
+            Ok(v) => v,
             Err(msg) => return Ok(text_result(format!("{msg}\n"))),
         };
         let req = ReadRequest {
-            targets: args.targets,
-            mode: args.mode.unwrap_or_default(),
-            budget: args.budget,
-            numbers: args.line_numbers.unwrap_or(true),
+            targets,
+            mode,
+            budget,
+            numbers,
         };
         let limits = engine.limits.clone();
         blocking(ctx, limits, move || crate::read::read(&engine, &req)).await
@@ -639,4 +763,191 @@ pub async fn serve(engine: Arc<Engine>) -> anyhow::Result<()> {
         crate::descriptions::write_rss_log(&path);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::engine::{Config, Engine};
+    use crate::workspace::Workspace;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("speedread-srv-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn read_args_deserialization_handles_path_aliases_and_collisions() {
+        let a: ReadArgs = serde_json::from_value(json!({"targets": ["a.rs", "b.rs"]})).unwrap();
+        assert_eq!(a.targets, vec!["a.rs", "b.rs"]);
+        assert!(a.path.is_none());
+
+        let a: ReadArgs =
+            serde_json::from_value(json!({"targets": "[\"a.rs\", \"b.rs\"]"})).unwrap();
+        assert_eq!(a.targets, vec!["a.rs", "b.rs"]);
+
+        let a: ReadArgs = serde_json::from_value(json!({"path": "src/lib.rs:1-5"})).unwrap();
+        assert_eq!(a.targets, vec!["src/lib.rs:1-5"]);
+        assert!(a.path.is_none());
+
+        let a: ReadArgs = serde_json::from_value(json!({"path": ["a.rs", "b.rs"]})).unwrap();
+        assert_eq!(a.targets, vec!["a.rs", "b.rs"]);
+        assert!(a.path.is_none());
+
+        let a: ReadArgs =
+            serde_json::from_value(json!({"targets": ["src/app.py#_default"], "path": "."}))
+                .unwrap();
+        assert_eq!(a.targets, vec!["src/app.py#_default"]);
+        assert_eq!(a.path, Some(vec![".".to_string()]));
+
+        let a: ReadArgs =
+            serde_json::from_value(json!({"target": "data/notes.json", "path": "data/notes.json"}))
+                .unwrap();
+        assert_eq!(a.targets, vec!["data/notes.json"]);
+        assert_eq!(a.path, Some(vec!["data/notes.json".to_string()]));
+
+        let a: ReadArgs = serde_json::from_value(json!({"targets": [], "path": "a.rs"})).unwrap();
+        assert_eq!(a.targets, vec!["a.rs"]);
+        assert!(a.path.is_none());
+
+        let err = serde_json::from_value::<ReadArgs>(json!({})).unwrap_err();
+        assert!(err.to_string().contains("targets"), "{err}");
+        let err =
+            serde_json::from_value::<ReadArgs>(json!({"targets": null, "path": null})).unwrap_err();
+        assert!(err.to_string().contains("targets"), "{err}");
+    }
+
+    #[test]
+    fn resolve_read_handles_directory_base_file_merge_rootless_and_restricted() {
+        let d = tmp("resolve");
+        std::fs::create_dir_all(d.join("proj/src")).unwrap();
+        std::fs::create_dir_all(d.join("outside")).unwrap();
+        std::fs::write(d.join("proj/src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(d.join("proj/src/b.rs"), "fn b() {}\n").unwrap();
+        std::fs::write(d.join("outside/secret.rs"), "fn s() {}\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(d.join("outside"), d.join("proj/escape")).unwrap();
+        let proj = d.join("proj");
+        let outside = d.join("outside");
+
+        let rooted = Engine::new(
+            Workspace::with_options(vec![proj.clone()], true, false, true).unwrap(),
+            Config::default(),
+        );
+        let args: ReadArgs =
+            serde_json::from_value(json!({"targets": ["src/a.rs"], "path": "."})).unwrap();
+        let (eng, targets) = resolve_read(&rooted, args).unwrap();
+        assert_eq!(eng.ws.base(), Some(proj.clone()));
+        assert_eq!(targets, vec!["src/a.rs"]);
+
+        let args: ReadArgs =
+            serde_json::from_value(json!({"targets": ["a.rs"], "path": "src"})).unwrap();
+        let (eng, targets) = resolve_read(&rooted, args).unwrap();
+        assert_eq!(eng.ws.base(), Some(proj.join("src")));
+        assert_eq!(targets, vec!["a.rs"]);
+
+        let args: ReadArgs =
+            serde_json::from_value(json!({"targets": ["src/a.rs"], "path": "src/b.rs"})).unwrap();
+        let (eng, targets) = resolve_read(&rooted, args).unwrap();
+        assert_eq!(eng.ws.base(), Some(proj.clone()));
+        assert_eq!(targets, vec!["src/a.rs", "src/b.rs"]);
+
+        let args: ReadArgs = serde_json::from_value(json!({
+            "targets": ["a.rs"],
+            "path": ".",
+            "base_dir": proj.join("src").to_str().unwrap()
+        }))
+        .unwrap();
+        let (eng, targets) = resolve_read(&rooted, args).unwrap();
+        assert_eq!(eng.ws.base(), Some(proj.join("src")));
+        assert_eq!(targets, vec!["a.rs"]);
+
+        let rootless = Engine::new(
+            Workspace::with_options(Vec::new(), true, false, false).unwrap(),
+            Config::default(),
+        );
+        let args: ReadArgs = serde_json::from_value(json!({
+            "targets": ["src/a.rs"],
+            "path": proj.to_str().unwrap()
+        }))
+        .unwrap();
+        let (eng, targets) = resolve_read(&rootless, args).unwrap();
+        assert_eq!(eng.ws.base(), Some(proj.clone()));
+        assert_eq!(targets, vec!["src/a.rs"]);
+
+        let args: ReadArgs =
+            serde_json::from_value(json!({"targets": ["src/a.rs"], "path": "."})).unwrap();
+        let err = resolve_read(&rootless, args).err().unwrap();
+        assert!(err.contains("no base directory"), "{err}");
+
+        let abs_a = proj.join("src/a.rs").to_string_lossy().into_owned();
+        let args: ReadArgs =
+            serde_json::from_value(json!({"targets": [&abs_a], "path": "."})).unwrap();
+        let (eng, targets) = resolve_read(&rootless, args).unwrap();
+        assert!(eng.ws.base().is_none());
+        assert_eq!(targets, vec![abs_a]);
+
+        let restricted = Engine::new(
+            Workspace::with_options(vec![proj.clone()], false, false, true).unwrap(),
+            Config::default(),
+        );
+        for bad in [outside.to_str().unwrap(), "../outside", "escape"] {
+            let args: ReadArgs =
+                serde_json::from_value(json!({"targets": ["secret.rs"], "path": bad})).unwrap();
+            let err = resolve_read(&restricted, args).err().unwrap();
+            assert!(
+                err.contains("outside the workspace") && err.contains(crate::workspace::FENCE_HINT),
+                "{bad}: {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn server_schemas_omit_dialect_and_match_rootless_state() {
+        let d = tmp("schemas");
+        let rooted_ws = Workspace::with_options(vec![d.clone()], true, false, true).unwrap();
+        let rooted = Server::new(Arc::new(Engine::new(rooted_ws, Config::default())));
+        for tool in rooted.tool_router.list_all() {
+            assert!(
+                !tool.input_schema.contains_key("$schema"),
+                "{} still has $schema",
+                tool.name
+            );
+            let base_desc = tool.input_schema["properties"]["base_dir"]["description"]
+                .as_str()
+                .unwrap();
+            assert_eq!(base_desc, BASE_DIR_DESC, "{}", tool.name);
+        }
+
+        let rootless_ws = Workspace::with_options(Vec::new(), true, false, false).unwrap();
+        let rootless = Server::new(Arc::new(Engine::new(rootless_ws, Config::default())));
+        for tool in rootless.tool_router.list_all() {
+            assert!(
+                !tool.input_schema.contains_key("$schema"),
+                "{} still has $schema",
+                tool.name
+            );
+            let schema_json = serde_json::to_string(&tool.input_schema).unwrap();
+            assert!(
+                !schema_json.contains("workspace root"),
+                "rootless {} still claims workspace root: {schema_json}",
+                tool.name
+            );
+            let base_desc = tool.input_schema["properties"]["base_dir"]["description"]
+                .as_str()
+                .unwrap();
+            assert_eq!(base_desc, ROOTLESS_BASE_DIR_DESC, "{}", tool.name);
+        }
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
