@@ -82,6 +82,8 @@ class TestAntigravityConfigFiles(unittest.TestCase):
         self.assertIn('output="matches"', body)
         self.assertIn('output="auto"', body)
         self.assertIn('output="symbols"', body)
+        self.assertIn("code_only=true", body)
+        self.assertIn("links:", body)
         self.assertIn("base_dir", body)
         self.assertNotIn("call_mcp_tool", body)
         self.assertNotIn("small files", body.lower())

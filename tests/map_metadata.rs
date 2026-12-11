@@ -647,3 +647,70 @@ fn package_json_edge_cases_and_poetry_fallback_and_symlink_boundary() {
         );
     }
 }
+
+#[test]
+fn dot_directories_stay_collapsed_and_sort_after_source_unless_explicitly_targeted() {
+    let fx = Fx::new("dot-dirs-order");
+    fx.write(".agents/plugins/demo/plugin.json", "{}\n");
+    fx.write(".agents/plugins/demo/rules/rule.md", "# rule\n");
+    fx.write(".github/workflows/ci.yml", "name: CI\n");
+    fx.write("src/lib.rs", "pub fn alpha() {}\n");
+    fx.write("docs/guide.md", "# guide\n");
+
+    let out = fx.map_with(false, None, Some(4000));
+    let src_pos = out.find("src/").expect("src/ missing");
+    let docs_pos = out.find("docs/").expect("docs/ missing");
+    let agents_pos = out.find(".agents/").expect(".agents/ missing");
+    let github_pos = out.find(".github/").expect(".github/ missing");
+    assert!(
+        docs_pos < src_pos && src_pos < agents_pos && agents_pos < github_pos,
+        "regular dirs must render ahead of dot-dirs:\n{out}"
+    );
+    assert!(
+        out.contains("lib.rs") && !out.contains("plugin.json") && !out.contains("ci.yml"),
+        "dot-dirs should stay collapsed by default while src/ expands:\n{out}"
+    );
+
+    let explicit_depth = fx.map_with(false, Some(4), Some(4000));
+    assert!(
+        explicit_depth.contains("ci.yml"),
+        "explicit depth should expand dot-dirs:\n{explicit_depth}"
+    );
+
+    let explicit_glob = fx.map_globs(vec![".github/**"], false);
+    assert!(
+        explicit_glob.contains("ci.yml"),
+        "explicit glob should expand matching dot-dirs:\n{explicit_glob}"
+    );
+
+    let ws = Workspace::new(vec![fx.dir.clone()], false, false).unwrap();
+    let engine = Engine::new(ws, Config::default());
+    let targeted = map(
+        &engine,
+        &MapRequest {
+            path: Some(fx.dir.join(".agents").to_string_lossy().into_owned()),
+            depth: None,
+            budget: Some(4000),
+            symbols: false,
+            globs: Vec::new(),
+        },
+    );
+    assert!(
+        targeted.contains("plugin.json"),
+        "mapping directly into a dot-dir must expand it:\n{targeted}"
+    );
+
+    let chain_fx = Fx::new("dot-chain-and-neg-glob");
+    chain_fx.write("templates/.github/workflows/ci.yml", "name: CI\n");
+    chain_fx.write("src/main.rs", "fn main() {}\n");
+    let chain_out = chain_fx.map_with(false, None, Some(4000));
+    assert!(
+        chain_out.contains("main.rs") && !chain_out.contains("ci.yml"),
+        "non-dot chain entering a dot-dir should stay collapsed:\n{chain_out}"
+    );
+    let neg_glob_out = chain_fx.map_globs(vec!["!*.lock"], false);
+    assert!(
+        neg_glob_out.contains("main.rs") && !neg_glob_out.contains("ci.yml"),
+        "exclude-only glob must not auto-expand dot-dirs:\n{neg_glob_out}"
+    );
+}
