@@ -46,7 +46,7 @@
       "category": "control: large file (TypeScript)",
       "prompt": "In packages/zod/src/v3/types.ts, which ZodStringCheck kind values are used for IP-address validation, and on which lines of that file are those kinds declared in the ZodStringCheck union type? Answer in one line.",
       "graders": [
-        "\\bip\\b",
+        "(?-i:\\bip\\b)(?!-address)",
         "\\bcidr\\b",
         "(?<!\\d)583(?!\\d)",
         "(?<!\\d)584(?!\\d)"
@@ -78,6 +78,10 @@
         "(?<!\\d)109(?!\\d)",
         "(?<!\\d)115(?!\\d)"
       ],
+      "forbidden": [
+        "(?<!other than )(?<!excluding )(?<!except )(?<!besides )\\bcontext\\.go\\b",
+        "_test\\.go\\b"
+      ],
       "reference": "auth.go:60, auth.go:109, recovery.go:115."
     },
     {
@@ -91,6 +95,9 @@
         "(?<!\\d)1105(?!\\d)",
         "src/flask/helpers\\.py|helpers\\.py",
         "(?<!\\d)200(?!\\d)"
+      ],
+      "forbidden": [
+        "(?<![A-Za-z0-9_./-])(?!(?:\\./)?(?:src/flask/)?(?:app|helpers)\\.py\\b)[A-Za-z0-9_./-]+\\.py\\b"
       ],
       "reference": "src/flask/app.py:1105 and src/flask/helpers.py:200."
     },
@@ -107,6 +114,9 @@
         "crates/grep/src/lib\\.rs",
         "(?<!\\d)196(?!\\d)"
       ],
+      "forbidden": [
+        "(?<![A-Za-z0-9_./-])(?!(?:\\./)?(?:crates/core/flags/doc/version|crates/core/flags/hiargs|crates/core/search|crates/grep/src/lib|version|hiargs|search|lib)\\.rs\\b)[A-Za-z0-9_./-]+\\.rs\\b"
+      ],
       "reference": "crates/core/flags/doc/version.rs, crates/core/flags/hiargs.rs, crates/core/search.rs, crates/grep/src/lib.rs; PatternMatcher::PCRE2 is on line 196."
     },
     {
@@ -121,6 +131,9 @@
         "binding/msgpack\\.go",
         "render/msgpack\\.go",
         "sonic\\s*&&\\s*\\(linux\\s*\\|\\|\\s*windows\\s*\\|\\|\\s*darwin\\)"
+      ],
+      "forbidden": [
+        "(?<![A-Za-z0-9_./-])(?!(?:\\./)?(?:binding/binding|binding/binding_nomsgpack|binding/msgpack|render/msgpack|codec/json/sonic|binding|binding_nomsgpack|msgpack|sonic)\\.go\\b)[A-Za-z0-9_./-]+\\.go\\b"
       ],
       "reference": "binding/binding.go, binding/binding_nomsgpack.go, binding/msgpack.go, render/msgpack.go; codec/json/sonic.go uses sonic && (linux || windows || darwin)."
     },
@@ -146,11 +159,11 @@
       "category": "search: prod vs #[cfg(test)]",
       "prompt": "In src/search.rs, distinguish all code occurrences of choose_auto: give the line number of the pub fn choose_auto declaration, the single non-test production line that calls choose_auto, and the fn declaration line of the first unit test function inside #[cfg(test)] mod tests that calls choose_auto. Answer in one line.",
       "graders": [
-        "(?<!\\d)127(?!\\d)",
-        "(?<!\\d)1096(?!\\d)",
-        "(?<!\\d)1548(?!\\d)"
+        "(?<!\\d)128(?!\\d)",
+        "(?<!\\d)2065(?!\\d)",
+        "(?<!\\d)2634(?!\\d)"
       ],
-      "reference": "Declaration on line 127; production call on line 1096; first #[cfg(test)] unit test fn on line 1548."
+      "reference": "Declaration on line 128; production call on line 2065; first #[cfg(test)] unit test fn on line 2634."
     },
     {
       "id": "p3-ripgrep-workspace-crates",
@@ -189,7 +202,7 @@
         "app\\.py",
         "blueprints\\.py",
         "scaffold\\.py",
-        "\\bScaffold\\b"
+        "(?-i:\\bScaffold\\b)"
       ],
       "reference": "flask.cli:main; src/flask/sansio/ has app.py, blueprints.py, scaffold.py; main class Scaffold."
     },
@@ -259,9 +272,12 @@
         "ap-northeast-1",
         "double_charge_guard",
         "evt-1189",
-        "\\berror\\b",
+        "(?<!no )(?<!not )(?<!non-)\\berror\\b",
         "eu-central-1",
         "settlement_timeout"
+      ],
+      "forbidden": [
+        "\\b(?:no|not(?:\\s+an?)?)\\s+error\\b"
       ],
       "reference": "evt-0614 (critical, ap-northeast-1, double_charge_guard) and evt-1189 (error, eu-central-1, settlement_timeout).",
       "fixtures": {
@@ -303,11 +319,11 @@
       "prompt": "In crates/core/flags/defs.rs, give the struct declaration line numbers and short flag characters (from name_short) for struct FixedStrings, struct MaxDepth, and struct Multiline. Answer in one line.",
       "graders": [
         "(?<!\\d)2362(?!\\d)",
-        "(?:-F|b'F'|'F'|\\bF\\b)",
+        "(?-i:(?:-F|b'F'|'F'|`F`|\"F\"|\\bF\\b))",
         "(?<!\\d)4313(?!\\d)",
-        "(?:-d|b'd'|'d'|\\bd\\b)",
+        "(?-i:(?:-d|b'd'|'d'|`d`|\"d\"|\\bd\\b))",
         "(?<!\\d)4501(?!\\d)",
-        "(?:-U|b'U'|'U'|\\bU\\b)"
+        "(?-i:(?:-U|b'U'|'U'|`U`|\"U\"|\\bU\\b))"
       ],
       "reference": "FixedStrings: line 2362 (-F), MaxDepth: line 4313 (-d), Multiline: line 4501 (-U)."
     },
@@ -362,7 +378,7 @@
       "graders": [
         "0\\.2\\.0-netbrah\\.2",
         "--cwd",
-        "\\.git"
+        "\\.git\\b"
       ],
       "reference": "Spec 07 shipped in 0.2.0-netbrah.2; --cwd is the alias for --base-dir; rule 3 is the nearest ancestor holding .git (directory or file)."
     },
@@ -373,10 +389,10 @@
       "category": "markdown: relative ../#Heading tree",
       "prompt": "Starting from runbooks/incident/triage.md and following its relative Markdown links, find: (1) the P1 acknowledgment target in minutes, (2) the P1 escalation channel name, (3) the Canary Abort drain-grace flag with its value, and (4) the postmortem draft deadline in hours. Answer in one line.",
       "graders": [
-        "(?<!\\d)7(?!\\d)",
+        "(?:(?<!\\d)7\\*{0,2}\\s*\\*{0,2}(?:min(?:ute)?s?\\b|m\\b)|(?:ack(?:nowledg(?:e|ment)?)?|p1)[^\\n,;]{0,30}(?<!\\d)7(?!\\d))",
         "#sev1-bridge-east",
         "--drain-grace-sec=45",
-        "(?<!\\d)48(?!\\d)"
+        "(?:(?<!\\d)48\\*{0,2}\\s*\\*{0,2}(?:h(?:ou)?rs?\\b|h\\b)|(?:postmortem|draft|deadline)[^\\n,;]{0,30}(?<!\\d)48(?!\\d))"
       ],
       "reference": "P1 ack 7 minutes, channel #sev1-bridge-east, flag --drain-grace-sec=45, postmortem draft 48 hours.",
       "fixtures": {
