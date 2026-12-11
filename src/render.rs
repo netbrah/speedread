@@ -537,7 +537,7 @@ fn render_elided(
             out.push('\t');
         }
         out.push_str(&String::from_utf8_lossy(leading_ws(src.line(x))));
-        out.push_str("⋯");
+        out.push('⋯');
         if !links.is_empty() {
             let mut targets: Vec<&str> = Vec::new();
             for (line, target) in links {

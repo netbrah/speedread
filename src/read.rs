@@ -253,37 +253,31 @@ impl Doc {
 
     fn render_view(&mut self, e: &Engine, numbers: bool) {
         match self.level() {
-            Level::Skeleton if self.skeleton.is_none() => {
-                if self.outline.is_some() {
-                    self.ensure_md_links(e);
-                    let links = self.md_links.as_deref().unwrap_or(&[]);
-                    if let Some(o) = &self.outline {
-                        self.skeleton = Some(render::skeleton_with_links(
-                            &self.src, o, self.a, self.b, numbers, links,
-                        ));
-                    }
+            Level::Skeleton if self.skeleton.is_none() && self.outline.is_some() => {
+                self.ensure_md_links(e);
+                let links = self.md_links.as_deref().unwrap_or(&[]);
+                if let Some(o) = &self.outline {
+                    self.skeleton = Some(render::skeleton_with_links(
+                        &self.src, o, self.a, self.b, numbers, links,
+                    ));
                 }
             }
-            Level::Compact if self.compact.is_none() => {
-                if self.outline.is_some() {
-                    self.ensure_md_links(e);
-                    let links = self.md_links.as_deref().unwrap_or(&[]);
-                    if let Some(o) = &self.outline {
-                        self.compact = Some(render::compact_skeleton_with_links(
-                            &self.src, o, self.a, self.b, numbers, links,
-                        ));
-                    }
+            Level::Compact if self.compact.is_none() && self.outline.is_some() => {
+                self.ensure_md_links(e);
+                let links = self.md_links.as_deref().unwrap_or(&[]);
+                if let Some(o) = &self.outline {
+                    self.compact = Some(render::compact_skeleton_with_links(
+                        &self.src, o, self.a, self.b, numbers, links,
+                    ));
                 }
             }
-            Level::Outline if self.outline_text.is_none() => {
-                if self.outline.is_some() {
-                    self.ensure_md_links(e);
-                    let links = self.md_links.as_deref().unwrap_or(&[]);
-                    if let Some(o) = &self.outline {
-                        self.outline_text = Some(render::outline_text_with_links(
-                            o, self.a, self.b, None, links,
-                        ));
-                    }
+            Level::Outline if self.outline_text.is_none() && self.outline.is_some() => {
+                self.ensure_md_links(e);
+                let links = self.md_links.as_deref().unwrap_or(&[]);
+                if let Some(o) = &self.outline {
+                    self.outline_text = Some(render::outline_text_with_links(
+                        o, self.a, self.b, None, links,
+                    ));
                 }
             }
             _ => {}
