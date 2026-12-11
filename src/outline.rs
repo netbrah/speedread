@@ -2273,9 +2273,7 @@ impl<'a> Extractor<'a> {
                 }
             }
             if j > i {
-                let summary_idx = (i..=j)
-                    .find(|&k| self.doc_lines[k].has_text)
-                    .unwrap_or(i);
+                let summary_idx = (i..=j).find(|&k| self.doc_lines[k].has_text).unwrap_or(i);
                 let tail_start = self.doc_lines[summary_idx].row + 1;
                 let tail_end = self.doc_lines[j].row;
                 if tail_start <= tail_end {
@@ -3063,10 +3061,8 @@ fn line_doc_comment(lang: LangId, raw: &str) -> Option<(DocLineKind, bool)> {
     {
         return Some((DocLineKind::InnerSlash, !rest.trim().is_empty()));
     }
-    if !matches!(
-        lang,
-        LangId::TypeScript | LangId::Tsx | LangId::JavaScript
-    ) && let Some(rest) = t.strip_prefix("///")
+    if !matches!(lang, LangId::TypeScript | LangId::Tsx | LangId::JavaScript)
+        && let Some(rest) = t.strip_prefix("///")
         && !rest.starts_with('/')
     {
         return Some((DocLineKind::OuterSlash, !rest.trim().is_empty()));

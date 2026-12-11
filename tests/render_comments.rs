@@ -896,7 +896,10 @@ fn banners_are_elided_and_multiline_docblocks_keep_summary_line() {
         "Long usage explanation",
         "Block doc extra line",
     ] {
-        assert!(!rs_cp.contains(drop), "Rust should elide {drop} in:\n{rs_cp}");
+        assert!(
+            !rs_cp.contains(drop),
+            "Rust should elide {drop} in:\n{rs_cp}"
+        );
     }
     assert_valid_elided_partition(&rs_src, 0, rs_last, &rs_cp);
 
@@ -920,7 +923,10 @@ fn banners_are_elided_and_multiline_docblocks_keep_summary_line() {
     let edge_last = edge_src.line_count() - 1;
     let edge_cp = compact_skeleton(&edge_src, &edge_o, 0, edge_last, true);
     assert!(edge_cp.contains("*Inner* block summary."), "{edge_cp}");
-    assert!(edge_cp.contains("Leading empty slash summary."), "{edge_cp}");
+    assert!(
+        edge_cp.contains("Leading empty slash summary."),
+        "{edge_cp}"
+    );
     assert!(!edge_cp.contains("Extra inner detail"), "{edge_cp}");
     assert!(!edge_cp.contains("Star banner prose"), "{edge_cp}");
     assert!(!edge_cp.contains("Continuation line"), "{edge_cp}");
