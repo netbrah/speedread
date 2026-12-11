@@ -1260,55 +1260,109 @@ def check_p4d(agy_eval, adoption, repo_root: Path, bench_dir: Path | None, stric
     findings: list[Finding] = []
     checked = 0
 
+    cache_hit = {
+        "input_tokens": 4986,
+        "cache_read_tokens": 21838,
+        "output_tokens": 500,
+        "thinking_tokens": 0,
+        "total_tokens": 5486,
+    }
+    cache_miss = {
+        "input_tokens": 15896,
+        "cache_read_tokens": 10919,
+        "output_tokens": 500,
+        "thinking_tokens": 0,
+        "total_tokens": 16396,
+    }
     checked += 1
-    disjoint_rec = {
+    got_hit = agy_eval._rec_total_input(cache_hit)
+    if got_hit != 26824:
+        findings.append(Finding(
+            title="Disjoint cache-hit record dropped cache_read_tokens",
+            plain_english="Antigravity reports total_tokens == input_tokens + output_tokens while input_tokens and cache_read_tokens are disjoint; _rec_total_input must preserve input_tokens + cache_read_tokens when cache_read_tokens > input_tokens.",
+            code_ref="evals/agy_eval.py:_rec_total_input",
+            witness=f"record={cache_hit!r} -> _rec_total_input={got_hit!r} (expected 26824)",
+        ))
+
+    checked += 1
+    got_miss = agy_eval._rec_total_input(cache_miss)
+    if got_miss != 26815:
+        findings.append(Finding(
+            title="Disjoint cache-miss record dropped cache_read_tokens",
+            plain_english="Antigravity reports total_tokens == input_tokens + output_tokens while input_tokens and cache_read_tokens are disjoint; _rec_total_input must preserve input_tokens + cache_read_tokens when input_tokens >= cache_read_tokens.",
+            code_ref="evals/agy_eval.py:_rec_total_input",
+            witness=f"record={cache_miss!r} -> _rec_total_input={got_miss!r} (expected 26815)",
+        ))
+
+    checked += 1
+    if got_hit is not None and got_miss is not None and abs(got_hit - got_miss) > 50:
+        findings.append(Finding(
+            title="Matched cache-hit vs cache-miss pair breaks cache invariance",
+            plain_english="Two matched trials with nearly identical total prompt size diverged because cache_read_tokens were dropped.",
+            code_ref="evals/agy_eval.py:_rec_total_input",
+            witness=f"got_hit={got_hit}, got_miss={got_miss}, delta={abs(got_hit - got_miss)} > 50",
+        ))
+
+    checked += 1
+    disjoint_full_total = {
         "input_tokens": 2000,
         "cache_read_tokens": 8000,
         "output_tokens": 500,
         "thinking_tokens": 0,
         "total_tokens": 10500,
     }
-    got_disjoint = agy_eval._rec_total_input(disjoint_rec)
-    if got_disjoint != 10000:
+    got_full = agy_eval._rec_total_input(disjoint_full_total)
+    if got_full != 10000:
         findings.append(Finding(
             title="Disjoint uncached + cache_read tokens under-counted",
             plain_english="When total_tokens == input_tokens + cache_read_tokens + output_tokens, _rec_total_input failed to sum uncached and cached input tokens.",
             code_ref="evals/agy_eval.py:_rec_total_input",
-            witness=f"record={disjoint_rec!r} -> _rec_total_input={got_disjoint!r} (expected 10000)",
+            witness=f"record={disjoint_full_total!r} -> _rec_total_input={got_full!r} (expected 10000)",
         ))
 
-    inclusive_cases = [
-        {
-            "input_tokens": 1200,
-            "cache_read_tokens": 900,
-            "output_tokens": 80,
-            "thinking_tokens": 40,
-            "total_tokens": 1280,
-        },
-        {
-            "input_tokens": 10000,
-            "cache_read_tokens": 8000,
-            "output_tokens": 500,
-            "thinking_tokens": 0,
-            "total_tokens": 10500,
-        },
-    ]
-    for rec in inclusive_cases:
-        checked += 1
-        got = agy_eval._rec_total_input(rec)
-        if got is not None and (got > rec["total_tokens"] or got + rec["output_tokens"] > rec["total_tokens"]):
-            findings.append(Finding(
-                title="Token conservation violated: _rec_total_input double-counts inclusive cache_read_tokens",
-                plain_english="When input_tokens already includes cache_read_tokens (proven by total_tokens == input_tokens + output_tokens), _rec_total_input adds cache_read_tokens a second time and exceeds total_tokens.",
-                code_ref="evals/agy_eval.py:_rec_total_input, run_trial",
-                witness=f"record={rec!r} -> _rec_total_input={got} > total_tokens={rec['total_tokens']} (also matches test_agy_eval.py:202-208 fixture)",
-            ))
-            break
+    checked += 1
+    none_in = {"input_tokens": None, "cache_read_tokens": 8000, "output_tokens": 500, "total_tokens": None}
+    got_none = agy_eval._rec_total_input(none_in)
+    if got_none is not None:
+        findings.append(Finding(
+            title="Missing input_tokens returned non-None total input",
+            plain_english="When input_tokens is None, _rec_total_input must return None rather than 0 or cache_read_tokens.",
+            code_ref="evals/agy_eval.py:_rec_total_input",
+            witness=f"record={none_in!r} -> _rec_total_input={got_none!r} (expected None)",
+        ))
+
+    checked += 1
+    none_cache = {"input_tokens": 2000, "cache_read_tokens": None, "output_tokens": 100, "total_tokens": 2100}
+    got_none_cache = agy_eval._rec_total_input(none_cache)
+    if got_none_cache != 2000:
+        findings.append(Finding(
+            title="Missing cache_read_tokens corrupted input_tokens",
+            plain_english="When cache_read_tokens is None, _rec_total_input must return input_tokens.",
+            code_ref="evals/agy_eval.py:_rec_total_input",
+            witness=f"record={none_cache!r} -> _rec_total_input={got_none_cache!r} (expected 2000)",
+        ))
+
+    checked += 1
+    explicit_saved = {
+        "total_input_tokens": 26824,
+        "input_tokens": 4986,
+        "cache_read_tokens": 21838,
+        "output_tokens": 500,
+        "total_tokens": 5486,
+    }
+    got_saved = agy_eval._rec_total_input(explicit_saved)
+    if got_saved != 26824:
+        findings.append(Finding(
+            title="Saved total_input_tokens overwritten on re-summary",
+            plain_english="When a saved trials.jsonl record already carries total_input_tokens, _rec_total_input must preserve it.",
+            code_ref="evals/agy_eval.py:_rec_total_input",
+            witness=f"record={explicit_saved!r} -> _rec_total_input={got_saved!r} (expected 26824)",
+        ))
 
     return PropertyResult(
         prop_id="P4d",
         group="P4",
-        name="Token conservation & non-double-counting",
+        name="Antigravity disjoint token conservation & cache invariance",
         passed=not findings,
         checked=checked,
         elapsed_s=time.perf_counter() - t0,

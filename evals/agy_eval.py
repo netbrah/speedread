@@ -8,7 +8,7 @@ install, and non-baseline conditions stage the tested plugin under
 ``<ws>/.agents/plugins/speedread-eval/`` so Antigravity always spawns the
 workspace MCP server instead of reusing a global ``speedread-netbrah`` server:
 
-  baseline   empty shadow plugin.json (version 0.2.1-netbrah.99), no MCP,
+  baseline   empty shadow plugin.json (version 99.0.0-shadow.1), no MCP,
              no rules, no hooks, no skills
   available  copy of ``plugins/speedread-netbrah/`` staged as ``speedread-eval``
              and stripped to lazy MCP and skill only (no rules, no hooks, no
@@ -40,8 +40,33 @@ import adoption  # noqa: E402
 
 PLUGIN_NAME = "speedread-netbrah"
 EVAL_PLUGIN_NAME = "speedread-eval"
+SHADOW_VERSION = "99.0.0-shadow.1"
 VALID_CONDITIONS = ("baseline", "available", "plugin", "candidate")
-_IN_FLIGHT_STATES = {"PENDING", "RUNNING", "IN_PROGRESS", "WAITING"}
+_SNAPSHOT_ALWAYS_DROP = frozenset({
+    ".git",
+    "target",
+    "__pycache__",
+    ".DS_Store",
+    ".agents",
+    ".gemini",
+    "AGENTS.md",
+    "GEMINI.md",
+    "CLAUDE.md",
+    ".claude",
+    ".codex",
+    ".cursorrules",
+    ".mcp.json",
+})
+_SECONDARY_MCP_CONFIGS = ("mcp.json", ".mcp.json")
+_GLOBAL_PLUGIN_MARKERS = (
+    "plugin.json",
+    ".antigravity-plugin",
+    "hooks.json",
+    "mcp_config.json",
+    "rules",
+    "skills",
+    "agents",
+)
 _TRUNCATION_RE = re.compile(r"The tool's output was truncated", re.I)
 BOOTSTRAP_METRICS = (
     ("total_input_tokens", "Total input tokens (uncached+cache)"),
@@ -70,30 +95,12 @@ _HOOK_DENIAL_OUT_RE = re.compile(
 )
 
 
-def _parse_dict(value):
-    if isinstance(value, dict):
-        return value
-    if isinstance(value, str):
-        try:
-            parsed = json.loads(value)
-            return parsed if isinstance(parsed, dict) else {"_raw": value}
-        except json.JSONDecodeError:
-            return {"_raw": value}
-    return {}
-
-
 def _to_text(value):
     if value is None:
         return ""
     if isinstance(value, str):
         return value
     return json.dumps(value)
-
-
-def _nested_response(obj):
-    if isinstance(obj, dict):
-        return obj.get("response") or ""
-    return ""
 
 
 def _is_hook_overwrite(tool_name, params, output_text, su, info):
@@ -125,132 +132,37 @@ def _is_hook_denial(state, output_text, su, info):
 
 
 def parse_agy_stream(text):
+    parsed = adoption.parse_agy_stream_events(text)
     calls = []
-    by_id = {}
-    agent_response_ids = set()
-    agent_response_unindexed = 0
-    answer = ""
-    fallback_answer = ""
-    conversation_id = None
-    status = None
-    duration_seconds = None
-    num_turns = None
-    usage = {}
-    bad_lines = 0
-
-    for line in (text or "").splitlines():
-        raw = line.strip()
-        if not raw:
-            continue
-        try:
-            ev = json.loads(raw)
-        except json.JSONDecodeError:
-            bad_lines += 1
-            continue
-        if not isinstance(ev, dict):
-            bad_lines += 1
-            continue
-
-        kind = ev.get("event")
-        if kind == "step_update":
-            su = ev.get("step_update") or {}
-            step_type = su.get("step_type")
-            info = su.get("tool_info") or {}
-            is_tool = step_type == "tool" or bool(info.get("name") or su.get("tool_name"))
-            if is_tool:
-                state = str(su.get("state") or "").upper()
-                if state in _IN_FLIGHT_STATES:
-                    continue
-                tool_name = info.get("name") or su.get("tool_name") or "?"
-                raw_params = info.get("parameters") if "parameters" in info else su.get("parameters")
-                params = _parse_dict(raw_params)
-                raw_output = info.get("output") if "output" in info else su.get("output")
-                output_text = _to_text(raw_output)
-                truncations = len(_TRUNCATION_RE.findall(output_text)) if output_text else 0
-                call = {
-                    "tool": tool_name,
-                    "args": params,
-                    "state": state,
-                    "output": output_text,
-                    "hook_overwrite": _is_hook_overwrite(tool_name, params, output_text, su, info),
-                    "hook_denial": _is_hook_denial(state, output_text, su, info),
-                    "truncations": truncations,
-                }
-                step_id = (
-                    su.get("step_index")
-                    if su.get("step_index") is not None
-                    else (
-                        su.get("step_id")
-                        or su.get("id")
-                        or info.get("tool_call_id")
-                        or info.get("call_id")
-                    )
-                )
-                if step_id is not None:
-                    if step_id in by_id:
-                        calls[by_id[step_id]] = call
-                    else:
-                        by_id[step_id] = len(calls)
-                        calls.append(call)
-                else:
-                    calls.append(call)
-            elif step_type == "agent_response":
-                state = str(su.get("state") or "").upper()
-                if state == "DONE":
-                    step_idx = (
-                        su.get("step_index")
-                        if su.get("step_index") is not None
-                        else (su.get("step_id") or su.get("id"))
-                    )
-                    if step_idx is not None:
-                        agent_response_ids.add(step_idx)
-                    else:
-                        agent_response_unindexed += 1
-                txt = (
-                    su.get("text")
-                    or su.get("content")
-                    or _nested_response(su.get("agent_response"))
-                )
-                if isinstance(txt, str) and txt.strip():
-                    fallback_answer = txt
-            elif step_type in {"planner_response", "assistant", "text", "response"}:
-                txt = (
-                    su.get("text")
-                    or su.get("content")
-                    or _nested_response(su.get("planner_response"))
-                )
-                if isinstance(txt, str) and txt.strip():
-                    fallback_answer = txt
-
-        elif kind == "result":
-            res = ev.get("result") or {}
-            conversation_id = res.get("conversation_id") or conversation_id
-            status = res.get("status") or status
-            if isinstance(res.get("response"), str):
-                answer = res["response"]
-            if res.get("duration_seconds") is not None:
-                duration_seconds = res["duration_seconds"]
-            if res.get("num_turns") is not None:
-                num_turns = res["num_turns"]
-            if isinstance(res.get("usage"), dict):
-                usage = res["usage"]
-
-    if not answer and fallback_answer:
-        answer = fallback_answer
+    for rec in parsed["calls"]:
+        su = rec["su"]
+        info = rec["info"]
+        raw_output = info.get("output") if "output" in info else su.get("output")
+        output_text = _to_text(raw_output)
+        truncations = len(_TRUNCATION_RE.findall(output_text)) if output_text else 0
+        calls.append({
+            "tool": rec["tool"],
+            "args": rec["args"],
+            "state": rec["state"],
+            "output": output_text,
+            "hook_overwrite": _is_hook_overwrite(rec["tool"], rec["args"], output_text, su, info),
+            "hook_denial": _is_hook_denial(rec["state"], output_text, su, info),
+            "truncations": truncations,
+        })
 
     return {
         "calls": calls,
-        "answer": answer,
-        "conversation_id": conversation_id,
-        "status": status,
-        "duration_seconds": duration_seconds,
-        "num_turns": num_turns,
-        "model_calls": len(agent_response_ids) + agent_response_unindexed,
-        "usage": usage,
+        "answer": parsed["answer"],
+        "conversation_id": parsed["conversation_id"],
+        "status": parsed["status"],
+        "duration_seconds": parsed["duration_seconds"],
+        "num_turns": parsed["num_turns"],
+        "model_calls": parsed["model_calls"],
+        "usage": parsed["usage"],
         "hook_overwrites": sum(1 for c in calls if c.get("hook_overwrite")),
         "hook_denials": sum(1 for c in calls if c.get("hook_denial")),
         "truncations": sum(c.get("truncations", 0) for c in calls),
-        "bad_lines": bad_lines,
+        "bad_lines": parsed["bad_lines"],
     }
 
 
@@ -260,20 +172,9 @@ def copy_repo_snapshot(repo_dir, ws_dir):
 
     def _ignore(src, names):
         src_path = Path(src).resolve()
-        drop = {".git", "target", "__pycache__", ".DS_Store"}
+        drop = set(_SNAPSHOT_ALWAYS_DROP)
         if src_path == repo_root:
-            drop.update({
-                ".agents",
-                ".gemini",
-                "AGENTS.md",
-                "GEMINI.md",
-                "evals",
-                "CLAUDE.md",
-                ".claude",
-                ".codex",
-                ".cursorrules",
-                ".mcp.json",
-            })
+            drop.add("evals")
         return [n for n in names if n in drop]
 
     shutil.copytree(repo_root, ws_path, dirs_exist_ok=True, ignore=_ignore, symlinks=True)
@@ -312,8 +213,13 @@ def _inject_speedread_bin(plugin_dst, bin_path):
         raise ValueError(f"mcp_config.json missing 'speedread' server entry: {mcp_file}")
     env = dict(srv.get("env") or {})
     env["SPEEDREAD_BIN"] = str(bin_path)
+    env["SPEEDREAD_NO_DOWNLOAD"] = "1"
     srv["env"] = env
     mcp_file.write_text(json.dumps(cfg, indent=2) + "\n")
+    for sec in _SECONDARY_MCP_CONFIGS:
+        sec_path = plugin_dst / sec
+        if sec_path.exists() or sec_path.is_symlink():
+            sec_path.unlink()
 
 
 def resolve_task_repo(task, default_repo, bench_dir=None):
@@ -395,6 +301,35 @@ def _render_json_array_fixture(spec):
     return "\n".join(lines) + "\n"
 
 
+def _resolve_contained(root, raw_path, label, allow_symlinks=False):
+    if not raw_path or not isinstance(raw_path, str):
+        raise ValueError(f"{label} must be a non-empty relative path: {raw_path!r}")
+    rel = Path(raw_path)
+    if rel.is_absolute() or not rel.parts or ".." in rel.parts:
+        raise ValueError(f"{label} escapes root: {raw_path!r}")
+    if not allow_symlinks:
+        cur = root
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"{label} traverses symlink: {raw_path!r}")
+    resolved = (root / rel).resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"{label} escapes root: {raw_path!r}") from exc
+    if resolved == root:
+        raise ValueError(f"{label} must not target root directory: {raw_path!r}")
+    return resolved
+
+
+def _remove_path(path):
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.exists():
+        shutil.rmtree(path)
+
+
 def stage_task_fixtures(ws_dir, fixtures, repo_root=None):
     if not fixtures:
         return []
@@ -411,21 +346,16 @@ def stage_task_fixtures(ws_dir, fixtures, repo_root=None):
 
     staged = []
     for rel_path, spec in items:
-        rel = Path(rel_path)
-        if rel.is_absolute():
-            raise ValueError(f"fixture path must be relative: {rel_path!r}")
-        dst = (ws_root / rel).resolve()
-        try:
-            dst.relative_to(ws_root)
-        except ValueError as exc:
-            raise ValueError(f"fixture path escapes workspace: {rel_path!r}") from exc
+        dst = _resolve_contained(ws_root, rel_path, "fixture destination", allow_symlinks=False)
         dst.parent.mkdir(parents=True, exist_ok=True)
 
         if isinstance(spec, str):
             dst.write_text(spec, encoding="utf-8")
         elif isinstance(spec, dict):
             if "from" in spec:
-                src_file = (src_root / spec["from"]).resolve()
+                src_file = _resolve_contained(
+                    src_root, spec["from"], "fixture source", allow_symlinks=True
+                )
                 if not src_file.is_file():
                     raise FileNotFoundError(f"fixture source file not found: {src_file}")
                 shutil.copy2(src_file, dst)
@@ -444,24 +374,37 @@ def stage_task_fixtures(ws_dir, fixtures, repo_root=None):
     return staged
 
 
-def _write_plugin_shadow(shadow_dst):
-    if shadow_dst.exists():
-        shutil.rmtree(shadow_dst)
+def _write_plugin_shadow(shadow_dst, plugin_name=PLUGIN_NAME, version=SHADOW_VERSION):
+    _remove_path(shadow_dst)
     meta_dir = shadow_dst / ".antigravity-plugin"
     meta_dir.mkdir(parents=True, exist_ok=True)
-    (meta_dir / "plugin.json").write_text(
-        json.dumps(
-            {
-                "$schema": "https://antigravity.google/schemas/v1/plugin.json",
-                "name": PLUGIN_NAME,
-                "version": "0.2.1-netbrah.99",
-                "description": "global plugin shadow",
-            },
-            indent=2,
-        )
-        + "\n"
-    )
+    payload = json.dumps(
+        {
+            "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+            "name": plugin_name,
+            "version": version,
+            "description": "global plugin shadow",
+        },
+        indent=2,
+    ) + "\n"
+    (meta_dir / "plugin.json").write_text(payload, encoding="utf-8")
+    (shadow_dst / "plugin.json").write_text(payload, encoding="utf-8")
     return shadow_dst
+
+
+def _discover_global_plugins():
+    plugins_dir = Path.home() / ".gemini" / "config" / "plugins"
+    if not plugins_dir.is_dir():
+        return []
+    names = []
+    for entry in sorted(plugins_dir.iterdir()):
+        if not entry.is_dir():
+            continue
+        if entry.name in {PLUGIN_NAME, EVAL_PLUGIN_NAME}:
+            continue
+        if any((entry / marker).exists() for marker in _GLOBAL_PLUGIN_MARKERS):
+            names.append(entry.name)
+    return names
 
 
 def _rebrand_eval_plugin(plugin_dst):
@@ -474,15 +417,13 @@ def _rebrand_eval_plugin(plugin_dst):
 
     old_prefix = f"mcp_{PLUGIN_NAME}_speedread_"
     new_prefix = f"mcp_{EVAL_PLUGIN_NAME}_speedread_"
-    targets = []
-    rules_dir = plugin_dst / "rules"
-    if rules_dir.is_dir():
-        targets.extend(p for p in rules_dir.rglob("*.md") if p.is_file())
-    hook_script = plugin_dst / "scripts" / "agy_pre_tool_use.py"
-    if hook_script.is_file():
-        targets.append(hook_script)
-    for path in targets:
-        text = path.read_text(encoding="utf-8")
+    for path in sorted(plugin_dst.rglob("*")):
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
         if old_prefix in text:
             path.write_text(text.replace(old_prefix, new_prefix), encoding="utf-8")
 
@@ -500,10 +441,11 @@ def stage_workspace_plugin(
         raise ValueError(f"unsupported condition {condition!r}; expected one of {VALID_CONDITIONS}")
 
     plugins_root = Path(ws_dir) / ".agents" / "plugins"
-    shadow_dst = _write_plugin_shadow(plugins_root / PLUGIN_NAME)
+    shadow_dst = _write_plugin_shadow(plugins_root / PLUGIN_NAME, PLUGIN_NAME)
+    for name in _discover_global_plugins():
+        _write_plugin_shadow(plugins_root / name, name)
     eval_dst = plugins_root / EVAL_PLUGIN_NAME
-    if eval_dst.exists():
-        shutil.rmtree(eval_dst)
+    _remove_path(eval_dst)
 
     if condition == "baseline":
         return shadow_dst
@@ -543,6 +485,11 @@ def stage_workspace_plugin(
         if not overlay_path.is_dir():
             raise FileNotFoundError(f"overlay directory not found: {overlay_path}")
         shutil.copytree(overlay_path, eval_dst, dirs_exist_ok=True)
+
+    for sec in _SECONDARY_MCP_CONFIGS:
+        sec_path = eval_dst / sec
+        if sec_path.exists() or sec_path.is_symlink():
+            sec_path.unlink()
 
     _rebrand_eval_plugin(eval_dst)
 
@@ -602,9 +549,19 @@ def agy_argv(prompt, model):
     ]
 
 
+_MD_FILE_LINK_RE = re.compile(r"\[([^\]]+)\]\(file://[^)]+\)")
+
+
 def grade(task, answer):
-    hits = [bool(re.search(pat, answer or "", re.I)) for pat in task["graders"]]
-    return (sum(hits) / len(hits) if hits else 1.0), all(hits), hits
+    text = answer or ""
+    hits = [bool(re.search(pat, text, re.I)) for pat in task["graders"]]
+    forbidden = task.get("forbidden") or []
+    clean_text = _MD_FILE_LINK_RE.sub(r"\1", text).replace("`", "")
+    forbidden_hit = any(re.search(pat, clean_text, re.I) for pat in forbidden)
+    score = (sum(hits) / len(hits) if hits else 1.0)
+    if forbidden_hit:
+        score = 0.0
+    return score, all(hits) and not forbidden_hit, hits
 
 
 def run_trial(task, condition, trial, args, out_dir, repo_dir, agy_bin="agy"):
@@ -663,7 +620,7 @@ def run_trial(task, condition, trial, args, out_dir, repo_dir, agy_bin="agy"):
     usage = parsed["usage"]
     in_tok = usage.get("input_tokens")
     cache_tok = usage.get("cache_read_tokens")
-    total_in_tok = (in_tok + (cache_tok or 0)) if in_tok is not None else None
+    total_in_tok = _rec_total_input(usage)
 
     return {
         "task": task["id"],
@@ -749,62 +706,82 @@ def bootstrap_compare(recs, tasks, conds, baseline_condition=None, n=4000, seed=
         return None
 
     task_ids = [t["id"] for t in tasks] if tasks else sorted({r["task"] for r in recs})
+    task_id_set = set(task_ids)
     comparisons = {}
 
     for c in others:
         c_metrics = {}
         c_recs = sorted(
-            (r for r in recs if r["condition"] == c),
-            key=lambda r: (r["task"], r.get("trial", 0)),
+            (r for r in recs if r["condition"] == c and r["task"] in task_id_set),
+            key=lambda r: (r["task"], r.get("trial") or 0),
         )
         b_recs = sorted(
-            (r for r in recs if r["condition"] == base),
-            key=lambda r: (r["task"], r.get("trial", 0)),
+            (r for r in recs if r["condition"] == base and r["task"] in task_id_set),
+            key=lambda r: (r["task"], r.get("trial") or 0),
         )
         for key, label in BOOTSTRAP_METRICS:
-            a = [float(v) for r in c_recs if (v := _metric_value(r, key)) is not None]
-            b = [float(v) for r in b_recs if (v := _metric_value(r, key)) is not None]
-            if not a or not b:
+            missing_cand = sum(1 for r in c_recs if _metric_value(r, key) is None)
+            missing_base = sum(1 for r in b_recs if _metric_value(r, key) is None)
+            missing_trials = missing_cand + missing_base
+
+            pairs = []
+            for tid in task_ids:
+                va = [
+                    float(v)
+                    for r in c_recs
+                    if r["task"] == tid and (v := _metric_value(r, key)) is not None
+                ]
+                vb = [
+                    float(v)
+                    for r in b_recs
+                    if r["task"] == tid and (v := _metric_value(r, key)) is not None
+                ]
+                if va and vb:
+                    pairs.append((sum(va) / len(va), sum(vb) / len(vb)))
+
+            if not pairs:
                 continue
 
             rng = random.Random(f"{seed}:{c}:{key}")
+            pa = [p[0] for p in pairs]
+            pb = [p[1] for p in pairs]
+            g = len(pairs)
 
-            med_a, med_b = _median(a), _median(b)
-            mean_a, mean_b = sum(a) / len(a), sum(b) / len(b)
+            med_a, med_b = _median(pa), _median(pb)
+            mean_a, mean_b = sum(pa) / g, sum(pb) / g
             ratio_med = (med_a / med_b) if med_b else None
             ratio_mean = (mean_a / mean_b) if mean_b else None
 
-            na, nb = len(a), len(b)
             med_draws = []
             mean_draws = []
+            dropped_med_draws = 0
+            dropped_mean_draws = 0
+            indices = range(g)
             for _ in range(n):
-                ra = rng.choices(a, k=na)
-                rb = rng.choices(b, k=nb)
+                sample = rng.choices(indices, k=g)
+                ra = [pa[i] for i in sample]
+                rb = [pb[i] for i in sample]
                 mb = _median(rb)
                 if mb:
                     med_draws.append(_median(ra) / mb)
-                ab = sum(rb) / nb
+                else:
+                    dropped_med_draws += 1
+                ab = sum(rb) / g
                 if ab:
-                    mean_draws.append((sum(ra) / na) / ab)
+                    mean_draws.append((sum(ra) / g) / ab)
+                else:
+                    dropped_mean_draws += 1
 
             med_ci = None
-            if med_draws:
+            if ratio_med is not None and med_draws:
                 med_draws.sort()
                 med_ci = [_percentile(med_draws, 2.5), _percentile(med_draws, 97.5)]
             mean_ci = None
-            if mean_draws:
+            if ratio_mean is not None and mean_draws:
                 mean_draws.sort()
                 mean_ci = [_percentile(mean_draws, 2.5), _percentile(mean_draws, 97.5)]
 
-            wins = 0
-            paired = 0
-            for tid in task_ids:
-                va = [float(v) for r in recs if r["condition"] == c and r["task"] == tid and (v := _metric_value(r, key)) is not None]
-                vb = [float(v) for r in recs if r["condition"] == base and r["task"] == tid and (v := _metric_value(r, key)) is not None]
-                if va and vb:
-                    paired += 1
-                    if (sum(va) / len(va)) < (sum(vb) / len(vb)):
-                        wins += 1
+            wins = sum(1 for a_val, b_val in pairs if a_val < b_val)
 
             c_metrics[key] = {
                 "label": label,
@@ -813,7 +790,13 @@ def bootstrap_compare(recs, tasks, conds, baseline_condition=None, n=4000, seed=
                 "ratio_means": ratio_mean,
                 "ratio_means_ci": mean_ci,
                 "lower_on_tasks": wins,
-                "paired_tasks": paired,
+                "paired_tasks": g,
+                "ratio_medians_dropped": dropped_med_draws,
+                "ratio_means_dropped": dropped_mean_draws,
+                "dropped_resamples": dropped_med_draws + dropped_mean_draws,
+                "missing_candidate": missing_cand,
+                "missing_baseline": missing_base,
+                "missing_trials": missing_trials,
             }
         if c_metrics:
             comparisons[c] = c_metrics
@@ -995,7 +978,12 @@ def _render_group_table(title, label_col, groups, conds):
             cells.extend([
                 _fmt(d.get("pass_rate"), "{:.0%}"),
                 _fmt(d.get("used_speedread"), "{:.0%}"),
-                _fmt(d.get("input_tokens"), "{:,.0f}"),
+                _fmt(
+                    d.get("total_input_tokens")
+                    if d.get("total_input_tokens") is not None
+                    else d.get("input_tokens"),
+                    "{:,.0f}",
+                ),
                 _fmt(d.get("tool_calls"), "{:.1f}"),
                 _fmt(d.get("duration_seconds"), "{:.1f}"),
                 _fmt(d.get("truncations"), "{:d}"),

@@ -311,7 +311,7 @@ class WorkspaceStagingTests(unittest.TestCase):
             self.assertTrue((ws_base / "src" / "lib.rs").is_file())
             base_plug = ws_base / ".agents" / "plugins" / "speedread-netbrah"
             meta = json.loads((base_plug / ".antigravity-plugin" / "plugin.json").read_text())
-            self.assertEqual(meta["version"], "0.2.1-netbrah.99")
+            self.assertEqual(meta["version"], agy_eval.SHADOW_VERSION)
             self.assertFalse((base_plug / "mcp_config.json").exists())
             self.assertFalse((base_plug / "rules").exists())
             self.assertFalse((base_plug / "hooks.json").exists())
@@ -414,6 +414,10 @@ class WorkspaceStagingTests(unittest.TestCase):
                 cand_cfg["mcpServers"]["speedread"]["env"]["SPEEDREAD_BIN"],
                 str(cand_bin.resolve()),
             )
+            self.assertEqual(
+                cand_cfg["mcpServers"]["speedread"]["env"]["SPEEDREAD_NO_DOWNLOAD"],
+                "1",
+            )
             self.assertEqual((plugin_src / "mcp_config.json").read_text(), orig_mcp)
 
             ws_plug_pinned = agy_eval.prepare_workspace(
@@ -425,6 +429,10 @@ class WorkspaceStagingTests(unittest.TestCase):
             self.assertEqual(
                 plug_cfg["mcpServers"]["speedread"]["env"]["SPEEDREAD_BIN"],
                 str(plug_bin.resolve()),
+            )
+            self.assertEqual(
+                plug_cfg["mcpServers"]["speedread"]["env"]["SPEEDREAD_NO_DOWNLOAD"],
+                "1",
             )
 
             ws_plug_default = agy_eval.prepare_workspace(fake_repo, "plugin", root_dir=tmp)
@@ -564,6 +572,8 @@ class TasksAndGradingTests(unittest.TestCase):
                 self.assertTrue(task.get("graders"), task["id"])
                 for pat in task["graders"]:
                     re.compile(pat, re.I)
+                for pat in task.get("forbidden", []):
+                    re.compile(pat, re.I)
                 score, passed, hits = agy_eval.grade(task, task["reference"])
                 self.assertTrue(passed, f"{task['id']} reference failed hits={hits}")
                 self.assertEqual(score, 1.0)
@@ -617,7 +627,7 @@ class EndToEndDryRunTests(unittest.TestCase):
                 print(json.dumps({"event": "result", "result": {
                     "conversation_id": "c-1",
                     "status": "SUCCESS",
-                    "response": "choose_auto line 127; AUTO_MAX_SYMBOLS = 3 line 57; AUTO_BUDGET_PERCENT = 25 line 58.",
+                    "response": "choose_auto line 128; AUTO_MAX_SYMBOLS = 3 line 58; AUTO_BUDGET_PERCENT = 25 line 59.",
                     "duration_seconds": 1.5,
                     "num_turns": 1,
                     "usage": {"input_tokens": 500, "output_tokens": 20, "thinking_tokens": 10, "cache_read_tokens": 300, "total_tokens": 520},
@@ -875,6 +885,281 @@ class BootstrapStatsTests(unittest.TestCase):
         )
         self.assertEqual(override["bootstrap"]["baseline"], "plugin")
         self.assertIn("baseline", override["bootstrap"]["comparisons"])
+
+
+class HardeningRegressionTests(unittest.TestCase):
+    def _ndjson(self, events):
+        return "\n".join(json.dumps(e) for e in events) + "\n"
+
+    def test_p1_stream_parser_in_flight_zero_ids_turns_params_and_deltas(self):
+        active_only = self._ndjson([
+            {"event": "step_update", "step_update": {
+                "step_type": "tool", "state": "ACTIVE", "step_id": 0, "tool_name": "read_file",
+                "tool_info": {"name": "read_file", "parameters": {"Path": "src/lib.rs"}},
+            }},
+        ])
+        self.assertEqual(agy_eval.parse_agy_stream(active_only)["calls"], [])
+        self.assertEqual(adoption.calls_from_agy(active_only), [])
+
+        zero_id_stream = self._ndjson([
+            {"event": "step_update", "step_update": {
+                "step_type": "tool", "state": "ACTIVE", "step_id": 0, "tool_name": "run_command",
+                "tool_info": {"name": "run_command", "parameters": {"CommandLine": "rg foo src"}},
+            }},
+            {"event": "step_update", "step_update": {
+                "step_type": "tool", "state": "ERROR", "step_id": 0, "tool_name": "run_command",
+                "tool_info": {"name": "run_command", "output": "Tool call denied by PreToolUse hook"},
+            }},
+            {"event": "step_update", "step_update": {
+                "step_type": "agent_response", "step_id": 0, "state": "DONE", "text": "turn1",
+            }},
+            {"event": "step_update", "step_update": {
+                "step_type": "agent_response", "step_id": 0, "state": "DONE", "text": "turn1",
+            }},
+            {"event": "step_update", "step_update": {
+                "step_type": "tool", "state": "DONE", "step_id": 0, "tool_name": "read_file",
+                "tool_info": {"name": "read_file", "parameters": "[1, 2]"},
+            }},
+        ])
+        parsed = agy_eval.parse_agy_stream(zero_id_stream)
+        self.assertEqual(len(parsed["calls"]), 2)
+        self.assertEqual(parsed["calls"][0]["args"], {"CommandLine": "rg foo src"})
+        self.assertEqual(parsed["calls"][1]["args"], {"_raw": "[1, 2]"})
+        self.assertEqual(parsed["model_calls"], 1)
+        self.assertEqual(
+            [{"tool": c["tool"], "args": c["args"]} for c in parsed["calls"]],
+            adoption.calls_from_agy(zero_id_stream),
+        )
+
+        tc_stream = self._ndjson([
+            {"event": "step_update", "step_update": {
+                "step_type": "tool", "state": "DONE", "step_index": 0, "tool_name": "read_file",
+                "tool_info": {"name": "read_file", "tool_call_id": "tc-1", "parameters": {"Path": "a.rs"}},
+            }},
+            {"event": "step_update", "step_update": {
+                "step_type": "tool", "state": "DONE", "step_index": 0, "tool_name": "run_command",
+                "tool_info": {"name": "run_command", "tool_call_id": "tc-2", "parameters": {"CommandLine": "rg x"}},
+            }},
+        ])
+        self.assertEqual(len(agy_eval.parse_agy_stream(tc_stream)["calls"]), 2)
+        self.assertEqual(len(adoption.calls_from_agy(tc_stream)), 2)
+
+        delta_only = self._ndjson([
+            {"event": "text_delta", "text": "Line 128; "},
+            {"event": "text_delta", "text_delta": {"text": "FnMut."}},
+            {"event": "result", "result": {"status": "SUCCESS", "response": "   \n"}},
+        ])
+        self.assertEqual(agy_eval.parse_agy_stream(delta_only)["answer"], "Line 128; FnMut.")
+        self.assertEqual(adoption.calls_from_agy(delta_only), [])
+
+        su_delta = self._ndjson([
+            {"event": "step_update", "step_update": {
+                "step_type": "agent_response", "step_index": 0, "state": "ACTIVE", "text_delta": "Early narration ",
+            }},
+            {"event": "step_update", "step_update": {
+                "step_type": "tool", "step_index": 1, "state": "DONE", "tool_name": "read_file",
+                "parameters": {"Path": "src/lib.rs"},
+                "tool_info": {"name": "read_file", "parameters": None},
+            }},
+            {"event": "step_update", "step_update": {
+                "step_type": "agent_response", "step_index": 2, "state": "ACTIVE", "text_delta": "Part 1 ",
+            }},
+            {"event": "step_update", "step_update": {
+                "step_type": "agent_response", "step_index": 2, "state": "DONE", "text_delta": "Part 2",
+            }},
+        ])
+        su_parsed = agy_eval.parse_agy_stream(su_delta)
+        self.assertEqual(su_parsed["answer"], "Part 1 Part 2")
+        self.assertEqual(su_parsed["calls"][0]["args"], {"Path": "src/lib.rs"})
+
+    def test_p2_global_shadow_nested_strip_rebrand_and_containment(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            fake_home = tmp / "home"
+            rtk_dir = fake_home / ".gemini" / "config" / "plugins" / "rtk"
+            rtk_dir.mkdir(parents=True)
+            (rtk_dir / "plugin.json").write_text('{"name":"rtk","version":"1.0.0"}\n')
+            (rtk_dir / "hooks.json").write_text('{"rtk":{}}\n')
+
+            outside = tmp / "outside"
+            outside.mkdir()
+            secret = outside / "secret.txt"
+            secret.write_text("SECRET\n")
+
+            repo = tmp / "repo"
+            (repo / "src" / "nested" / ".agents" / "rules").mkdir(parents=True)
+            (repo / "src" / "nested" / "AGENTS.md").write_text("bias\n")
+            (repo / "src" / "nested" / ".mcp.json").write_text("{}\n")
+            (repo / "src" / "nested" / ".agents" / "rules" / "r.md").write_text("bias\n")
+            os.symlink(secret, repo / "link_secret.txt")
+            os.symlink(outside, repo / "link_outside")
+
+            overlay = tmp / "overlay"
+            (overlay / "scripts").mkdir(parents=True)
+            (overlay / "scripts" / "extra.sh").write_text("echo mcp_speedread-netbrah_speedread_read\n")
+            (overlay / "skills" / "speedread").mkdir(parents=True)
+            (overlay / "skills" / "speedread" / "SKILL.md").write_text("Call mcp_speedread-netbrah_speedread_search\n")
+
+            fake_bin = tmp / "sr-bin"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n")
+            fake_bin.chmod(0o755)
+
+            old_home = os.environ.get("HOME")
+            os.environ["HOME"] = str(fake_home)
+            try:
+                ws = agy_eval.prepare_workspace(
+                    repo,
+                    "candidate",
+                    overlay_dir=overlay,
+                    candidate_bin=fake_bin,
+                    root_dir=tmp,
+                    plugin_source_dir=REPO / "plugins" / "speedread-netbrah",
+                )
+            finally:
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
+
+            rtk_shadow = ws / ".agents" / "plugins" / "rtk"
+            self.assertTrue((rtk_shadow / ".antigravity-plugin" / "plugin.json").is_file())
+            self.assertTrue((rtk_shadow / "plugin.json").is_file())
+            self.assertFalse((rtk_shadow / "hooks.json").exists())
+            self.assertFalse((ws / "src" / "nested" / "AGENTS.md").exists())
+            self.assertFalse((ws / "src" / "nested" / ".mcp.json").exists())
+            self.assertFalse((ws / "src" / "nested" / ".agents").exists())
+
+            eval_dst = ws / ".agents" / "plugins" / "speedread-eval"
+            self.assertFalse((eval_dst / "mcp.json").exists())
+            self.assertFalse((eval_dst / ".mcp.json").exists())
+            self.assertNotIn("mcp_speedread-netbrah_speedread_", (eval_dst / "scripts" / "extra.sh").read_text())
+            self.assertNotIn("mcp_speedread-netbrah_speedread_", (eval_dst / "skills" / "speedread" / "SKILL.md").read_text())
+
+            for bad_fx in (
+                {"a.txt": {"from": "../outside/secret.txt"}},
+                {"a.txt": {"from": str(secret)}},
+                {"a.txt": {"from": "link_secret.txt"}},
+                {"a.txt": {"from": "."}},
+                {"a.txt": {"from": ""}},
+                {"link_outside/pwn.txt": "x"},
+                {"link_secret.txt": "x"},
+                {".": "x"},
+                {"": "x"},
+            ):
+                with self.assertRaises(ValueError):
+                    agy_eval.stage_task_fixtures(ws, bad_fx, repo_root=repo)
+
+            broken = ws / ".agents" / "plugins" / "broken-shadow"
+            os.symlink(tmp / "does-not-exist", broken)
+            agy_eval._write_plugin_shadow(broken, "broken-shadow")
+            self.assertTrue((broken / ".antigravity-plugin" / "plugin.json").is_file())
+
+    def test_p3_native_wrapper_and_shell_edge_cases(self):
+        for tool in ("read_file", "view_file", "grep_search", "find_by_name", "list_dir"):
+            self.assertEqual(adoption.classify_call(tool, {"Path": "src/lib.rs"}), "native")
+        for leaf in ("read", "search", "map"):
+            self.assertEqual(
+                adoption.classify_call("call_mcp_tool", {"ServerName": "speedread-eval", "ToolName": leaf}),
+                "speedread",
+            )
+        self.assertEqual(adoption.split_segments('echo "\\\\" && rg foo'), ['echo "\\\\"', "rg foo"])
+        self.assertEqual(adoption.classify_shell('echo "\\\\" && rg foo'), "shell")
+        self.assertEqual(adoption.classify_shell("sed --in-place=.bak 's/a/b/' f"), "other")
+        self.assertEqual(adoption.classify_shell("env rg foo src"), "shell")
+        self.assertEqual(adoption.classify_shell("/usr/bin/env rg foo src"), "shell")
+        self.assertEqual(adoption.classify_shell(r"rg \' src && pytest"), "other")
+        self.assertEqual(adoption.classify_shell("cat foo && make -j4"), "other")
+        self.assertEqual(adoption.classify_shell('cat foo | python3 -c "import sys; print(sys.stdin.read())"'), "shell")
+
+    def test_p4_paired_clustered_bootstrap_and_token_conservation(self):
+        tasks = [{"id": f"t-{i}", "phase": "control", "category": "c"} for i in range(8)]
+        recs = []
+        for i, t in enumerate(tasks):
+            base_v = 1000 if i < 4 else 101000
+            cand_v = int(round(0.9 * base_v))
+            for r in range(3):
+                recs.append({
+                    "task": t["id"], "phase": "control", "category": "c", "condition": "baseline",
+                    "trial": None if (i == 0 and r == 0) else r, "pass": True, "score": 1.0, "used_speedread": False,
+                    "input_tokens": base_v, "cache_read_tokens": 0, "output_tokens": 50,
+                    "total_tokens": base_v + 50, "tool_calls": 0 if i < 5 else 10,
+                    "model_calls": 2, "duration_seconds": 5.0,
+                })
+                recs.append({
+                    "task": t["id"], "phase": "control", "category": "c", "condition": "candidate",
+                    "trial": r, "pass": True, "score": 1.0, "used_speedread": True,
+                    "input_tokens": cand_v, "cache_read_tokens": 0, "output_tokens": 50,
+                    "total_tokens": cand_v + 50, "tool_calls": 10,
+                    "model_calls": 2, "duration_seconds": None if i < 3 else 1.0,
+                })
+        recs.append({
+            "task": "outside-suite", "phase": "control", "category": "c", "condition": "candidate",
+            "trial": 0, "pass": True, "score": 1.0, "used_speedread": True,
+            "input_tokens": None, "cache_read_tokens": None, "output_tokens": None,
+            "total_tokens": None, "tool_calls": 0, "model_calls": 0, "duration_seconds": None,
+        })
+        boot = agy_eval.bootstrap_compare(recs, tasks, ["baseline", "candidate"], n=500, seed=0)
+        m_in = boot["comparisons"]["candidate"]["input_tokens"]
+        self.assertAlmostEqual(m_in["ratio_means_ci"][1], 0.9)
+        self.assertAlmostEqual(m_in["ratio_medians_ci"][1], 0.9)
+
+        m_tc = boot["comparisons"]["candidate"]["tool_calls"]
+        self.assertIsNone(m_tc["ratio_medians"])
+        self.assertIsNone(m_tc["ratio_medians_ci"])
+        self.assertGreater(m_tc["dropped_resamples"], 0)
+
+        m_dur = boot["comparisons"]["candidate"]["duration_seconds"]
+        self.assertEqual(m_dur["missing_candidate"], 9)
+        self.assertEqual(m_dur["missing_trials"], 9)
+
+        self.assertEqual(
+            agy_eval._rec_total_input({
+                "input_tokens": 4986, "cache_read_tokens": 21838, "output_tokens": 500, "total_tokens": 5486,
+            }),
+            26824,
+        )
+        self.assertEqual(
+            agy_eval._rec_total_input({
+                "input_tokens": 15896, "cache_read_tokens": 10919, "output_tokens": 500, "total_tokens": 16396,
+            }),
+            26815,
+        )
+        self.assertIsNone(
+            agy_eval._rec_total_input({
+                "input_tokens": None, "cache_read_tokens": 8000, "output_tokens": 500, "total_tokens": None,
+            })
+        )
+        self.assertEqual(
+            agy_eval._rec_total_input({
+                "input_tokens": 2000, "cache_read_tokens": None, "output_tokens": 100, "total_tokens": 2100,
+            }),
+            2000,
+        )
+        self.assertEqual(
+            agy_eval._rec_total_input({
+                "total_input_tokens": 26824, "input_tokens": 4986, "cache_read_tokens": 21838, "output_tokens": 500, "total_tokens": 5486,
+            }),
+            26824,
+        )
+
+    def test_p5_grade_forbidden_and_case_sensitivity(self):
+        task = {
+            "graders": ["auth\\.go", "(?-i:\\bScaffold\\b)"],
+            "forbidden": [
+                "(?<!other than )\\bcontext\\.go\\b",
+                "(?<![A-Za-z0-9_./-])(?!(?:auth|context)\\.go\\b)[A-Za-z0-9_./-]+\\.go\\b",
+            ],
+        }
+        self.assertEqual(agy_eval.grade(task, "auth.go defines Scaffold")[:2], (1.0, True))
+        self.assertEqual(
+            agy_eval.grade(
+                task,
+                "Other than `context.go`, [auth.go](file:///private/var/tmp/ws/auth.go#L1) defines `Scaffold`.",
+            )[:2],
+            (1.0, True),
+        )
+        self.assertEqual(agy_eval.grade(task, "auth.go mentions scaffold.py")[:2], (0.5, False))
+        self.assertEqual(agy_eval.grade(task, "auth.go, auth_test.go, Scaffold")[:2], (0.0, False))
 
 
 if __name__ == "__main__":

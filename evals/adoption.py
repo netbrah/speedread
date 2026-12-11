@@ -67,7 +67,8 @@ _SPEEDREAD_PREFIXES = (
 
 NATIVE_READ = {
     "view", "grep", "glob", "rg",
-    "read_file", "list_dir", "glob_file_search",
+    "read_file", "view_file", "grep_search", "find_by_name",
+    "list_dir", "glob_file_search",
 }
 
 # Antigravity's shell tool is run_command (arg CommandLine).
@@ -78,7 +79,6 @@ EDIT_TOOLS = {
     "search_replace", "edit_file", "write_file",
 }
 
-# First token of a shell segment, after env assignments and sudo.
 _READERS = {
     "cat", "head", "tail", "sed", "less", "more", "grep", "rg", "ag", "find",
     "ls", "tree", "nl", "awk", "wc", "bat", "gawk", "nawk", "mawk", "fd",
@@ -87,10 +87,9 @@ _READERS = {
 
 _GIT_READS = {"grep", "ls-files", "ls-tree", "show", "diff"}
 
-# A segment that matches is an execution / edit, and vetoes the whole step.
 _RUNNER = re.compile(
-    r"^(?:go\s+(?:test|build|vet|run|fmt)|pytest|python3?\s+-c|cargo\s+(?:test|build|check|run|clippy|fmt)"
-    r"|npm\s+(?:test|run)|pnpm(?:\s|$)|yarn\s+test|make(?:\s|$)|ctest(?:\s|$)"
+    r"^(?:go\s+(?:test|build|vet|run|fmt)|pytest|python3?\s+-m\s+(?:pytest|unittest)|cargo\s+(?:test|build|check|run|clippy|fmt)"
+    r"|npm\s+(?:test|run)|pnpm|yarn\s+test|make|ctest"
     r"|git\s+(?:commit|add|push|pull|checkout|switch|merge|rebase|reset|stash))\b"
 )
 
@@ -102,10 +101,9 @@ def effective_name(tool, args=None):
     return name
 
 
-# Only these three count as adoption. trace is leaving; context (PR #6) did not land.
-# Any other speedread leaf is recorded, not counted.
 _COUNTED_LEAVES = {"read", "search", "map"}
 _MCP_PLUGIN_SPEEDREAD_RE = re.compile(r"^mcp_.+_speedread_(.+)$")
+_MCP_SPEEDREAD_VARIANT_RE = re.compile(r"^mcp_speedread(?:-[^_]+)?_(.+)$")
 
 
 def speedread_leaf(name):
@@ -119,6 +117,9 @@ def speedread_leaf(name):
     m = _MCP_PLUGIN_SPEEDREAD_RE.match(n)
     if m:
         return m.group(1)
+    m = _MCP_SPEEDREAD_VARIANT_RE.match(n)
+    if m:
+        return m.group(1)
     return None
 
 
@@ -127,14 +128,15 @@ def is_counted_speedread_tool(name):
 
 
 def _parse_args_dict(payload):
+    if isinstance(payload, dict):
+        return payload
     if isinstance(payload, str):
         try:
-            payload = json.loads(payload)
+            parsed = json.loads(payload)
+            return parsed if isinstance(parsed, dict) else {"_raw": payload}
         except json.JSONDecodeError:
-            payload = {"_raw": payload}
-    if not isinstance(payload, dict):
-        return {}
-    return payload
+            return {"_raw": payload}
+    return {}
 
 
 def _unwrap_tool_wrapper(tool, args):
@@ -185,9 +187,23 @@ def split_segments(command):
         c = command[i]
         if quote:
             buf.append(c)
-            if c == quote and command[i - 1] != "\\":
-                quote = None
+            if c == quote:
+                if quote == "'":
+                    quote = None
+                else:
+                    bs = 0
+                    j = i - 1
+                    while j >= 0 and command[j] == "\\":
+                        bs += 1
+                        j -= 1
+                    if bs % 2 == 0:
+                        quote = None
             i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            buf.append(c)
+            buf.append(command[i + 1])
+            i += 2
             continue
         if c in ("'", '"'):
             quote = c
@@ -210,13 +226,46 @@ def split_segments(command):
     return [p.strip() for p in parts if p.strip()]
 
 
+_CMD_WRAPPERS = {"sudo", "command", "exec", "time", "env", "nohup", "nice", "timeout", "stdbuf"}
+
+
 def _command_words(segment):
     words = segment.split()
-    while words and (_ENV_ASSIGN.match(words[0]) or words[0] in {"sudo", "command", "exec", "time"}):
-        words = words[1:]
+    while words:
+        w = words[0]
+        if _ENV_ASSIGN.match(w):
+            words = words[1:]
+            continue
+        base = w.rsplit("/", 1)[-1]
+        if base in _CMD_WRAPPERS:
+            words = words[1:]
+            if base == "env":
+                while words and words[0].startswith("-"):
+                    flag = words[0]
+                    words = words[1:]
+                    if flag in {"-u", "--unset", "-C", "--chdir"} and words:
+                        words = words[1:]
+            elif base == "nice":
+                if len(words) >= 2 and words[0] == "-n":
+                    words = words[2:]
+            elif base == "timeout":
+                while words and words[0].startswith("-"):
+                    flag = words[0]
+                    words = words[1:]
+                    if flag in {"-k", "-s", "--kill-after", "--signal"} and words:
+                        words = words[1:]
+                if words and re.match(r"^\d+(?:\.\d+)?[smhd]?$", words[0]):
+                    words = words[1:]
+            elif base == "stdbuf":
+                while words and words[0].startswith("-"):
+                    flag = words[0]
+                    words = words[1:]
+                    if flag in {"-i", "-o", "-e"} and words:
+                        words = words[1:]
+            continue
+        break
     if not words:
         return []
-    # "/usr/bin/cat" → "cat"
     words[0] = words[0].rsplit("/", 1)[-1]
     return words
 
@@ -235,7 +284,7 @@ def _segment_is_reader(segment):
     cmd = words[0]
     if cmd == "git":
         return len(words) > 1 and words[1] in _GIT_READS
-    if cmd == "sed" and any(w in ("-i", "--in-place") or w.startswith("-i") for w in words[1:]):
+    if cmd == "sed" and any(w.startswith("-i") or w == "--in-place" or w.startswith("--in-place=") for w in words[1:]):
         return False
     return cmd in _READERS
 
@@ -357,48 +406,190 @@ def calls_from_copilot(text):
     return calls if saw else None
 
 
-def calls_from_agy(text):
-    """Antigravity ``--output-format stream-json`` NDJSON tool events, or None."""
-    calls, by_id, saw = [], {}, False
-    in_flight = {"PENDING", "RUNNING", "IN_PROGRESS", "WAITING"}
-    for line in text.splitlines():
+_AGY_IN_FLIGHT_STATES = frozenset({"ACTIVE", "PENDING", "RUNNING", "IN_PROGRESS", "WAITING"})
+_AGY_EVENT_KINDS = frozenset({"init", "step_update", "text_delta", "result", "error"})
+
+
+def _first_id(*values):
+    for val in values:
+        if val is not None and val != "":
+            return val
+    return None
+
+
+def _nested_response(obj):
+    if isinstance(obj, dict):
+        return obj.get("response") or ""
+    return ""
+
+
+def parse_agy_stream_events(text):
+    calls = []
+    by_key = {}
+    pending = {}
+    pending_unindexed = {}
+    agent_response_ids = set()
+    agent_response_unindexed = 0
+    answer = ""
+    fallback_answer = ""
+    turn_deltas = []
+    conversation_id = None
+    status = None
+    duration_seconds = None
+    num_turns = None
+    usage = {}
+    bad_lines = 0
+    saw = False
+    turn_epoch = 0
+    seen_tool_in_turn = False
+
+    for line in (text or "").splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
         try:
-            e = json.loads(line)
+            e = json.loads(raw)
         except json.JSONDecodeError:
+            bad_lines += 1
             continue
         if not isinstance(e, dict):
+            bad_lines += 1
             continue
+
         ev = e.get("event")
-        if ev == "result":
+        if ev in _AGY_EVENT_KINDS:
             saw = True
-            continue
-        if ev != "step_update":
-            continue
-        saw = True
-        su = e.get("step_update") or {}
-        info = su.get("tool_info") or {}
-        if su.get("step_type") != "tool" and not (info.get("name") or su.get("tool_name")):
-            continue
-        state = str(su.get("state") or "").upper()
-        if state in in_flight:
-            continue
-        tool = info.get("name") or su.get("tool_name") or "?"
-        params = info.get("parameters") if "parameters" in info else su.get("parameters")
-        call = {"tool": tool, "args": _parse_args_dict(params)}
-        step_id = (
-            su.get("step_index")
-            if su.get("step_index") is not None
-            else (su.get("step_id") or su.get("id") or info.get("tool_call_id") or info.get("call_id"))
-        )
-        if step_id is not None:
-            if step_id in by_id:
-                calls[by_id[step_id]] = call
-            else:
-                by_id[step_id] = len(calls)
-                calls.append(call)
-        else:
-            calls.append(call)
-    return calls if saw else None
+
+        if ev == "step_update":
+            su = e.get("step_update") or {}
+            step_type = su.get("step_type")
+            info = su.get("tool_info") or {}
+            is_tool = step_type == "tool" or bool(info.get("name") or su.get("tool_name"))
+            if is_tool:
+                seen_tool_in_turn = True
+                turn_deltas = []
+                state = str(su.get("state") or "").upper()
+                tool = info.get("name") or su.get("tool_name") or "?"
+                raw_params = info.get("parameters") if info.get("parameters") is not None else su.get("parameters")
+                params = _parse_args_dict(raw_params) if raw_params is not None else {}
+
+                call_id = _first_id(info.get("tool_call_id"), info.get("call_id"))
+                if call_id is not None:
+                    step_key = ("call", call_id)
+                else:
+                    raw_idx = _first_id(su.get("step_index"), su.get("step_id"), su.get("id"))
+                    step_key = ("turn", turn_epoch, raw_idx) if raw_idx is not None else None
+
+                if state in _AGY_IN_FLIGHT_STATES:
+                    if step_key is not None:
+                        if params or step_key not in pending:
+                            pending[step_key] = params
+                    elif params:
+                        pending_unindexed.setdefault(tool, []).append(params)
+                    continue
+
+                if step_key is not None:
+                    prev = pending.pop(step_key, None)
+                    if prev is None and step_key in by_key:
+                        prev = calls[by_key[step_key]]["args"]
+                    if not params and prev:
+                        params = prev
+                else:
+                    prev_list = pending_unindexed.get(tool)
+                    prev = prev_list.pop(0) if prev_list else None
+                    if not params and prev:
+                        params = prev
+
+                record = {"tool": tool, "args": params, "state": state, "su": su, "info": info}
+                if step_key is not None:
+                    if step_key in by_key:
+                        calls[by_key[step_key]] = record
+                    else:
+                        by_key[step_key] = len(calls)
+                        calls.append(record)
+                else:
+                    calls.append(record)
+            elif step_type == "agent_response":
+                if seen_tool_in_turn:
+                    turn_epoch += 1
+                    seen_tool_in_turn = False
+                state = str(su.get("state") or "").upper()
+                if state == "DONE":
+                    step_idx = _first_id(su.get("step_index"), su.get("step_id"), su.get("id"))
+                    if step_idx is not None:
+                        agent_response_ids.add((turn_epoch, step_idx))
+                    else:
+                        agent_response_unindexed += 1
+                td_chunk = su.get("text_delta")
+                if isinstance(td_chunk, str) and td_chunk:
+                    turn_deltas.append(td_chunk)
+                txt = (
+                    su.get("text")
+                    or su.get("content")
+                    or _nested_response(su.get("agent_response"))
+                )
+                if isinstance(txt, str) and txt.strip():
+                    fallback_answer = txt
+                    turn_deltas = []
+            elif step_type in {"planner_response", "assistant", "text", "response"}:
+                txt = (
+                    su.get("text")
+                    or su.get("content")
+                    or _nested_response(su.get("planner_response"))
+                )
+                if isinstance(txt, str) and txt.strip():
+                    fallback_answer = txt
+                    turn_deltas = []
+        elif ev == "text_delta":
+            chunk = e.get("text")
+            if not isinstance(chunk, str):
+                td = e.get("text_delta")
+                if isinstance(td, dict):
+                    chunk = td.get("text")
+                elif isinstance(td, str):
+                    chunk = td
+            if isinstance(chunk, str) and chunk:
+                turn_deltas.append(chunk)
+        elif ev == "result":
+            res = e.get("result") or {}
+            conversation_id = res.get("conversation_id") or conversation_id
+            status = res.get("status") or status
+            if isinstance(res.get("response"), str):
+                answer = res["response"]
+            if res.get("duration_seconds") is not None:
+                duration_seconds = res["duration_seconds"]
+            if res.get("num_turns") is not None:
+                num_turns = res["num_turns"]
+            if isinstance(res.get("usage"), dict):
+                usage = res["usage"]
+
+    streamed = "".join(turn_deltas)
+    if not answer.strip():
+        if streamed.strip():
+            answer = streamed
+        elif fallback_answer.strip():
+            answer = fallback_answer
+
+    return {
+        "saw_agy": saw,
+        "calls": calls,
+        "answer": answer,
+        "conversation_id": conversation_id,
+        "status": status,
+        "duration_seconds": duration_seconds,
+        "num_turns": num_turns,
+        "model_calls": len(agent_response_ids) + agent_response_unindexed,
+        "usage": usage,
+        "bad_lines": bad_lines,
+    }
+
+
+def calls_from_agy(text):
+    """Antigravity ``--output-format stream-json`` NDJSON tool events, or None."""
+    parsed = parse_agy_stream_events(text)
+    if not parsed["saw_agy"]:
+        return None
+    return [{"tool": r["tool"], "args": r["args"]} for r in parsed["calls"]]
 
 
 def calls_from_grok_file(text):

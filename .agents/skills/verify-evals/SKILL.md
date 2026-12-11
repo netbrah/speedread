@@ -44,19 +44,19 @@ Python has no turnkey whole-program deductive verifier, and this repo's host env
 
 ## Coverage record & sync commit
 
-**Sync commit:** `2d5fe9548869380398fcad3d1c63392da6905e57` (`2d5fe95`)
+**Sync commit:** `1be33d566454c0ed3a6f297393aa6067a6604e45` (`1be33d5`, plus `evals/` hardening in PR #37)
 
-Check `git diff 2d5fe95..HEAD -- evals/ src/search.rs src/read.rs src/json.rs src/structural.rs plugins/speedread-netbrah/` to see whether a change touches verified code:
+Check `git diff 1be33d5..HEAD -- evals/ src/search.rs src/read.rs src/json.rs src/structural.rs plugins/speedread-netbrah/` to see whether a change touches verified code:
 
-| File | Covered symbols (lines at `2d5fe95`) | Properties |
+| File | Covered symbols | Properties |
 |---|---|---|
-| `evals/agy_eval.py` | `_IN_FLIGHT_STATES` (44), `_parse_dict` (73–82), `parse_agy_stream` (127–254) | `P1a`, `P1b`, `P1c`, `P1d` |
-| `evals/agy_eval.py` | `copy_repo_snapshot` (257–279), `_inject_speedread_bin` (304–316), `stage_task_fixtures` (398–444), `_write_plugin_shadow` (447–464), `_rebrand_eval_plugin` (467–487), `stage_workspace_plugin` (490–557), `prepare_workspace` (560–588), `run_trial` (610–700) | `P2a`, `P2b`, `P2c`, `P2d` |
-| `evals/agy_eval.py` | `bootstrap_compare` (741–823), `_rec_total_input` (826–833), `_metric_value` (836–839), `summarize` (884–967) | `P4a`, `P4b`, `P4c`, `P4d` |
-| `evals/agy_eval.py` | `grade` (605–607), `_render_log_fixture` (336–360) | `P5a`, `P5b`, `P5c` |
-| `evals/adoption.py` | `calls_from_agy` (360–401), `_parse_args_dict` (129–137), `check_transcript` (317–338) | `P1a`, `P1b`, `P1c`, `P3a` |
-| `evals/adoption.py` | `NATIVE_READ` (68–71), `_RUNNER` (91–95), `speedread_leaf` (111–122), `_unwrap_tool_wrapper` (140–162), `split_segments` (178–210), `_command_words` (213–221), `_segment_is_reader` (231–240), `classify_shell` (243–249), `classify_call` (252–261), `summarize_calls` (264–301) | `P3a`, `P3b`, `P3c` |
-| `evals/agy_roadmap_tasks.json` | All 24 tasks (`graders`, `reference`, `fixtures`) | `P5a`, `P5b`, `P5c` |
+| `evals/agy_eval.py` | `parse_agy_stream` (134–166) | `P1a`, `P1b`, `P1c`, `P1d` |
+| `evals/agy_eval.py` | `copy_repo_snapshot` (169–180), `_inject_speedread_bin` (205–222), `_resolve_contained` (304–323), `_remove_path` (326–330), `stage_task_fixtures` (333–374), `_write_plugin_shadow` (377–392), `_discover_global_plugins` (395–407), `_rebrand_eval_plugin` (410–428), `stage_workspace_plugin` (431–504), `prepare_workspace` (507–535), `run_trial` (567–657) | `P2a`, `P2b`, `P2c`, `P2d` |
+| `evals/agy_eval.py` | `bootstrap_compare` (698–806), `_rec_total_input` (809–816), `_metric_value` (819–822), `summarize` (867–950) | `P4a`, `P4b`, `P4c`, `P4d` |
+| `evals/agy_eval.py` | `grade` (555–564), `_render_log_fixture` (242–266) | `P5a`, `P5b`, `P5c` |
+| `evals/adoption.py` | `_parse_args_dict` (130–139), `check_transcript` (366–387), `parse_agy_stream_events` (426–584), `calls_from_agy` (587–592) | `P1a`, `P1b`, `P1c`, `P1d`, `P3a` |
+| `evals/adoption.py` | `NATIVE_READ` (68–72), `_RUNNER` (90–94), `speedread_leaf` (109–123), `_unwrap_tool_wrapper` (142–164), `split_segments` (180–226), `_command_words` (232–270), `_segment_is_reader` (280–289), `classify_shell` (292–298), `classify_call` (301–310), `summarize_calls` (313–350) | `P3a`, `P3b`, `P3c` |
+| `evals/agy_roadmap_tasks.json` | All 26 tasks (`graders`, `forbidden`, `reference`, `fixtures`) | `P5a`, `P5b`, `P5c` |
 | `evals/agy_scoped_tasks.json` | All 3 tasks (`graders`, `reference`) | `P5a`, `P5c` |
 | `src/search.rs`, `src/read.rs`, `src/json.rs`, `src/structural.rs` | Anchored line numbers for `choose_auto`, `AUTO_MAX_SYMBOLS`, `AUTO_BUDGET_PERCENT`, `MAX_GROUP_BYTES`, `MAX_HITS_PER_FILE`, `MIN_ITEM` | `P5c` |
 | `plugins/speedread-netbrah/` | `mcp_config.json`, `mcp.json`, `.mcp.json`, `rules/`, `scripts/`, `skills/` | `P2a`, `P2b`, `P2c` |
@@ -88,17 +88,17 @@ Check `git diff 2d5fe95..HEAD -- evals/ src/search.rs src/read.rs src/json.rs sr
 - **P4a (Clustered scaling invariance):** Repeating identical trials per task (`R=1` vs `R=5` on `G=12` heterogeneous tasks) must keep bootstrap CI width invariant (ratio within `[0.85, 1.15]`). **Harm:** Flat trial-level resampling pseudo-replicates tasks, shrinking CIs by `~1/sqrt(R)` and fabricating statistical significance.
 - **P4b (Task-pairing invariance):** On `G=16` tasks with heterogeneous scale where `candidate = 0.90 * baseline` on every task, the 95% CI upper bound must stay strictly `< 0.95`. **Harm:** Unpaired resampling lets task-size variance blow the CI past `1.0` (and median CIs to `90.9x`), hiding real speedups.
 - **P4c (Zero-denominator & `None` timeout honesty):** Zero-denominator resamples and `None` timed-out trials must not be silently dropped without reporting missing/dropped counts, nor emit a finite CI for a `None` median ratio. **Harm:** Timeouts and zeros silently bias CIs in favor of whichever condition timed out on hard tasks.
-- **P4d (Token conservation & non-double-counting):** `_rec_total_input` must sum disjoint uncached + cached input tokens, but must never violate `total_input_tokens + output_tokens <= total_tokens` when `input_tokens` already includes `cache_read_tokens`. **Harm:** Inclusive provider reports (like `evals/test_agy_eval.py:202-208`) double-count cache tokens and inflate reported input token cost past `total_tokens`.
+- **P4d (Antigravity disjoint token conservation & cache invariance):** Antigravity reports `total_tokens == input_tokens + output_tokens` (excluding `cache_read_tokens`) while `input_tokens` and `cache_read_tokens` are strictly disjoint. `_rec_total_input` must always sum `input_tokens + (cache_read_tokens or 0)` for both cache-hit (`cache_read_tokens > input_tokens`) and cache-miss records, return `None` when `input_tokens is None`, and preserve explicit saved `total_input_tokens`. **Harm:** Dropping `cache_read_tokens` whenever `total_tokens == input_tokens + output_tokens` silently erases cached prompt cost on real `agy` trials and flips benchmark deltas based on cache hit luck.
 
 ### P5 — Grader witness soundness & repo line-anchor integrity
 
-- **P5a (Oracle completeness):** Every task's `reference` answer across all 27 tasks (`agy_roadmap_tasks.json` + `agy_scoped_tasks.json`) must score `(1.0, True)`. **Harm:** Broken graders reject even the ground-truth oracle answer.
+- **P5a (Oracle completeness):** Every task's `reference` answer across all 29 tasks (`agy_roadmap_tasks.json` + `agy_scoped_tasks.json`) must score `(1.0, True)`. **Harm:** Broken graders reject even the ground-truth oracle answer.
 - **P5b (Adversarial negative-witness rejection):** Concrete wrong answers (omitting `Scaffold`, swapping `7`/`48`, lowercase `f`/`d`/`u`, saying `"no error"`, echoing `"IP-address"`, answering `.gitignore`, or including excluded `context.go`/`*_test.go` files) must fail `grade()`. **Harm:** Loose positive-only case-insensitive regexes award 100% pass rates to wrong or hallucinated answers.
 - **P5c (Pinned repo line-anchor integrity):** Every numeric line anchor in `agy_roadmap_tasks.json` and `agy_scoped_tasks.json` must match the real 1-based line number in `src/` (and `--bench` repos when provided). **Harm:** Drifted line numbers penalize agents that read the actual code and reward stale memorized numbers.
 
-## Status at sync commit `2d5fe95`
+## Status
 
-At `2d5fe95`, **2/18 properties pass** (`P3a`, `P5a`) and **16/18 properties fail** (`P1a`, `P1b`, `P1c`, `P1d`, `P2a`, `P2b`, `P2c`, `P2d`, `P3b`, `P3c`, `P4a`, `P4b`, `P4c`, `P4d`, `P5b`, `P5c`), all with real bugs in `evals/`. Findings stay findings: do not weaken properties to make them pass.
+**18/18 properties pass** (`P1a`–`P5c`, 0 failed) under `--bench <bench-dir> --strict-live`. Findings stay findings: do not weaken properties to make them pass.
 
 ## Bounds & assumptions
 
