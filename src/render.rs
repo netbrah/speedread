@@ -5,9 +5,14 @@
 //! `%6d→` format common in agent harnesses), and the tab keeps content
 //! whitespace unambiguous for exact-match edits.
 
+use std::collections::HashSet;
+
 use crate::lang::LangId;
 use crate::outline::{Outline, SpanKind, Symbol};
 use crate::source::Source;
+
+const MAX_SKELETON_RANGE_LINKS: usize = 4;
+const MAX_OUTLINE_HEADING_LINKS: usize = 3;
 
 /// Lines longer than this are cut (minified/generated content).
 pub const MAX_LINE: usize = 2000;
@@ -136,8 +141,19 @@ pub fn collapse_ranges(outline: &Outline, a: usize, b: usize) -> Vec<(usize, usi
 /// Skeleton: every line of `a..=b` except collapsed bodies, which become a
 /// single `A-B<TAB><indent>⋯` marker naming the elided range.
 pub fn skeleton(src: &Source, outline: &Outline, a: usize, b: usize, numbers: bool) -> String {
+    skeleton_with_links(src, outline, a, b, numbers, &[])
+}
+
+pub fn skeleton_with_links(
+    src: &Source,
+    outline: &Outline,
+    a: usize,
+    b: usize,
+    numbers: bool,
+    links: &[(u32, String)],
+) -> String {
     let ranges = collapse_ranges(outline, a, b);
-    render_elided(src, a, b, numbers, &ranges)
+    render_elided(src, a, b, numbers, &ranges, links)
 }
 
 const SINGLE_LINE_COMMENT_MIN_SAVINGS: usize = 8;
@@ -334,6 +350,17 @@ pub fn compact_skeleton(
     b: usize,
     numbers: bool,
 ) -> String {
+    compact_skeleton_with_links(src, outline, a, b, numbers, &[])
+}
+
+pub fn compact_skeleton_with_links(
+    src: &Source,
+    outline: &Outline,
+    a: usize,
+    b: usize,
+    numbers: bool,
+    links: &[(u32, String)],
+) -> String {
     if src.lines.is_empty() || a > b {
         return String::new();
     }
@@ -343,7 +370,7 @@ pub fn compact_skeleton(
     }
     let bodies = collapse_ranges(outline, a, last);
     if !is_code_lang(src.lang) {
-        return render_elided(src, a, last, numbers, &bodies);
+        return render_elided(src, a, last, numbers, &bodies, links);
     }
     let mut imports: Vec<(usize, usize)> = Vec::new();
     let mut i = a;
@@ -410,7 +437,45 @@ pub fn compact_skeleton(
         }
     }
     merge_adjacent_ranges(&mut ranges);
-    render_elided(src, a, last, numbers, &ranges)
+    render_elided(src, a, last, numbers, &ranges, links)
+}
+
+fn push_link_annotation(out: &mut String, targets: &[&str], cap: usize) {
+    if targets.is_empty() {
+        return;
+    }
+    out.push_str(" → ");
+    let shown = targets.len().min(cap);
+    for (i, t) in targets[..shown].iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(t);
+    }
+    let more = targets.len() - shown;
+    if more > 0 {
+        out.push_str(", +");
+        push_num(out, more);
+    }
+}
+
+fn link_annotation_bytes(targets: &[&str], cap: usize) -> usize {
+    if targets.is_empty() {
+        return 0;
+    }
+    let shown = targets.len().min(cap);
+    let mut bytes = " → ".len();
+    for (i, t) in targets[..shown].iter().enumerate() {
+        if i > 0 {
+            bytes += 2;
+        }
+        bytes += t.len();
+    }
+    let more = targets.len() - shown;
+    if more > 0 {
+        bytes += 3 + digits(more);
+    }
+    bytes
 }
 
 fn render_elided(
@@ -419,6 +484,7 @@ fn render_elided(
     b: usize,
     numbers: bool,
     ranges: &[(usize, usize)],
+    links: &[(u32, String)],
 ) -> String {
     if src.lines.is_empty() || a > b {
         return String::new();
@@ -427,7 +493,7 @@ fn render_elided(
     if a > last {
         return String::new();
     }
-    let mut out = String::with_capacity(src.span_bytes(a, last) / 3 + 64);
+    let mut active: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     let mut i = a;
     let mut ri = 0;
     while i <= last {
@@ -438,62 +504,125 @@ fn render_elided(
             let (x, y) = (ranges[ri].0, ranges[ri].1.min(last));
             ri += 1;
             if marker_bytes(src, x, y, numbers) < rendered_lines_bytes(src, x, y, numbers) {
-                if numbers {
-                    push_num(&mut out, x + 1);
-                    out.push('-');
-                    push_num(&mut out, y + 1);
-                    out.push('\t');
-                }
-                out.push_str(&String::from_utf8_lossy(leading_ws(src.line(x))));
-                out.push_str("⋯\n");
+                active.push((x, y));
                 i = y + 1;
                 continue;
             }
         }
+        i += 1;
+    }
+    let visible_targets: HashSet<&str> = if links.is_empty() {
+        HashSet::new()
+    } else {
+        let mut vis = HashSet::new();
+        for (line, target) in links {
+            let row = *line as usize;
+            if row >= a && row <= last && !range_overlaps(&active, row, row) {
+                vis.insert(target.as_str());
+            }
+        }
+        vis
+    };
+    let mut out = String::with_capacity(src.span_bytes(a, last) / 3 + 64);
+    let mut i = a;
+    for &(x, y) in &active {
+        while i < x {
+            push_line(&mut out, i + 1, src.line(i), numbers, MAX_LINE);
+            i += 1;
+        }
+        if numbers {
+            push_num(&mut out, x + 1);
+            out.push('-');
+            push_num(&mut out, y + 1);
+            out.push('\t');
+        }
+        out.push_str(&String::from_utf8_lossy(leading_ws(src.line(x))));
+        out.push('⋯');
+        if !links.is_empty() {
+            let mut targets: Vec<&str> = Vec::new();
+            for (line, target) in links {
+                let row = *line as usize;
+                if row < x || row > y {
+                    continue;
+                }
+                let t = target.as_str();
+                if !visible_targets.contains(t) && !targets.contains(&t) {
+                    targets.push(t);
+                }
+            }
+            push_link_annotation(&mut out, &targets, MAX_SKELETON_RANGE_LINKS);
+        }
+        out.push('\n');
+        i = y + 1;
+    }
+    while i <= last {
         push_line(&mut out, i + 1, src.line(i), numbers, MAX_LINE);
         i += 1;
     }
     out
 }
 
-/// Outline listing: `A-B<TAB><indent>signature` for symbols inside `a..=b`.
-/// With `max_depth`, deeper symbols are summarized as `(+N members)` on
-/// their shown ancestor, so the listing still covers the whole range.
-pub fn outline_text(outline: &Outline, a: usize, b: usize, max_depth: Option<u16>) -> String {
-    let idx: Vec<usize> = (0..outline.symbols.len())
-        .filter(|&i| {
-            let s = &outline.symbols[i];
-            s.start as usize >= a && s.end as usize <= b
-        })
-        .collect();
-    let base = idx
-        .iter()
-        .map(|&i| outline.symbols[i].depth)
-        .min()
-        .unwrap_or(0);
-    let limit = max_depth.map(|d| base + d);
-    let mut hidden = vec![0usize; outline.symbols.len()];
-    if let Some(l) = limit {
-        for &i in &idx {
-            if outline.symbols[i].depth > l {
-                // Attribute to the nearest shown ancestor.
-                let mut p = outline.symbols[i].parent;
-                while let Some(pi) = p {
-                    if outline.symbols[pi as usize].depth <= l {
-                        hidden[pi as usize] += 1;
-                        break;
-                    }
-                    p = outline.symbols[pi as usize].parent;
-                }
-            }
-        }
+fn assign_shown_links<'a>(
+    outline: &Outline,
+    a: usize,
+    b: usize,
+    shown: &[bool],
+    links: &'a [(u32, String)],
+) -> Vec<Vec<&'a str>> {
+    let mut sym_links: Vec<Vec<&'a str>> = vec![Vec::new(); outline.symbols.len()];
+    if links.is_empty() {
+        return sym_links;
     }
-    let mut out = String::with_capacity(idx.len() * 48);
-    for &i in &idx {
-        let s: &Symbol = &outline.symbols[i];
-        if limit.is_some_and(|l| s.depth > l) {
+    for (line, target) in links {
+        let row = *line as usize;
+        if row < a || row > b {
             continue;
         }
+        let mut cur = outline.innermost_at(*line);
+        while let Some(ci) = cur {
+            if shown[ci] {
+                let list = &mut sym_links[ci];
+                if !list.contains(&target.as_str()) {
+                    list.push(target.as_str());
+                }
+                break;
+            }
+            cur = outline.symbols[ci].parent.map(|p| p as usize);
+        }
+    }
+    sym_links
+}
+
+fn render_outline_shown(
+    outline: &Outline,
+    idx: &[usize],
+    a: usize,
+    b: usize,
+    base: u16,
+    shown: &[bool],
+    links: &[(u32, String)],
+) -> String {
+    let mut hidden = vec![0usize; outline.symbols.len()];
+    for &i in idx {
+        if shown[i] {
+            continue;
+        }
+        let mut p = outline.symbols[i].parent;
+        while let Some(pi) = p {
+            if shown[pi as usize] {
+                hidden[pi as usize] += 1;
+                break;
+            }
+            p = outline.symbols[pi as usize].parent;
+        }
+    }
+    let sym_links = assign_shown_links(outline, a, b, shown, links);
+    let mut out = String::with_capacity(idx.len() * 48);
+    for &i in idx {
+        if !shown[i] {
+            continue;
+        }
+        let s: &Symbol = &outline.symbols[i];
         push_num(&mut out, s.start as usize + 1);
         out.push('-');
         push_num(&mut out, s.end as usize + 1);
@@ -511,15 +640,61 @@ pub fn outline_text(outline: &Outline, a: usize, b: usize, max_depth: Option<u16
                 " members)"
             });
         }
+        push_link_annotation(&mut out, &sym_links[i], MAX_OUTLINE_HEADING_LINKS);
         out.push('\n');
     }
     out
+}
+
+/// Outline listing: `A-B<TAB><indent>signature` for symbols inside `a..=b`.
+/// With `max_depth`, deeper symbols are summarized as `(+N members)` on
+/// their shown ancestor, so the listing still covers the whole range.
+pub fn outline_text(outline: &Outline, a: usize, b: usize, max_depth: Option<u16>) -> String {
+    outline_text_with_links(outline, a, b, max_depth, &[])
+}
+
+pub fn outline_text_with_links(
+    outline: &Outline,
+    a: usize,
+    b: usize,
+    max_depth: Option<u16>,
+    links: &[(u32, String)],
+) -> String {
+    let idx: Vec<usize> = (0..outline.symbols.len())
+        .filter(|&i| {
+            let s = &outline.symbols[i];
+            s.start as usize >= a && s.end as usize <= b
+        })
+        .collect();
+    let base = idx
+        .iter()
+        .map(|&i| outline.symbols[i].depth)
+        .min()
+        .unwrap_or(0);
+    let limit = max_depth.map(|d| base + d);
+    let mut shown = vec![false; outline.symbols.len()];
+    for &i in &idx {
+        if limit.is_none_or(|l| outline.symbols[i].depth <= l) {
+            shown[i] = true;
+        }
+    }
+    render_outline_shown(outline, &idx, a, b, base, &shown, links)
 }
 
 /// Outline fitted to `max_bytes`: every top-level symbol, then nested
 /// members breadth-first while they fit; hidden members are counted on their
 /// nearest shown ancestor as `(+N members)`. Always covers the whole range.
 pub fn outline_fit(outline: &Outline, a: usize, b: usize, max_bytes: usize) -> String {
+    outline_fit_with_links(outline, a, b, max_bytes, &[])
+}
+
+pub fn outline_fit_with_links(
+    outline: &Outline,
+    a: usize,
+    b: usize,
+    max_bytes: usize,
+    links: &[(u32, String)],
+) -> String {
     let idx: Vec<usize> = (0..outline.symbols.len())
         .filter(|&i| {
             let s = &outline.symbols[i];
@@ -536,7 +711,18 @@ pub fn outline_fit(outline: &Outline, a: usize, b: usize, max_bytes: usize) -> S
         .map(|&i| outline.symbols[i].depth)
         .max()
         .unwrap_or(0);
-    let line_cost = |s: &Symbol| s.label.len() + 16 + 2 * (s.depth - base) as usize;
+    let mut all_in_idx = vec![false; outline.symbols.len()];
+    for &i in &idx {
+        all_in_idx[i] = true;
+    }
+    let direct_links = assign_shown_links(outline, a, b, &all_in_idx, links);
+    let line_cost = |i: usize| {
+        let s = &outline.symbols[i];
+        s.label.len()
+            + 16
+            + 2 * (s.depth - base) as usize
+            + link_annotation_bytes(&direct_links[i], MAX_OUTLINE_HEADING_LINKS)
+    };
     let mut shown = vec![false; outline.symbols.len()];
     let mut used = 0usize;
     'levels: for d in base..=max_depth {
@@ -545,7 +731,7 @@ pub fn outline_fit(outline: &Outline, a: usize, b: usize, max_bytes: usize) -> S
             if s.depth != d {
                 continue;
             }
-            let c = line_cost(s);
+            let c = line_cost(i);
             if d > base && used + c > max_bytes {
                 break 'levels;
             }
@@ -553,44 +739,25 @@ pub fn outline_fit(outline: &Outline, a: usize, b: usize, max_bytes: usize) -> S
             used += c;
         }
     }
-    let mut hidden = vec![0usize; outline.symbols.len()];
-    for &i in &idx {
-        if shown[i] {
-            continue;
-        }
-        let mut p = outline.symbols[i].parent;
-        while let Some(pi) = p {
-            if shown[pi as usize] {
-                hidden[pi as usize] += 1;
+    let mut out = render_outline_shown(outline, &idx, a, b, base, &shown, links);
+    if !links.is_empty() {
+        while out.len() > max_bytes {
+            let Some(deepest) = idx
+                .iter()
+                .copied()
+                .filter(|&i| shown[i] && outline.symbols[i].depth > base)
+                .map(|i| outline.symbols[i].depth)
+                .max()
+            else {
                 break;
+            };
+            for &i in &idx {
+                if outline.symbols[i].depth == deepest {
+                    shown[i] = false;
+                }
             }
-            p = outline.symbols[pi as usize].parent;
+            out = render_outline_shown(outline, &idx, a, b, base, &shown, links);
         }
-    }
-    let mut out = String::with_capacity(used + 64);
-    for &i in &idx {
-        if !shown[i] {
-            continue;
-        }
-        let s = &outline.symbols[i];
-        push_num(&mut out, s.start as usize + 1);
-        out.push('-');
-        push_num(&mut out, s.end as usize + 1);
-        out.push('\t');
-        for _ in base..s.depth {
-            out.push_str("  ");
-        }
-        out.push_str(&s.label);
-        if hidden[i] > 0 {
-            out.push_str(" (+");
-            push_num(&mut out, hidden[i]);
-            out.push_str(if hidden[i] == 1 {
-                " member)"
-            } else {
-                " members)"
-            });
-        }
-        out.push('\n');
     }
     out
 }

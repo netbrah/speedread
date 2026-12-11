@@ -536,7 +536,7 @@ class TasksAndGradingTests(unittest.TestCase):
     def test_roadmap_tasks_are_valid_unprompted_and_stageable(self):
         suite = json.loads((HERE / "agy_roadmap_tasks.json").read_text())
         tasks = suite["tasks"]
-        self.assertEqual(len(tasks), 24)
+        self.assertEqual(len(tasks), 26)
         ids = [t["id"] for t in tasks]
         self.assertEqual(len(ids), len(set(ids)))
 

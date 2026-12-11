@@ -5,6 +5,24 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ResolvedMdTarget {
+    File(PathBuf),
+    Dir(PathBuf),
+}
+
+impl ResolvedMdTarget {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::File(p) | Self::Dir(p) => p,
+        }
+    }
+
+    pub fn is_dir(&self) -> bool {
+        matches!(self, Self::Dir(_))
+    }
+}
+
 #[derive(Debug)]
 pub enum PathError {
     NotFound(PathBuf),
@@ -344,19 +362,120 @@ impl Workspace {
             || self.deps.iter().any(|r| canon.starts_with(r))
     }
 
-    pub fn resolve_relative_file(&self, from_file: &Path, target: &str) -> Option<PathBuf> {
-        if target.is_empty() || Path::new(target).is_absolute() {
+    pub fn resolve_markdown_target(
+        &self,
+        from_file: &Path,
+        target: &str,
+    ) -> Option<ResolvedMdTarget> {
+        if target.is_empty()
+            || target.starts_with('~')
+            || target.starts_with('/')
+            || target.starts_with('\\')
+            || target.as_bytes().get(1) == Some(&b':')
+            || Path::new(target)
+                .components()
+                .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+        {
             return None;
         }
-        let joined = normalize(&from_file.parent()?.join(target));
-        let canon = joined.canonicalize().ok()?;
+        let dir_only = target.ends_with('/') || target.ends_with('\\');
+        let trimmed = target.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            return None;
+        }
+        let parent = from_file.parent()?;
+        let direct = parent.join(trimmed);
+        if direct.symlink_metadata().is_ok() {
+            return self.check_md_candidate(direct, None, dir_only);
+        }
+        if target.split(['/', '\\']).any(|s| s == "." || s == "..") {
+            return None;
+        }
+        let root = self.containing_root(from_file)?;
+        self.check_md_candidate(root.join(trimmed), Some(&root), dir_only)
+    }
+
+    pub fn display_md_target(&self, target: &ResolvedMdTarget, anchor: Option<&str>) -> String {
+        let mut disp = self.display(target.path());
+        match target {
+            ResolvedMdTarget::Dir(_) => {
+                if !disp.ends_with('/') {
+                    disp.push('/');
+                }
+            }
+            ResolvedMdTarget::File(_) => {
+                if let Some(a) = anchor {
+                    disp.push('#');
+                    disp.push_str(a);
+                }
+            }
+        }
+        disp
+    }
+
+    fn check_md_candidate(
+        &self,
+        candidate: PathBuf,
+        contain_root: Option<&Path>,
+        dir_only: bool,
+    ) -> Option<ResolvedMdTarget> {
+        let canon = candidate.canonicalize().ok()?;
         if !self.allowed(&canon) {
             return None;
         }
-        if !std::fs::metadata(&canon).ok()?.is_file() {
+        if let Some(root) = contain_root
+            && !canon.starts_with(root)
+        {
             return None;
         }
-        Some(canon)
+        let meta = std::fs::metadata(&canon).ok()?;
+        if meta.is_dir() {
+            Some(ResolvedMdTarget::Dir(canon))
+        } else if !dir_only && meta.is_file() {
+            Some(ResolvedMdTarget::File(canon))
+        } else {
+            None
+        }
+    }
+
+    fn containing_root(&self, from_file: &Path) -> Option<PathBuf> {
+        let valid_root =
+            |p: &Path| p.parent().is_some() && Some(p) != self.home.as_deref() && self.allowed(p);
+        let mut best: Option<PathBuf> = None;
+        let mut consider = |cand: PathBuf| {
+            if from_file.starts_with(&cand)
+                && valid_root(&cand)
+                && best
+                    .as_ref()
+                    .is_none_or(|b| cand.as_os_str().len() > b.as_os_str().len())
+            {
+                best = Some(cand);
+            }
+        };
+        if let Some(b) = &self.base {
+            consider(b.clone());
+        }
+        {
+            let roots = self.roots.read();
+            for r in roots.iter() {
+                if !(self.implicit_slash && r == Path::new("/")) {
+                    consider(r.clone());
+                }
+            }
+        }
+        let start = from_file.parent()?;
+        let mut cur = Some(start);
+        while let Some(d) = cur {
+            if d.parent().is_none() || Some(d) == self.home.as_deref() {
+                break;
+            }
+            if d.join(".git").symlink_metadata().is_ok() {
+                consider(d.to_path_buf());
+                break;
+            }
+            cur = d.parent();
+        }
+        best
     }
 
     /// Shortest unambiguous display form: base-relative, `~/…`, or absolute.
@@ -565,6 +684,96 @@ mod tests {
         let view = strict.clone();
         strict.set_client_roots(vec![d.clone()]);
         assert_eq!(view.base(), Some(d.clone()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn resolve_markdown_target_handles_relative_root_fallback_dirs_and_boundaries() {
+        let d = tmp("md-resolve");
+        std::fs::create_dir_all(d.join("ws/docs/harness")).unwrap();
+        std::fs::create_dir_all(d.join("ws/skills/ops/playbooks")).unwrap();
+        std::fs::write(d.join("outside.md"), "# outside\n").unwrap();
+        std::fs::write(d.join("ws/docs/harness/antigravity.md"), "# harness\n").unwrap();
+        std::fs::write(d.join("ws/skills/ops/SKILL.md"), "# ops\n").unwrap();
+        std::fs::write(d.join("ws/skills/ops/playbooks/proto.md"), "# proto\n").unwrap();
+
+        let ws_root = d.join("ws");
+        let skill = ws_root.join("skills/ops/SKILL.md");
+        let ws = Workspace::with_options(vec![ws_root.clone()], false, false, true).unwrap();
+
+        assert_eq!(
+            ws.resolve_markdown_target(&skill, "playbooks/proto.md"),
+            Some(ResolvedMdTarget::File(
+                ws_root.join("skills/ops/playbooks/proto.md")
+            ))
+        );
+        assert_eq!(
+            ws.resolve_markdown_target(&skill, "docs/harness/antigravity.md"),
+            Some(ResolvedMdTarget::File(
+                ws_root.join("docs/harness/antigravity.md")
+            ))
+        );
+        assert_eq!(
+            ws.resolve_markdown_target(&skill, "./docs/harness/antigravity.md"),
+            None
+        );
+        assert_eq!(
+            ws.resolve_markdown_target(&skill, "../docs/harness/antigravity.md"),
+            None
+        );
+        let dir = ws
+            .resolve_markdown_target(&skill, "playbooks/")
+            .expect("dir resolves");
+        assert_eq!(
+            dir,
+            ResolvedMdTarget::Dir(ws_root.join("skills/ops/playbooks"))
+        );
+        assert_eq!(
+            ws.display_md_target(&dir, Some("ignored")),
+            "skills/ops/playbooks/"
+        );
+        assert_eq!(
+            ws.resolve_markdown_target(&skill, "playbooks/proto.md/"),
+            None
+        );
+        assert_eq!(
+            ws.resolve_markdown_target(&skill, "../../../outside.md"),
+            None
+        );
+        assert_eq!(
+            ws.resolve_markdown_target(&skill, "docs/../../outside.md"),
+            None
+        );
+        assert_eq!(ws.resolve_markdown_target(&skill, "nonexistent/.."), None);
+        assert_eq!(
+            ws.resolve_markdown_target(&skill, "nonexistent/../SKILL.md"),
+            None
+        );
+        assert_eq!(
+            ws.resolve_markdown_target(&skill, "docs/./harness/antigravity.md"),
+            None
+        );
+        for rejected in [".", "..", "./", "../", "\\foo", "C:foo"] {
+            assert_eq!(ws.resolve_markdown_target(&skill, rejected), None);
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(d.join("outside.md"), ws_root.join("escape_root.md"))
+                .unwrap();
+            let unrestricted =
+                Workspace::with_options(vec![ws_root.clone()], true, false, true).unwrap();
+            assert_eq!(
+                unrestricted.resolve_markdown_target(&skill, "escape_root.md"),
+                None
+            );
+            let fifo = ws_root.join("skills/ops/pipe.md");
+            let status = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if status.is_ok_and(|s| s.success()) {
+                assert_eq!(ws.resolve_markdown_target(&skill, "pipe.md"), None);
+            }
+        }
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }

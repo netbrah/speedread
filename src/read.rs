@@ -188,6 +188,7 @@ struct Doc {
     levels: Vec<Level>,
     level: usize,
     outline: Option<Arc<Outline>>,
+    md_links: Option<Vec<(u32, String)>>,
     collapse_kind: Option<CollapseKind>,
     collapsed: Option<Option<String>>,
     skeleton: Option<String>,
@@ -234,23 +235,49 @@ impl Doc {
         self.levels[self.level]
     }
 
-    fn render_view(&mut self, numbers: bool) {
+    fn ensure_md_links(&mut self, e: &Engine) {
+        if self.md_links.is_some() {
+            return;
+        }
+        if self.src.lang != Some(LangId::Markdown) {
+            self.md_links = Some(Vec::new());
+            return;
+        }
+        let links = self
+            .outline
+            .as_ref()
+            .map(|o| resolve_md_links(&e.ws, &self.src, o))
+            .unwrap_or_default();
+        self.md_links = Some(links);
+    }
+
+    fn render_view(&mut self, e: &Engine, numbers: bool) {
         match self.level() {
-            Level::Skeleton if self.skeleton.is_none() => {
+            Level::Skeleton if self.skeleton.is_none() && self.outline.is_some() => {
+                self.ensure_md_links(e);
+                let links = self.md_links.as_deref().unwrap_or(&[]);
                 if let Some(o) = &self.outline {
-                    self.skeleton = Some(render::skeleton(&self.src, o, self.a, self.b, numbers));
-                }
-            }
-            Level::Compact if self.compact.is_none() => {
-                if let Some(o) = &self.outline {
-                    self.compact = Some(render::compact_skeleton(
-                        &self.src, o, self.a, self.b, numbers,
+                    self.skeleton = Some(render::skeleton_with_links(
+                        &self.src, o, self.a, self.b, numbers, links,
                     ));
                 }
             }
-            Level::Outline if self.outline_text.is_none() => {
+            Level::Compact if self.compact.is_none() && self.outline.is_some() => {
+                self.ensure_md_links(e);
+                let links = self.md_links.as_deref().unwrap_or(&[]);
                 if let Some(o) = &self.outline {
-                    self.outline_text = Some(render::outline_text(o, self.a, self.b, None));
+                    self.compact = Some(render::compact_skeleton_with_links(
+                        &self.src, o, self.a, self.b, numbers, links,
+                    ));
+                }
+            }
+            Level::Outline if self.outline_text.is_none() && self.outline.is_some() => {
+                self.ensure_md_links(e);
+                let links = self.md_links.as_deref().unwrap_or(&[]);
+                if let Some(o) = &self.outline {
+                    self.outline_text = Some(render::outline_text_with_links(
+                        o, self.a, self.b, None, links,
+                    ));
                 }
             }
             _ => {}
@@ -278,8 +305,8 @@ impl Doc {
         ));
     }
 
-    fn cost_bytes(&mut self, numbers: bool) -> usize {
-        self.render_view(numbers);
+    fn cost_bytes(&mut self, e: &Engine, numbers: bool) -> usize {
+        self.render_view(e, numbers);
         HEADER_EST
             + match self.level() {
                 Level::Full => numbered_bytes(&self.src, self.a, self.b, numbers),
@@ -364,7 +391,7 @@ impl Item {
                     e.estimate(text.as_bytes()) + e.tokens(HEADER_EST)
                 } else {
                     let bpt = e.bpt_for(&d.src, numbers);
-                    (d.cost_bytes(numbers) as f32 / bpt).ceil() as usize
+                    (d.cost_bytes(e, numbers) as f32 / bpt).ceil() as usize
                 }
             }
             Body::Big(b) => {
@@ -392,9 +419,9 @@ impl Item {
         matches!(&self.body, Body::Doc(d) if d.level + 1 < d.levels.len())
     }
 
-    fn degrade(&mut self, numbers: bool) {
+    fn degrade(&mut self, e: &Engine, numbers: bool) {
         if let Body::Doc(d) = &mut self.body {
-            let before = d.cost_bytes(numbers);
+            let before = d.cost_bytes(e, numbers);
             let prev = d.level;
             d.level += 1;
             if d.level() == Level::Collapsed {
@@ -417,7 +444,7 @@ impl Item {
             while matches!(d.level(), Level::Skeleton | Level::Compact)
                 && d.level + 1 < d.levels.len()
             {
-                if d.cost_bytes(numbers) * 10 >= before * 9 {
+                if d.cost_bytes(e, numbers) * 10 >= before * 9 {
                     d.level += 1;
                 } else {
                     break;
@@ -486,6 +513,7 @@ impl Ctx<'_> {
             levels: vec![Level::Full],
             level: 0,
             outline: None,
+            md_links: None,
             collapse_kind: None,
             collapsed: None,
             skeleton: None,
@@ -1329,7 +1357,7 @@ fn fit(e: &Engine, items: &mut [Item], budget: usize, numbers: bool) {
                         }
                     }
                 }
-                items[i].degrade(numbers)
+                items[i].degrade(e, numbers)
             }
             None => break,
         }
@@ -1492,10 +1520,9 @@ fn render_item(
             None => out.push_str(s),
         },
         Body::Doc(d) => {
-            let item_start = out.len();
-            d.render_view(numbers);
+            d.render_view(e, numbers);
             e.remember(&d.src);
-            match d.level() {
+            let cut_min_row = match d.level() {
                 Level::Collapsed => {
                     let est_header_len = d.header().len();
                     let max = limit_bytes.map(|m| m.saturating_sub(est_header_len + 90));
@@ -1514,12 +1541,13 @@ fn render_item(
                         out.push('\n');
                         flags.collapsed = true;
                         out.push_str(&text);
+                        None
                     } else {
                         d.level = 0;
                         let header = d.header();
                         out.push_str(&header);
                         out.push('\n');
-                        render_full(d, numbers, max, out, flags);
+                        render_full(d, numbers, max, out, flags)
                     }
                 }
                 Level::Full => {
@@ -1527,7 +1555,7 @@ fn render_item(
                     out.push_str(&header);
                     out.push('\n');
                     let max = limit_bytes.map(|m| m.saturating_sub(header.len() + 90));
-                    render_full(d, numbers, max, out, flags);
+                    render_full(d, numbers, max, out, flags)
                 }
                 Level::Skeleton | Level::Compact | Level::Outline => {
                     let header = d.header();
@@ -1549,7 +1577,8 @@ fn render_item(
                     let fitted;
                     let text = match (d.level(), max, &d.outline) {
                         (Level::Outline, Some(m), Some(o)) if text.len() > m => {
-                            fitted = render::outline_fit(o, d.a, d.b, m);
+                            let links = d.md_links.as_deref().unwrap_or(&[]);
+                            fitted = render::outline_fit_with_links(o, d.a, d.b, m, links);
                             fitted.as_str()
                         }
                         _ => text,
@@ -1560,39 +1589,38 @@ fn render_item(
                             out.push_str(cut);
                             if was_cut {
                                 flags.truncated = true;
-                                let next = cut.lines().count();
-                                let _ = next;
                                 out.push_str(&format!(
                                     "⋯ truncated; read narrower ranges such as {}:A-B{}\n",
                                     d.disp,
                                     if is_sk { " or use mode=outline" } else { "" }
                                 ));
+                                if !is_sk {
+                                    outline_cut_start_row(&text[cut.len()..])
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
                             }
                         }
-                        None => out.push_str(text),
+                        None => {
+                            out.push_str(text);
+                            None
+                        }
                     }
                 }
-            }
-            if d.src.lang == Some(LangId::Markdown)
+            };
+            if let Some(min_row) = cut_min_row
+                && d.src.lang == Some(LangId::Markdown)
                 && !d.is_append_diff
-                && matches!(
-                    d.level(),
-                    Level::Full | Level::Skeleton | Level::Compact | Level::Outline
-                )
+                && min_row <= d.b
             {
                 let used_total = e.estimate(out.as_bytes());
                 let reserve = footer_reserve_tokens(flags, &rb.future_flags, rb.omitted_tokens);
-                let total_rem = rb
+                let avail_tokens = rb
                     .budget_tokens
                     .saturating_sub(used_total + rb.remaining_tokens + reserve);
-                let avail_tokens = match it.limit {
-                    Some(lim) => {
-                        let item_used = e.estimate(&out.as_bytes()[item_start..]);
-                        lim.saturating_sub(item_used).min(total_rem)
-                    }
-                    None => total_rem,
-                };
-                push_markdown_links(e, d, avail_tokens, out);
+                push_markdown_links(e, d, min_row, avail_tokens, out);
             }
         }
         Body::Big(b) => render_big(
@@ -1607,34 +1635,61 @@ fn render_item(
 
 const MAX_TRAILER_LINKS: usize = 12;
 
-fn push_markdown_links(e: &Engine, d: &mut Doc, avail_tokens: usize, out: &mut String) {
+fn outline_cut_start_row(omitted: &str) -> Option<usize> {
+    let first = omitted.lines().next()?;
+    let range = first.split('\t').next()?;
+    let start1: usize = range.split('-').next()?.parse().ok()?;
+    Some(start1.saturating_sub(1))
+}
+
+fn resolve_md_links(ws: &Workspace, src: &Source, outline: &Outline) -> Vec<(u32, String)> {
+    if src.lang != Some(LangId::Markdown) || outline.links.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for link in &outline.links {
+        let Some(resolved) = ws.resolve_markdown_target(&src.path, &link.target) else {
+            continue;
+        };
+        let disp = ws.display_md_target(&resolved, link.anchor.as_deref());
+        out.push((link.line, disp));
+    }
+    out
+}
+
+fn push_markdown_links(
+    e: &Engine,
+    d: &mut Doc,
+    min_row: usize,
+    avail_tokens: usize,
+    out: &mut String,
+) {
     if avail_tokens == 0 {
         return;
     }
     ensure_outline(e, d);
-    let Some(outline) = d.outline.as_ref() else {
+    d.ensure_md_links(e);
+    let Some(links) = d.md_links.as_deref() else {
         return;
     };
-    if outline.links.is_empty() {
+    if links.is_empty() {
         return;
     }
-    let mut seen = HashSet::new();
-    let mut targets = Vec::new();
-    for link in &outline.links {
-        let line = link.line as usize;
-        if line < d.a || line > d.b {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (line, disp) in links {
+        let row = *line as usize;
+        if row >= d.a && row < min_row {
+            seen.insert(disp.as_str());
+        }
+    }
+    let mut targets: Vec<&str> = Vec::new();
+    for (line, disp) in links {
+        let row = *line as usize;
+        if row < min_row || row > d.b {
             continue;
         }
-        let Some(resolved) = e.ws.resolve_relative_file(&d.src.path, &link.target) else {
-            continue;
-        };
-        let mut disp = e.ws.display(&resolved);
-        if let Some(anchor) = &link.anchor {
-            disp.push('#');
-            disp.push_str(anchor);
-        }
-        if seen.insert(disp.clone()) {
-            targets.push(disp);
+        if seen.insert(disp.as_str()) {
+            targets.push(disp.as_str());
         }
     }
     if targets.is_empty() {
@@ -1649,7 +1704,7 @@ fn push_markdown_links(e: &Engine, d: &mut Doc, avail_tokens: usize, out: &mut S
 
 fn format_links_trailer(
     e: &Engine,
-    targets: &[String],
+    targets: &[&str],
     needs_nl: bool,
     avail_tokens: usize,
 ) -> Option<String> {
@@ -1675,7 +1730,13 @@ fn format_links_trailer(
     None
 }
 
-fn render_full(d: &Doc, numbers: bool, max: Option<usize>, out: &mut String, flags: &mut Flags) {
+fn render_full(
+    d: &Doc,
+    numbers: bool,
+    max: Option<usize>,
+    out: &mut String,
+    flags: &mut Flags,
+) -> Option<usize> {
     let src = &d.src;
     let max_line = if d.full_mode || !d.whole {
         MAX_LINE_FULL
@@ -1684,7 +1745,7 @@ fn render_full(d: &Doc, numbers: bool, max: Option<usize>, out: &mut String, fla
     };
     let Some(max) = max else {
         push_lines(out, src, d.a, d.b, numbers, max_line, usize::MAX);
-        return;
+        return None;
     };
     flags.truncated = true;
     if d.head_tail {
@@ -1692,7 +1753,7 @@ fn render_full(d: &Doc, numbers: bool, max: Option<usize>, out: &mut String, fla
         let tail = max - head;
         let h_last = push_lines(out, src, d.a, d.b, numbers, max_line, head).unwrap_or(d.a);
         if h_last >= d.b {
-            return;
+            return None;
         }
         let mut t = d.b;
         while t > h_last + 1 && numbered_bytes(src, t - 1, d.b, numbers) <= tail {
@@ -1710,6 +1771,7 @@ fn render_full(d: &Doc, numbers: bool, max: Option<usize>, out: &mut String, fla
             ));
         }
         push_lines(out, src, t, d.b, numbers, max_line, usize::MAX);
+        None
     } else {
         let last = push_lines(out, src, d.a, d.b, numbers, max_line, max).unwrap_or(d.a);
         if last < d.b {
@@ -1719,6 +1781,9 @@ fn render_full(d: &Doc, numbers: bool, max: Option<usize>, out: &mut String, fla
                 last + 2,
                 d.b + 1
             ));
+            Some(last + 1)
+        } else {
+            None
         }
     }
 }
