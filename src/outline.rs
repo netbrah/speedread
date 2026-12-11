@@ -712,6 +712,7 @@ pub fn parse_outline_with_tree(
         file_attrs: Vec::new(),
         spans: Vec::new(),
         elide_comments: Vec::new(),
+        doc_lines: Vec::new(),
     };
     let root = tree.root_node();
     ex.extract_file_metadata(root);
@@ -749,6 +750,20 @@ struct Def<'t> {
     scan: Option<Node<'t>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DocLineKind {
+    OuterSlash,
+    InnerSlash,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DocLineEntry {
+    row: u32,
+    kind: DocLineKind,
+    indent: u32,
+    has_text: bool,
+}
+
 struct Extractor<'a> {
     lang: LangId,
     src: &'a [u8],
@@ -760,6 +775,7 @@ struct Extractor<'a> {
     file_attrs: Vec<String>,
     spans: Vec<ByteSpan>,
     elide_comments: Vec<(u32, u32)>,
+    doc_lines: Vec<DocLineEntry>,
 }
 
 const MAX_NAME: usize = 120;
@@ -2231,7 +2247,41 @@ impl<'a> Extractor<'a> {
                 }
             }
         }
+        self.elide_doc_line_continuations();
         merge_line_ranges(&mut self.elide_comments);
+    }
+
+    fn elide_doc_line_continuations(&mut self) {
+        if self.doc_lines.len() < 2 {
+            return;
+        }
+        self.doc_lines.sort_unstable_by_key(|e| e.row);
+        self.doc_lines.dedup_by_key(|e| e.row);
+        let mut i = 0;
+        while i < self.doc_lines.len() {
+            let head = self.doc_lines[i];
+            let mut j = i;
+            while j + 1 < self.doc_lines.len() {
+                let next = self.doc_lines[j + 1];
+                if next.row == self.doc_lines[j].row + 1
+                    && next.kind == head.kind
+                    && next.indent == head.indent
+                {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if j > i {
+                let summary_idx = (i..=j).find(|&k| self.doc_lines[k].has_text).unwrap_or(i);
+                let tail_start = self.doc_lines[summary_idx].row + 1;
+                let tail_end = self.doc_lines[j].row;
+                if tail_start <= tail_end {
+                    self.elide_comments.push((tail_start, tail_end));
+                }
+            }
+            i = j + 1;
+        }
     }
 
     fn handle_comment_node(&mut self, node: Node<'_>) {
@@ -2252,12 +2302,31 @@ impl<'a> Extractor<'a> {
             SpanKind::Comment
         };
         self.push_span(node.start_byte(), node.end_byte(), kind);
-        if kind == SpanKind::Comment
-            && !is_non_elidable_doc_comment(self.lang, orig)
-            && self.is_whole_line_node(node)
-        {
-            self.elide_comments
-                .push((node.start_position().row as u32, end_row(node) as u32));
+        if kind != SpanKind::Comment || !self.is_whole_line_node(node) {
+            return;
+        }
+        let sr = node.start_position().row as u32;
+        let er = end_row(node) as u32;
+        if sr == er {
+            if let Some((doc_kind, has_text)) = line_doc_comment(self.lang, orig) {
+                self.doc_lines.push(DocLineEntry {
+                    row: sr,
+                    kind: doc_kind,
+                    indent: node.start_position().column as u32,
+                    has_text,
+                });
+                return;
+            }
+            if is_block_doc_comment(self.lang, orig) {
+                return;
+            }
+            self.elide_comments.push((sr, er));
+        } else if is_block_doc_comment(self.lang, orig) {
+            if let Some(tail_start) = block_doc_elide_start(sr, er, orig) {
+                self.elide_comments.push((tail_start, er));
+            }
+        } else {
+            self.elide_comments.push((sr, er));
         }
     }
 
@@ -2939,7 +3008,7 @@ fn is_directive_comment(lang: LangId, raw: &str) -> bool {
                 || t.contains("rustfmt::")
         }
         LangId::TypeScript | LangId::Tsx | LangId::JavaScript => {
-            t.starts_with("///")
+            is_ts_triple_slash_directive(t)
                 || t.contains("@ts-expect-error")
                 || t.contains("@ts-ignore")
                 || t.contains("@ts-nocheck")
@@ -2979,12 +3048,70 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
-fn is_non_elidable_doc_comment(lang: LangId, raw: &str) -> bool {
+fn is_ts_triple_slash_directive(trimmed: &str) -> bool {
+    trimmed
+        .strip_prefix("///")
+        .is_some_and(|rest| rest.trim_start().starts_with('<'))
+}
+
+fn line_doc_comment(lang: LangId, raw: &str) -> Option<(DocLineKind, bool)> {
     let t = raw.trim_start();
-    if t.starts_with("///") {
+    if lang == LangId::Rust
+        && let Some(rest) = t.strip_prefix("//!")
+    {
+        return Some((DocLineKind::InnerSlash, !rest.trim().is_empty()));
+    }
+    if !matches!(lang, LangId::TypeScript | LangId::Tsx | LangId::JavaScript)
+        && let Some(rest) = t.strip_prefix("///")
+        && !rest.starts_with('/')
+    {
+        return Some((DocLineKind::OuterSlash, !rest.trim().is_empty()));
+    }
+    None
+}
+
+fn is_block_doc_comment(lang: LangId, raw: &str) -> bool {
+    let t = raw.trim_start();
+    if let Some(rest) = t.strip_prefix("/**")
+        && !rest.starts_with('*')
+        && !rest.starts_with('/')
+    {
         return true;
     }
-    lang == LangId::Rust && (t.starts_with("//!") || t.starts_with("/**") || t.starts_with("/*!"))
+    if lang == LangId::Rust
+        && let Some(rest) = t.strip_prefix("/*!")
+        && !rest.starts_with("*/")
+    {
+        return true;
+    }
+    false
+}
+
+fn block_doc_elide_start(sr: u32, er: u32, raw: &str) -> Option<u32> {
+    if er <= sr {
+        return None;
+    }
+    let mut summary_offset = 0u32;
+    for (idx, line) in raw.lines().enumerate() {
+        let mut s = line.trim();
+        if idx == 0 {
+            if let Some(rest) = s.strip_prefix("/**") {
+                s = rest.trim_start();
+            } else if let Some(rest) = s.strip_prefix("/*!") {
+                s = rest.trim_start();
+            }
+        }
+        if let Some(rest) = s.strip_suffix("*/") {
+            s = rest.trim_end();
+        }
+        s = s.trim_start_matches('*').trim();
+        if !s.is_empty() {
+            summary_offset = idx as u32;
+            break;
+        }
+    }
+    let tail_start = sr.saturating_add(summary_offset).saturating_add(1);
+    (tail_start <= er).then_some(tail_start)
 }
 
 fn has_python_directive(raw: &str) -> bool {

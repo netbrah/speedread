@@ -805,3 +805,130 @@ fn all_fixtures_obey_monotonic_size_and_partition_invariants() {
         }
     }
 }
+
+#[test]
+fn banners_are_elided_and_multiline_docblocks_keep_summary_line() {
+    let ts_text = concat!(
+        "/// <reference types=\"node\" />\n",
+        "///////////////////////////////////////\n",
+        "//////////      ZodType      //////////\n",
+        "///////////////////////////////////////\n",
+        "/**\n",
+        " * Validates string values.\n",
+        " *\n",
+        " * Extra multi-line JSDoc details line one.\n",
+        " * Extra multi-line JSDoc details line two.\n",
+        " */\n",
+        "export class ZodString {\n",
+        "  parse(v: unknown): string {\n",
+        "    return String(v);\n",
+        "  }\n",
+        "}\n",
+    );
+    let ts_src = make_source("types.ts", ts_text);
+    let ts_o = outline_for(&ts_src);
+    let ts_last = ts_src.line_count() - 1;
+    let ts_cp = compact_skeleton(&ts_src, &ts_o, 0, ts_last, true);
+    assert!(
+        ts_cp.contains("/// <reference types=\"node\" />"),
+        "TS triple-slash directive must stay:\n{ts_cp}"
+    );
+    assert!(
+        !ts_cp.contains("ZodType") && !ts_cp.contains("////////"),
+        "TS slash banners must be elided:\n{ts_cp}"
+    );
+    assert!(
+        ts_cp.contains("Validates string values."),
+        "JSDoc summary line must stay:\n{ts_cp}"
+    );
+    assert!(
+        !ts_cp.contains("Extra multi-line JSDoc details"),
+        "JSDoc continuation lines must be elided:\n{ts_cp}"
+    );
+    assert_valid_elided_partition(&ts_src, 0, ts_last, &ts_cp);
+
+    let rs_text = concat!(
+        "//! Module summary line.\n",
+        "//!\n",
+        "//! Extended module paragraph one.\n",
+        "//! Extended module paragraph two.\n",
+        "\n",
+        "///////////////////////////////////////\n",
+        "//// Section banner that is prose  ////\n",
+        "///////////////////////////////////////\n",
+        "\n",
+        "/// Outer function summary line.\n",
+        "///\n",
+        "/// Long usage explanation line one.\n",
+        "/// Long usage explanation line two.\n",
+        "// SAFETY: caller guarantees valid pointer.\n",
+        "pub fn compute(x: usize) -> usize {\n",
+        "    let y = x + 1;\n",
+        "    let z = y * 2;\n",
+        "    z\n",
+        "}\n",
+        "\n",
+        "/**\n",
+        " * Block doc summary line.\n",
+        " *\n",
+        " * Block doc extra line one.\n",
+        " * Block doc extra line two.\n",
+        " */\n",
+        "pub fn helper() -> usize {\n",
+        "    1\n",
+        "}\n",
+    );
+    let rs_src = make_source("lib.rs", rs_text);
+    let rs_o = outline_for(&rs_src);
+    let rs_last = rs_src.line_count() - 1;
+    let rs_cp = compact_skeleton(&rs_src, &rs_o, 0, rs_last, true);
+    for keep in [
+        "//! Module summary line.",
+        "/// Outer function summary line.",
+        "// SAFETY: caller guarantees valid pointer.",
+        "Block doc summary line.",
+    ] {
+        assert!(rs_cp.contains(keep), "Rust missing {keep} in:\n{rs_cp}");
+    }
+    for drop in [
+        "Extended module paragraph",
+        "Section banner that is prose",
+        "Long usage explanation",
+        "Block doc extra line",
+    ] {
+        assert!(
+            !rs_cp.contains(drop),
+            "Rust should elide {drop} in:\n{rs_cp}"
+        );
+    }
+    assert_valid_elided_partition(&rs_src, 0, rs_last, &rs_cp);
+
+    let edge_rs = concat!(
+        "/*!*Inner* block summary.\r\n",
+        " * Extra inner detail line one.\r\n",
+        " * Extra inner detail line two.\r\n",
+        " */\r\n",
+        "/*** Star banner prose line one.\r\n",
+        " *** Star banner prose line two. ***/\r\n",
+        "///\r\n",
+        "/// Leading empty slash summary.\r\n",
+        "/// Continuation line one.\r\n",
+        "/// Continuation line two.\r\n",
+        "pub fn crlf_edge() -> usize {\r\n",
+        "    1\r\n",
+        "}\r\n",
+    );
+    let edge_src = make_source("edge.rs", edge_rs);
+    let edge_o = outline_for(&edge_src);
+    let edge_last = edge_src.line_count() - 1;
+    let edge_cp = compact_skeleton(&edge_src, &edge_o, 0, edge_last, true);
+    assert!(edge_cp.contains("*Inner* block summary."), "{edge_cp}");
+    assert!(
+        edge_cp.contains("Leading empty slash summary."),
+        "{edge_cp}"
+    );
+    assert!(!edge_cp.contains("Extra inner detail"), "{edge_cp}");
+    assert!(!edge_cp.contains("Star banner prose"), "{edge_cp}");
+    assert!(!edge_cp.contains("Continuation line"), "{edge_cp}");
+    assert_valid_elided_partition(&edge_src, 0, edge_last, &edge_cp);
+}

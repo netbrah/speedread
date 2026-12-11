@@ -280,6 +280,20 @@ pub fn tree(
         }
         (v * 1_000_000.0) as u64
     };
+    let has_positive_glob = globs.iter().any(|g| !g.starts_with('!'));
+    let allow_dot_expand = max_depth.is_some() || has_positive_glob;
+    let chain_has_dot = |mut start: usize, end: usize| -> bool {
+        loop {
+            if dirs[start].name.starts_with('.') {
+                return true;
+            }
+            if start == end || dirs[start].dirs.len() != 1 {
+                return false;
+            }
+            start = dirs[start].dirs[0];
+        }
+    };
+    let auto_expand = |c: usize| -> bool { allow_dot_expand || !dirs[c].name.starts_with('.') };
     let mut out = String::new();
     for _attempt in 0..4 {
         let mut expanded = vec![false; dirs.len()];
@@ -287,13 +301,18 @@ pub fn tree(
         let mut used = header.len() + listing_cost(0, &dirs, &notes, &dir_markers);
         let mut heap: BinaryHeap<(u64, Reverse<usize>)> = BinaryHeap::new();
         for c in visible_dirs(&dirs, 0) {
-            heap.push((score(&dirs, c), Reverse(c)));
+            if auto_expand(c) {
+                heap.push((score(&dirs, c), Reverse(c)));
+            }
         }
-        while let Some((_, Reverse(d))) = heap.pop() {
-            if max_depth.is_some_and(|m| dirs[d].depth >= m) {
+        while let Some((_, Reverse(orig_d))) = heap.pop() {
+            if max_depth.is_some_and(|m| dirs[orig_d].depth >= m) {
                 continue;
             }
-            let d = chain_end(&dirs, d, root, &mut dir_markers);
+            let d = chain_end(&dirs, orig_d, root, &mut dir_markers);
+            if !allow_dot_expand && chain_has_dot(orig_d, d) {
+                continue;
+            }
             annotate(d, &dirs, &mut notes, &mut dir_markers);
             let c = listing_cost(d, &dirs, &notes, &dir_markers);
             if used + c > max_bytes {
@@ -302,7 +321,9 @@ pub fn tree(
             used += c;
             expanded[d] = true;
             for c in visible_dirs(&dirs, d) {
-                heap.push((score(&dirs, c), Reverse(c)));
+                if auto_expand(c) {
+                    heap.push((score(&dirs, c), Reverse(c)));
+                }
             }
         }
         out = header.clone();
@@ -317,19 +338,26 @@ pub fn tree(
     out
 }
 
-/// Subdirectories shown in a listing: the largest `MAX_DIRS`, alphabetical.
 fn visible_dirs(dirs: &[Dir], d: usize) -> Vec<usize> {
     let mut v = dirs[d].dirs.clone();
     if v.len() > MAX_DIRS {
         v.sort_by(|a, b| {
-            dirs[*b]
-                .total_files
-                .cmp(&dirs[*a].total_files)
+            dirs[*a]
+                .name
+                .starts_with('.')
+                .cmp(&dirs[*b].name.starts_with('.'))
+                .then(dirs[*b].total_files.cmp(&dirs[*a].total_files))
                 .then(dirs[*a].name.cmp(&dirs[*b].name))
         });
         v.truncate(MAX_DIRS);
-        v.sort_by(|a, b| dirs[*a].name.cmp(&dirs[*b].name));
     }
+    v.sort_by(|a, b| {
+        dirs[*a]
+            .name
+            .starts_with('.')
+            .cmp(&dirs[*b].name.starts_with('.'))
+            .then(dirs[*a].name.cmp(&dirs[*b].name))
+    });
     v
 }
 
