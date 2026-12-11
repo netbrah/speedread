@@ -90,7 +90,7 @@ fn close_by_level(syms: &mut [Symbol], levels: &[usize], src: &[u8], lines: &[u3
 fn markdown(src: &[u8], lines: &[u32]) -> Outline {
     let mut syms = Vec::new();
     let mut levels = Vec::new();
-    let mut links = Vec::new();
+    let mut links = LinkBuckets::default();
     let mut fence: Option<(u8, usize)> = None;
     let mut i = 0;
     let n = lines.len();
@@ -131,7 +131,7 @@ fn markdown(src: &[u8], lines: &[u32]) -> Outline {
             i += 1;
             continue;
         }
-        if links.len() < MAX_MD_LINKS {
+        if !links.full() {
             extract_md_links(l, ind, i as u32, &mut links);
         }
         if ind <= 3 && t.first() == Some(&b'#') {
@@ -189,30 +189,91 @@ fn markdown(src: &[u8], lines: &[u32]) -> Outline {
     }
     Outline {
         symbols: syms,
-        links,
+        links: links.into_links(),
         ..Default::default()
     }
 }
 
-fn extract_md_links(l: &[u8], ind: usize, line_no: u32, out: &mut Vec<DocLink>) {
+#[derive(Default)]
+struct LinkBuckets {
+    std_links: Vec<(usize, DocLink)>,
+    bt_links: Vec<(usize, DocLink)>,
+    seq: usize,
+}
+
+impl LinkBuckets {
+    fn full(&self) -> bool {
+        self.std_links.len() >= MAX_MD_LINKS && self.bt_links.len() >= MAX_MD_LINKS
+    }
+
+    fn push_std(&mut self, link: DocLink) {
+        if self.std_links.len() < MAX_MD_LINKS {
+            let s = self.seq;
+            self.seq += 1;
+            self.std_links.push((s, link));
+        }
+    }
+
+    fn push_bt(&mut self, link: DocLink) {
+        if self.bt_links.len() < MAX_MD_LINKS {
+            let s = self.seq;
+            self.seq += 1;
+            self.bt_links.push((s, link));
+        }
+    }
+
+    fn into_links(self) -> Vec<DocLink> {
+        let bt_room = MAX_MD_LINKS.saturating_sub(self.std_links.len());
+        if bt_room == 0 || self.bt_links.is_empty() {
+            return self.std_links.into_iter().map(|(_, l)| l).collect();
+        }
+        let mut out = Vec::with_capacity(self.std_links.len() + bt_room.min(self.bt_links.len()));
+        let mut si = self.std_links.into_iter().peekable();
+        let mut bi = self.bt_links.into_iter().take(bt_room).peekable();
+        loop {
+            match (si.peek(), bi.peek()) {
+                (Some((ss, _)), Some((bs, _))) => {
+                    if ss <= bs {
+                        out.push(si.next().unwrap().1);
+                    } else {
+                        out.push(bi.next().unwrap().1);
+                    }
+                }
+                (Some(_), None) => out.push(si.next().unwrap().1),
+                (None, Some(_)) => out.push(bi.next().unwrap().1),
+                (None, None) => break,
+            }
+        }
+        out
+    }
+}
+
+fn extract_md_links(l: &[u8], ind: usize, line_no: u32, out: &mut LinkBuckets) {
     let t = &l[ind.min(l.len())..];
     if ind <= 3 && t.starts_with(b"[") && !t.starts_with(b"[^") && try_md_ref_def(t, line_no, out) {
         return;
     }
     let mut p = 0;
-    while p < l.len() && out.len() < MAX_MD_LINKS {
+    while p < l.len() && !out.full() {
         match l[p] {
             b'\\' => p += 2,
             b'`' => {
                 let ticks = count_byte(l, p, b'`');
                 if let Some(end) = find_closing_backticks(l, p + ticks, ticks) {
+                    try_push_backtick_path(&l[p + ticks..end - ticks], line_no, out);
                     p = end;
                 } else {
                     p += ticks;
                 }
             }
-            b'[' if !is_image_bracket(l, p) => {
-                if let Some((label_end, dest_bytes, next_p)) = parse_inline_link(l, p) {
+            b'[' => {
+                if is_image_bracket(l, p) {
+                    if let Some((_, _, next_p)) = parse_inline_link(l, p) {
+                        p = next_p;
+                    } else {
+                        p += 1;
+                    }
+                } else if let Some((label_end, dest_bytes, next_p)) = parse_inline_link(l, p) {
                     push_md_link(&l[p + 1..label_end], dest_bytes, line_no, out);
                     p = next_p;
                 } else {
@@ -224,7 +285,7 @@ fn extract_md_links(l: &[u8], ind: usize, line_no: u32, out: &mut Vec<DocLink>) 
     }
 }
 
-fn try_md_ref_def(t: &[u8], line_no: u32, out: &mut Vec<DocLink>) -> bool {
+fn try_md_ref_def(t: &[u8], line_no: u32, out: &mut LinkBuckets) -> bool {
     let mut q = 1;
     while q < t.len() {
         match t[q] {
@@ -472,8 +533,85 @@ fn is_external_scheme(dest: &str) -> bool {
         .any(|p| lower.starts_with(p))
 }
 
-fn push_md_link(label_bytes: &[u8], dest_bytes: &[u8], line_no: u32, out: &mut Vec<DocLink>) {
-    if out.len() >= MAX_MD_LINKS {
+const BACKTICK_PATH_EXTS: &[&str] = &[
+    "md", "markdown", "txt", "rs", "ts", "tsx", "js", "jsx", "py", "go", "yaml", "yml", "toml",
+    "json", "sh", "lean", "sql", "html", "css",
+];
+
+fn has_normal_segment(path: &str) -> bool {
+    path.split('/')
+        .any(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn has_known_path_ext(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && BACKTICK_PATH_EXTS
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
+}
+
+fn try_push_backtick_path(span: &[u8], line_no: u32, out: &mut LinkBuckets) {
+    if out.bt_links.len() >= MAX_MD_LINKS || span.is_empty() {
+        return;
+    }
+    let Ok(s) = std::str::from_utf8(span) else {
+        return;
+    };
+    if s.starts_with('/')
+        || s.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '*' | '?'
+                        | '<'
+                        | '>'
+                        | '{'
+                        | '}'
+                        | '$'
+                        | '|'
+                        | '~'
+                        | ':'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '"'
+                        | '\''
+                        | ';'
+                        | '='
+                        | ','
+                        | '\\'
+                        | '`'
+                )
+        })
+    {
+        return;
+    }
+    let (path_part, anchor) = match s.split_once('#') {
+        Some((p, a)) => (p, (!a.is_empty()).then(|| a.to_string())),
+        None => (s, None),
+    };
+    if path_part.is_empty()
+        || path_part.starts_with('/')
+        || !has_normal_segment(path_part)
+        || (!path_part.contains('/') && !has_known_path_ext(path_part))
+    {
+        return;
+    }
+    out.push_bt(DocLink {
+        label: clip(s, 120),
+        target: path_part.replace("%20", " "),
+        anchor,
+        line: line_no,
+    });
+}
+
+fn push_md_link(label_bytes: &[u8], dest_bytes: &[u8], line_no: u32, out: &mut LinkBuckets) {
+    if out.std_links.len() >= MAX_MD_LINKS {
         return;
     }
     let raw = String::from_utf8_lossy(dest_bytes);
@@ -490,7 +628,7 @@ fn push_md_link(label_bytes: &[u8], dest_bytes: &[u8], line_no: u32, out: &mut V
     }
     let target = path_part.replace("%20", " ");
     let label = clip(&squash(&String::from_utf8_lossy(label_bytes)), 120);
-    out.push(DocLink {
+    out.push_std(DocLink {
         label,
         target,
         anchor,
@@ -2115,6 +2253,52 @@ Badge [![ci](badge.svg)](docs/ci.md) and paren [fn](dir/a(1).md).
                 ("note", "note.md", None, 20),
             ]
         );
+    }
+
+    #[test]
+    fn markdown_backtick_path_extraction() {
+        let md = "\
+# Ops
+
+Use `playbooks/prototype.md`, `../references/bugbot-triage.md`, `docs/harness/antigravity.md`, `worker.md`, `playbooks/canary.md#drain-window`, and `playbooks/`.
+Skip `playbooks/<title>.md`, `src/*.rs`, `~/.agents/pstack.md`, `/etc/hosts`, `https://x/y.md`, `foo bar.md`, `plain_ident`, `.md`, `./`, `../`, `#local`, `[Code](./sub/guide.md)`, ![`alt.md`](img.png).
+```sh
+`fenced/path.md`
+```
+";
+        let ls = line_starts(md.as_bytes());
+        let o = outline(LangId::Markdown, md.as_bytes(), &ls);
+        let got: Vec<(&str, Option<&str>, u32)> = o
+            .links
+            .iter()
+            .map(|l| (l.target.as_str(), l.anchor.as_deref(), l.line))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("playbooks/prototype.md", None, 2),
+                ("../references/bugbot-triage.md", None, 2),
+                ("docs/harness/antigravity.md", None, 2),
+                ("worker.md", None, 2),
+                ("playbooks/canary.md", Some("drain-window"), 2),
+                ("playbooks/", None, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn backtick_flood_never_starves_standard_markdown_links() {
+        let mut md = String::from("# Flood\n");
+        for i in 0..300 {
+            md.push_str(&format!("Token `application/json-{i}` and `yes/no`.\n"));
+        }
+        md.push_str("Real [Spec](docs/spec.md) and [Guide](docs/guide.md).\n");
+        let ls = line_starts(md.as_bytes());
+        let o = outline(LangId::Markdown, md.as_bytes(), &ls);
+        assert_eq!(o.links.len(), MAX_MD_LINKS);
+        let targets: Vec<&str> = o.links.iter().map(|l| l.target.as_str()).collect();
+        assert!(targets.contains(&"docs/spec.md"));
+        assert!(targets.contains(&"docs/guide.md"));
     }
 
     #[test]

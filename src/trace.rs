@@ -23,7 +23,7 @@ use crate::outline::{Kind, Outline, Symbol};
 use crate::source::Source;
 use crate::util::plural;
 use crate::walk;
-use crate::workspace::PathError;
+use crate::workspace::{PathError, ResolvedMdTarget};
 
 pub const DEFAULT_TRACE_BUDGET: usize = 4000;
 /// Occurrence lines scanned per trace level.
@@ -2431,8 +2431,9 @@ enum MdResolve {
 
 struct MdCallee {
     line0: u32,
+    heading: Option<String>,
     count: usize,
-    dest_path: PathBuf,
+    dest: ResolvedMdTarget,
     anchor: Option<String>,
     children: Vec<MdCallee>,
 }
@@ -2541,7 +2542,7 @@ fn md_callees(
     visited: &mut HashSet<(PathBuf, Option<usize>)>,
 ) -> Vec<MdCallee> {
     let mut nodes: Vec<MdCallee> = Vec::new();
-    let mut idx_by_key: HashMap<(PathBuf, Option<String>), usize> = HashMap::new();
+    let mut idx_by_key: HashMap<(ResolvedMdTarget, Option<String>), usize> = HashMap::new();
     for link in &o.links {
         if e.limits.expired() {
             break;
@@ -2549,29 +2550,42 @@ fn md_callees(
         if link.line < start0 || link.line > end0 {
             continue;
         }
-        let Some(dest_path) = e.ws.resolve_relative_file(&src.path, &link.target) else {
+        let Some(dest) = e.ws.resolve_markdown_target(&src.path, &link.target) else {
             continue;
         };
-        let key = (dest_path, link.anchor.clone());
+        let anchor = if dest.is_dir() {
+            None
+        } else {
+            link.anchor.clone()
+        };
+        let key = (dest, anchor);
         if let Some(&i) = idx_by_key.get(&key) {
             nodes[i].count += 1;
         } else {
+            let heading = o
+                .innermost_at(link.line)
+                .map(|i| crate::outline::clip(&o.symbols[i].name, 60));
             idx_by_key.insert(key.clone(), nodes.len());
             nodes.push(MdCallee {
                 line0: link.line,
+                heading,
                 count: 1,
-                dest_path: key.0,
+                dest: key.0,
                 anchor: key.1,
                 children: Vec::new(),
             });
         }
     }
     if depth > 1 {
-        for n in nodes.iter_mut().take(MAX_EXPAND) {
-            if e.limits.expired() {
+        let mut expanded = 0usize;
+        for n in &mut nodes {
+            if expanded >= MAX_EXPAND || e.limits.expired() {
                 break;
             }
-            let Ok(child_src) = e.load_text(&n.dest_path) else {
+            let ResolvedMdTarget::File(dest_path) = &n.dest else {
+                continue;
+            };
+            let Ok(child_src) = e.load_text(dest_path) else {
                 continue;
             };
             if child_src.lang != Some(LangId::Markdown) {
@@ -2584,9 +2598,10 @@ fn md_callees(
                 .anchor
                 .as_deref()
                 .and_then(|a| child_o.find(a).into_iter().next());
-            if !visited.insert((n.dest_path.clone(), child_heading)) {
+            if !visited.insert((dest_path.clone(), child_heading)) {
                 continue;
             }
+            expanded += 1;
             let (cs, ce) = match child_heading {
                 Some(i) => (child_o.symbols[i].start, child_o.symbols[i].end),
                 None => (0, child_src.line_count().saturating_sub(1) as u32),
@@ -2597,31 +2612,23 @@ fn md_callees(
     nodes
 }
 
-fn render_md_callee(out: &mut Out<'_>, caller: &Source, n: &MdCallee, depth: usize) {
-    let pad = "  ".repeat(depth * 2 + 1);
+fn render_md_callee(out: &mut Out<'_>, n: &MdCallee, depth: usize) {
+    let pad = "  ".repeat(depth + 1);
+    let dest_disp = out.e.ws.display_md_target(&n.dest, n.anchor.as_deref());
     let mut block = String::new();
-    let line = caller.line(n.line0 as usize);
-    block.push_str(&format!("{pad}{}\t", n.line0 + 1));
-    crate::render::push_text(&mut block, trim_ascii_start(line), 160);
+    match &n.heading {
+        Some(h) => block.push_str(&format!("{pad}L{} [{h}] → {dest_disp}", n.line0 + 1)),
+        None => block.push_str(&format!("{pad}L{} → {dest_disp}", n.line0 + 1)),
+    }
     if n.count > 1 {
-        block.push_str(&format!("  (×{})", n.count));
+        block.push_str(&format!(" (×{})", n.count));
     }
     block.push('\n');
-    let mut dest_disp = out.e.ws.display(&n.dest_path);
-    if let Some(a) = &n.anchor {
-        dest_disp.push('#');
-        dest_disp.push_str(a);
-    }
-    block.push_str(&format!("{pad}  → {dest_disp}\n"));
-    if !out.push_block(&block, &n.dest_path) {
+    if !out.push_block(&block, n.dest.path()) {
         return;
     }
-    if !n.children.is_empty()
-        && let Ok(child_src) = out.e.load_text(&n.dest_path)
-    {
-        for c in &n.children {
-            render_md_callee(out, &child_src, c, depth + 1);
-        }
+    for c in &n.children {
+        render_md_callee(out, c, depth + 1);
     }
 }
 
@@ -2690,7 +2697,9 @@ fn find_md_incoming(
             }
             let mut by_sym: HashMap<Option<usize>, Vec<u32>> = HashMap::new();
             for link in &o.links {
-                let Some(resolved) = e.ws.resolve_relative_file(&src.path, &link.target) else {
+                let Some(ResolvedMdTarget::File(resolved)) =
+                    e.ws.resolve_markdown_target(&src.path, &link.target)
+                else {
                     continue;
                 };
                 if resolved != target_path {
@@ -2843,10 +2852,10 @@ fn trace_markdown(
             }
             for n in &nodes {
                 if out.full() {
-                    out.omit(&n.dest_path);
+                    out.omit(n.dest.path());
                     continue;
                 }
-                render_md_callee(&mut out, &target.src, n, 0);
+                render_md_callee(&mut out, n, 0);
             }
             finish(&mut out, "Raise budget or lower depth.");
         }
