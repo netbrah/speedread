@@ -23,8 +23,10 @@ fn count_keys(n: usize) -> String {
 }
 
 pub fn outline(lang: LangId, src: &[u8], lines: &[u32]) -> Outline {
-    if lang == LangId::Markdown {
-        return markdown(src, lines);
+    match lang {
+        LangId::Markdown => return markdown(src, lines),
+        LangId::AsciiDoc => return asciidoc(src, lines),
+        _ => {}
     }
     let symbols = match lang {
         LangId::Json => json(src),
@@ -164,32 +166,145 @@ fn markdown(src: &[u8], lines: &[u32]) -> Outline {
         }
         i += 1;
     }
-    let last = n.saturating_sub(1) as u32;
-    close_by_level(&mut syms, &levels, src, lines, last);
-    // Sections collapse to their heading line in skeleton views.
-    for s in &mut syms {
+    finalize_headings(&mut syms, &levels, src, lines);
+    Outline {
+        symbols: syms,
+        links: links.into_links(),
+        ..Default::default()
+    }
+}
+
+fn finalize_headings(syms: &mut [Symbol], levels: &[usize], src: &[u8], lines: &[u32]) {
+    let last = lines.len().saturating_sub(1) as u32;
+    close_by_level(syms, levels, src, lines, last);
+    for s in syms.iter_mut() {
         if s.end > s.start + 2 {
             s.collapse = Some((s.start + 1, s.end));
         }
     }
-    // Only leaf-level sections collapse; parents keep their headings visible.
-    let has_child: Vec<bool> = {
-        let mut v = vec![false; syms.len()];
-        for s in &syms {
-            if let Some(p) = s.parent {
-                v[p as usize] = true;
-            }
+    let mut has_child = vec![false; syms.len()];
+    for s in syms.iter() {
+        if let Some(p) = s.parent {
+            has_child[p as usize] = true;
         }
-        v
-    };
+    }
     for (i, s) in syms.iter_mut().enumerate() {
         if has_child[i] {
             s.collapse = None;
         }
     }
+}
+
+fn asciidoc_delim(l: &[u8]) -> Option<(u8, usize)> {
+    let mut end = l.len();
+    while end > 0 && l[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let trimmed = &l[..end];
+    if trimmed.len() < 4 {
+        return None;
+    }
+    let ch = trimmed[0];
+    if !matches!(ch, b'-' | b'.' | b'=' | b'/' | b'+' | b'*') {
+        return None;
+    }
+    trimmed
+        .iter()
+        .all(|&b| b == ch)
+        .then_some((ch, trimmed.len()))
+}
+
+fn parse_asciidoc_heading(l: &[u8]) -> Option<(usize, String)> {
+    if l.first() != Some(&b'=') {
+        return None;
+    }
+    let level = l.iter().take_while(|&&b| b == b'=').count();
+    if level > 6 || !matches!(l.get(level), Some(b' ' | b'\t')) {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&l[level..]);
+    let mut text = raw.trim();
+    let closing = "=".repeat(level);
+    if let Some(prefix) = text.strip_suffix(&closing)
+        && prefix.ends_with(|c: char| c.is_ascii_whitespace())
+    {
+        text = prefix.trim_end();
+    }
+    if text.is_empty() {
+        return None;
+    }
+    Some((level, text.to_string()))
+}
+
+fn extract_asciidoc_include(l: &[u8], line_no: u32, out: &mut Vec<DocLink>) {
+    if out.len() >= MAX_MD_LINKS {
+        return;
+    }
+    let Some(rest) = l.strip_prefix(b"include::") else {
+        return;
+    };
+    let Some(open) = memchr::memchr(b'[', rest) else {
+        return;
+    };
+    if !rest[open + 1..].contains(&b']') {
+        return;
+    }
+    let Ok(raw_target) = std::str::from_utf8(&rest[..open]) else {
+        return;
+    };
+    let target = raw_target.trim();
+    if target.is_empty()
+        || target.starts_with('/')
+        || is_external_scheme(target)
+        || target.contains('{')
+        || target.contains('}')
+        || target.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !has_normal_segment(target)
+    {
+        return;
+    }
+    let clean = target.replace("%20", " ");
+    out.push(DocLink {
+        label: clip(&clean, 120),
+        target: clean,
+        anchor: None,
+        line: line_no,
+    });
+}
+
+fn asciidoc(src: &[u8], lines: &[u32]) -> Outline {
+    let mut syms = Vec::new();
+    let mut levels = Vec::new();
+    let mut links = Vec::new();
+    let mut delim: Option<(u8, usize)> = None;
+    for i in 0..lines.len() {
+        let l = line(src, lines, i);
+        if let Some((ch, len)) = asciidoc_delim(l) {
+            match delim {
+                None => {
+                    delim = Some((ch, len));
+                    continue;
+                }
+                Some((open_ch, open_len)) if open_ch == ch && open_len == len => {
+                    delim = None;
+                    continue;
+                }
+                Some(_) => continue,
+            }
+        }
+        if delim.is_some() {
+            continue;
+        }
+        if let Some((level, text)) = parse_asciidoc_heading(l) {
+            push_heading_with_marker(&mut syms, &mut levels, i, level, "=", &text);
+            continue;
+        }
+        extract_asciidoc_include(l, i as u32, &mut links);
+    }
+    finalize_headings(&mut syms, &levels, src, lines);
     Outline {
         symbols: syms,
-        links: links.into_links(),
+        links,
         ..Default::default()
     }
 }
@@ -534,8 +649,9 @@ fn is_external_scheme(dest: &str) -> bool {
 }
 
 const BACKTICK_PATH_EXTS: &[&str] = &[
-    "md", "markdown", "txt", "rs", "ts", "tsx", "js", "jsx", "py", "go", "yaml", "yml", "toml",
-    "json", "sh", "lean", "sql", "html", "css",
+    "md", "markdown", "adoc", "asciidoc", "txt", "rs", "ts", "tsx", "js", "jsx", "py", "go",
+    "yaml", "yml", "toml", "json", "sh", "lean", "sql", "html", "css", "c", "h", "cc", "cpp",
+    "hpp", "java", "rb", "php", "swift", "kt", "scala", "lua", "cs",
 ];
 
 fn has_normal_segment(path: &str) -> bool {
@@ -554,6 +670,66 @@ fn has_known_path_ext(path: &str) -> bool {
             .any(|e| ext.eq_ignore_ascii_case(e))
 }
 
+fn parse_line_anchor(anchor: &str) -> Option<(u32, Option<u32>)> {
+    let rest = anchor.strip_prefix('L')?;
+    if let Some((a, b)) = rest.split_once('-') {
+        let b = b.strip_prefix('L').unwrap_or(b);
+        if a.is_empty()
+            || b.is_empty()
+            || !a.bytes().all(|c| c.is_ascii_digit())
+            || !b.bytes().all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        let start: u32 = a.parse().ok()?;
+        let end: u32 = b.parse().ok()?;
+        if start == 0 || end < start {
+            return None;
+        }
+        return Some((start, Some(end)));
+    }
+    if rest.is_empty() || !rest.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let start: u32 = rest.parse().ok()?;
+    (start > 0).then_some((start, None))
+}
+
+fn normalize_symbol_anchor(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.contains('#') || raw.contains('/') {
+        return None;
+    }
+    let mut segs = Vec::new();
+    for seg in raw.split("::") {
+        if seg.is_empty()
+            || seg.contains(':')
+            || !seg
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'))
+            || !seg.chars().any(|c| c.is_alphanumeric() || c == '_')
+        {
+            return None;
+        }
+        segs.push(seg);
+    }
+    Some(segs.join("."))
+}
+
+/// Format a resolved relative path and optional `DocLink` anchor as speedread target syntax.
+///
+/// `#L10-L20` / `#L10` anchors format as `path:10-20` / `path:10`; symbol and heading
+/// anchors format as `path#anchor`.
+pub fn format_doc_target(rel_path: &str, anchor: Option<&str>) -> String {
+    match anchor {
+        Some(a) if !a.is_empty() => match parse_line_anchor(a) {
+            Some((start, Some(end))) => format!("{rel_path}:{start}-{end}"),
+            Some((start, None)) => format!("{rel_path}:{start}"),
+            None => format!("{rel_path}#{a}"),
+        },
+        _ => rel_path.to_string(),
+    }
+}
+
 fn try_push_backtick_path(span: &[u8], line_no: u32, out: &mut LinkBuckets) {
     if out.bt_links.len() >= MAX_MD_LINKS || span.is_empty() {
         return;
@@ -562,6 +738,7 @@ fn try_push_backtick_path(span: &[u8], line_no: u32, out: &mut LinkBuckets) {
         return;
     };
     if s.starts_with('/')
+        || is_external_scheme(s)
         || s.chars().any(|c| {
             c.is_whitespace()
                 || matches!(
@@ -574,7 +751,6 @@ fn try_push_backtick_path(span: &[u8], line_no: u32, out: &mut LinkBuckets) {
                         | '$'
                         | '|'
                         | '~'
-                        | ':'
                         | '('
                         | ')'
                         | '['
@@ -591,9 +767,22 @@ fn try_push_backtick_path(span: &[u8], line_no: u32, out: &mut LinkBuckets) {
     {
         return;
     }
-    let (path_part, anchor) = match s.split_once('#') {
-        Some((p, a)) => (p, (!a.is_empty()).then(|| a.to_string())),
-        None => (s, None),
+    let (path_part, anchor) = if let Some((p, sym)) = s.split_once("::") {
+        if p.contains(':') || p.contains('#') || p.ends_with('/') {
+            return;
+        }
+        let Some(norm_sym) = normalize_symbol_anchor(sym) else {
+            return;
+        };
+        (p, Some(norm_sym))
+    } else {
+        if s.contains(':') {
+            return;
+        }
+        match s.split_once('#') {
+            Some((p, a)) => (p, (!a.is_empty()).then(|| a.to_string())),
+            None => (s, None),
+        }
     };
     if path_part.is_empty()
         || path_part.starts_with('/')
@@ -643,12 +832,23 @@ fn push_heading(
     level: usize,
     text: &str,
 ) {
+    push_heading_with_marker(syms, levels, row, level, "#", text);
+}
+
+fn push_heading_with_marker(
+    syms: &mut Vec<Symbol>,
+    levels: &mut Vec<usize>,
+    row: usize,
+    level: usize,
+    marker: &str,
+    text: &str,
+) {
     let text = clip(&squash(text), 120);
     syms.push(Symbol {
         kind: Kind::Heading,
         name: text.clone(),
         scope: None,
-        label: format!("{} {}", "#".repeat(level), text),
+        label: format!("{} {}", marker.repeat(level), text),
         start: row as u32,
         def: row as u32,
         end: row as u32,
@@ -2434,6 +2634,162 @@ Skip `playbooks/<title>.md`, `src/*.rs`, `~/.agents/pstack.md`, `/etc/hosts`, `h
                 ("jobs", Some("map(1 key)"), "jobs: map(1 key)"),
                 ("build", Some("map(1 key)"), "build: map(1 key)"),
             ]
+        );
+    }
+
+    #[test]
+    fn markdown_backtick_symbol_line_range_and_route_filtering() {
+        let md = "\
+# Code References
+
+Inspect `src/foo.rs::Bar`, `src/foo.rs::Type::method`, `src/foo.rs#L10-L20`, `src/foo.rs#L10`, `sibling.rs`, `sibling.rs::helper`, and `root_only.rs`.
+Skip `/api/v1/users`, `/healthz`, `/api/v1/users.json`, `std::collections::HashMap`, `src/foo.rs::`, `src/foo.rs:::Bar`, `src/foo.rs::Bar::`, `src/foo.rs::a:b`, `src/foo/::Bar`, `https://example.com/a.rs`.
+";
+        let ls = line_starts(md.as_bytes());
+        let o = outline(LangId::Markdown, md.as_bytes(), &ls);
+        let formatted: Vec<String> = o
+            .links
+            .iter()
+            .map(|l| format_doc_target(&l.target, l.anchor.as_deref()))
+            .collect();
+        assert_eq!(
+            formatted,
+            vec![
+                "src/foo.rs#Bar",
+                "src/foo.rs#Type.method",
+                "src/foo.rs:10-20",
+                "src/foo.rs:10",
+                "sibling.rs",
+                "sibling.rs#helper",
+                "root_only.rs",
+            ]
+        );
+        assert_eq!(
+            format_doc_target("src/foo.rs", Some("L10-20")),
+            "src/foo.rs:10-20"
+        );
+        assert_eq!(format_doc_target("src/foo.rs", Some("L0")), "src/foo.rs#L0");
+        assert_eq!(
+            format_doc_target("src/foo.rs", Some("L20-L10")),
+            "src/foo.rs#L20-L10"
+        );
+        assert_eq!(
+            format_doc_target("src/foo.rs", Some("l10")),
+            "src/foo.rs#l10"
+        );
+    }
+
+    #[test]
+    fn asciidoc_headings_delimited_blocks_and_includes() {
+        let doc = "\
+= System Guide
+
+Intro line.
+
+== Getting Started ==
+
+Install step 1.
+Install step 2.
+Install step 3.
+include::chapters/install.adoc[leveloffset=+1]
+
+=== Deep Dive
+
+Detail 1.
+Detail 2.
+Detail 3.
+
+====== Level Six
+
+Leaf line 1.
+Leaf line 2.
+Leaf line 3.
+
+======= Too Many Equals
+
+----
+== Heading Inside Listing
+include::ignored/listing.adoc[]
+----
+
+....
+== Heading Inside Literal
+include::ignored/literal.adoc[]
+....
+
+////
+== Heading Inside Comment Block
+include::ignored/comment.adoc[]
+////
+
+======
+====
+== Heading Inside Nested Example
+include::ignored/example.adoc[]
+====
+======
+
+++++
+== Heading Inside Passthrough
+include::ignored/passthrough.adoc[]
+++++
+
+****
+== Heading Inside Sidebar
+include::ignored/sidebar.adoc[]
+****
+
+// include::ignored/single-line-comment.adoc[]
+include::https://example.com/remote.adoc[]
+include::{partialsdir}/attr.adoc[]
+include::/etc/passwd[]
+include::missing_brackets.adoc
+
+== Appendix
+
+include::chapter.adoc[]
+Final line 1.
+Final line 2.
+Final line 3.
+";
+        let ls = line_starts(doc.as_bytes());
+        let o = outline(LangId::AsciiDoc, doc.as_bytes(), &ls);
+        let summary: Vec<_> = o
+            .symbols
+            .iter()
+            .map(|s| {
+                (
+                    s.name.as_str(),
+                    s.label.as_str(),
+                    s.depth,
+                    s.parent,
+                    s.collapse,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("System Guide", "= System Guide", 0, None, None),
+                ("Getting Started", "== Getting Started", 1, Some(0), None),
+                ("Deep Dive", "=== Deep Dive", 2, Some(1), None),
+                ("Level Six", "====== Level Six", 3, Some(2), Some((18, 61))),
+                ("Appendix", "== Appendix", 1, Some(0), Some((64, 68))),
+            ]
+        );
+        assert_eq!(o.find("getting-started"), vec![1]);
+        assert_eq!(o.find("deep-dive"), vec![2]);
+        assert_eq!(o.find("level-six"), vec![3]);
+        assert_eq!(o.find("appendix"), vec![4]);
+
+        let links: Vec<(&str, u32)> = o
+            .links
+            .iter()
+            .map(|l| (l.target.as_str(), l.line))
+            .collect();
+        assert_eq!(
+            links,
+            vec![("chapters/install.adoc", 9), ("chapter.adoc", 65)]
         );
     }
 }

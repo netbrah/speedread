@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
+use std::path::Path;
+use std::process::Command;
 
 use imara_diff::{Algorithm, Diff, InternedInput};
 use tree_sitter::{Node, Tree};
@@ -1409,6 +1411,257 @@ pub fn render_changes(changes: &[SymbolChange], max: usize) -> String {
     t
 }
 
+/// Line coordinates from one unified-diff `@@ -a[,b] +c[,d] @@` hunk header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitHunk {
+    pub old_start: u32,
+    pub old_count: u32,
+    pub new_start: u32,
+    pub new_count: u32,
+}
+
+/// Unified-diff hunks grouped by repository-relative file path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileHunks {
+    pub path: String,
+    pub hunks: Vec<GitHunk>,
+}
+
+fn unquote_git_path(raw: &str) -> String {
+    let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return raw.to_string();
+    };
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                }
+                b'0'..=b'7' if i + 3 < bytes.len() => {
+                    let mut val = 0u16;
+                    let mut ok = true;
+                    for &d in &bytes[i + 1..i + 4] {
+                        if (b'0'..=b'7').contains(&d) {
+                            val = val * 8 + u16::from(d - b'0');
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && val <= 255 {
+                        out.push(val as u8);
+                        i += 4;
+                    } else {
+                        out.push(bytes[i + 1]);
+                        i += 2;
+                    }
+                }
+                other => {
+                    out.push(other);
+                    i += 2;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_diff_header_path(raw: &str, prefix: &str) -> Option<String> {
+    let trimmed = raw.split('\t').next().unwrap_or(raw).trim_end();
+    if trimmed == "/dev/null" {
+        return None;
+    }
+    let unquoted = unquote_git_path(trimmed);
+    let path = unquoted.strip_prefix(prefix).unwrap_or(&unquoted);
+    (!path.is_empty()).then(|| path.to_string())
+}
+
+fn parse_ascii_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn parse_hunk_range(part: &str) -> Option<(u32, u32)> {
+    match part.split_once(',') {
+        Some((start, count)) => Some((parse_ascii_u32(start)?, parse_ascii_u32(count)?)),
+        None => Some((parse_ascii_u32(part)?, 1)),
+    }
+}
+
+fn parse_hunk_header(line: &str) -> Option<GitHunk> {
+    let rest = line.strip_prefix("@@ ")?;
+    let end = rest.find(" @@")?;
+    let mut parts = rest[..end].split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let (old_start, old_count) = parse_hunk_range(old_part)?;
+    let (new_start, new_count) = parse_hunk_range(new_part)?;
+    Some(GitHunk {
+        old_start,
+        old_count,
+        new_start,
+        new_count,
+    })
+}
+
+/// Parse `git diff --unified=0` output into per-file [`GitHunk`] coordinates.
+///
+/// Handles `/dev/null` additions and deletions, omitted counts (defaulting to 1),
+/// `0`-count hunks, and quoted paths cleanly.
+pub fn parse_unified_zero_hunks(diff: &str) -> Vec<FileHunks> {
+    let mut out = Vec::new();
+    let mut old_path: Option<String> = None;
+    let mut cur_path: Option<String> = None;
+    let mut cur_hunks: Vec<GitHunk> = Vec::new();
+    let mut old_rem: u32 = 0;
+    let mut new_rem: u32 = 0;
+
+    let flush =
+        |out: &mut Vec<FileHunks>, cur_path: &mut Option<String>, cur_hunks: &mut Vec<GitHunk>| {
+            if let Some(path) = cur_path.take()
+                && !cur_hunks.is_empty()
+            {
+                out.push(FileHunks {
+                    path,
+                    hunks: std::mem::take(cur_hunks),
+                });
+            } else {
+                cur_hunks.clear();
+            }
+        };
+
+    for raw_line in diff.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if old_rem > 0 || new_rem > 0 {
+            if line.starts_with('-') && old_rem > 0 {
+                old_rem -= 1;
+                continue;
+            }
+            if line.starts_with('+') && new_rem > 0 {
+                new_rem -= 1;
+                continue;
+            }
+            if line.starts_with(' ') && old_rem > 0 && new_rem > 0 {
+                old_rem -= 1;
+                new_rem -= 1;
+                continue;
+            }
+            if line.starts_with('\\') {
+                continue;
+            }
+            old_rem = 0;
+            new_rem = 0;
+        }
+        if line.starts_with("diff --git ") {
+            flush(&mut out, &mut cur_path, &mut cur_hunks);
+            old_path = None;
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            if !cur_hunks.is_empty() {
+                flush(&mut out, &mut cur_path, &mut cur_hunks);
+            }
+            old_path = parse_diff_header_path(rest, "a/");
+            cur_path = None;
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            cur_path = parse_diff_header_path(rest, "b/").or_else(|| old_path.clone());
+        } else if let Some(hunk) = parse_hunk_header(line)
+            && cur_path.is_some()
+        {
+            old_rem = hunk.old_count;
+            new_rem = hunk.new_count;
+            cur_hunks.push(hunk);
+        }
+    }
+    flush(&mut out, &mut cur_path, &mut cur_hunks);
+    out
+}
+
+fn validate_git_diff_args(args: &[&str]) -> Result<(), String> {
+    for &arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with('-') && !matches!(arg, "--cached" | "--staged") {
+            return Err(format!("disallowed git diff option: {arg}"));
+        }
+    }
+    Ok(())
+}
+
+/// Run `git -C dir diff --unified=0 --no-color --no-ext-diff <args>` with
+/// hook-inherited git environment variables cleared so linked worktrees never
+/// read the wrong repository state.
+///
+/// Before `--`, only `--cached`, `--staged`, and non-option revision specs are
+/// permitted; everything after `--` is forwarded as pathspecs.
+pub fn git_worktree_diff_hunks(dir: &Path, args: &[&str]) -> Result<Vec<FileHunks>, String> {
+    validate_git_diff_args(args)?;
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .arg("diff")
+        .arg("--unified=0")
+        .arg("--no-color")
+        .arg("--no-ext-diff")
+        .arg("--no-relative")
+        .arg("--no-textconv")
+        .arg("--src-prefix=a/")
+        .arg("--dst-prefix=b/")
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_IMPLICIT_WORK_TREE")
+        .env_remove("GIT_PREFIX")
+        .env_remove("GIT_SHALLOW_FILE")
+        .env_remove("GIT_GRAFT_FILE")
+        .env_remove("GIT_QUARANTINE_PATH")
+        .env_remove("GIT_EXTERNAL_DIFF")
+        .env_remove("GIT_DIFF_OPTS")
+        .output()
+        .map_err(|e| format!("failed to run git diff: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "git diff failed ({}): {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_unified_zero_hunks(&stdout))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1731,5 +1984,278 @@ mod tests {
 
         let (json_cosmetic, _, _) = analyze("config.json", "{\"a\":1}\n", "{\n  \"a\": 1\n}\n");
         assert!(!json_cosmetic);
+    }
+
+    #[test]
+    fn parse_unified_zero_hunks_handles_all_hunk_shapes_and_dev_null() {
+        let diff = "\
+diff --git a/src/edit.rs b/src/edit.rs
+index 1111111..2222222 100644
+--- a/src/edit.rs
++++ b/src/edit.rs
+@@ -10 +10 @@ fn single()
+-old
++new
+@@ -20,3 +20,5 @@ fn multi()
+-a
+-b
+-c
++1
++2
++3
++4
++5
+@@ -30,0 +33,2 @@ fn pure_add()
++added1
++added2
+@@ -40,2 +44,0 @@ fn pure_del()
+-gone1
+-gone2
+diff --git a/src/added.rs b/src/added.rs
+new file mode 100644
+index 0000000..3333333
+--- /dev/null
++++ b/src/added.rs
+@@ -0,0 +1,3 @@
++fn a() {}
++fn b() {}
++fn c() {}
+diff --git a/src/removed.rs b/src/removed.rs
+deleted file mode 100644
+index 4444444..0000000
+--- a/src/removed.rs
++++ /dev/null
+@@ -1,2 +0,0 @@
+--- header-like line
+-second line
+diff --git a/assets/icon.png b/assets/icon.png
+Binary files a/assets/icon.png and b/assets/icon.png differ
+diff --git \"a/docs/my guide.md\" \"b/docs/my guide.md\"
+index 5555555..6666666 100644
+--- \"a/docs/my guide.md\"\t2026-01-01 00:00:00
++++ \"b/docs/my guide.md\"\t2026-01-01 00:00:00
+@@ -5 +5 @@
+--- old line
++++ new line
+@@ -+7 +7 @@
+";
+        let got = parse_unified_zero_hunks(diff);
+        assert_eq!(
+            got,
+            vec![
+                FileHunks {
+                    path: "src/edit.rs".to_string(),
+                    hunks: vec![
+                        GitHunk {
+                            old_start: 10,
+                            old_count: 1,
+                            new_start: 10,
+                            new_count: 1,
+                        },
+                        GitHunk {
+                            old_start: 20,
+                            old_count: 3,
+                            new_start: 20,
+                            new_count: 5,
+                        },
+                        GitHunk {
+                            old_start: 30,
+                            old_count: 0,
+                            new_start: 33,
+                            new_count: 2,
+                        },
+                        GitHunk {
+                            old_start: 40,
+                            old_count: 2,
+                            new_start: 44,
+                            new_count: 0,
+                        },
+                    ],
+                },
+                FileHunks {
+                    path: "src/added.rs".to_string(),
+                    hunks: vec![GitHunk {
+                        old_start: 0,
+                        old_count: 0,
+                        new_start: 1,
+                        new_count: 3,
+                    }],
+                },
+                FileHunks {
+                    path: "src/removed.rs".to_string(),
+                    hunks: vec![GitHunk {
+                        old_start: 1,
+                        old_count: 2,
+                        new_start: 0,
+                        new_count: 0,
+                    }],
+                },
+                FileHunks {
+                    path: "docs/my guide.md".to_string(),
+                    hunks: vec![GitHunk {
+                        old_start: 5,
+                        old_count: 1,
+                        new_start: 5,
+                        new_count: 1,
+                    }],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn git_worktree_diff_hunks_in_linked_worktree_ignores_poisoned_git_env() {
+        const CHILD_ENV: &str = "SPEEDREAD_TEST_WORKTREE_DIFF_DIR";
+        if let Ok(wt_dir) = std::env::var(CHILD_ENV) {
+            let hunks = git_worktree_diff_hunks(Path::new(&wt_dir), &[]).unwrap();
+            assert_eq!(
+                hunks,
+                vec![FileHunks {
+                    path: "lib.rs".to_string(),
+                    hunks: vec![GitHunk {
+                        old_start: 2,
+                        old_count: 1,
+                        new_start: 2,
+                        new_count: 2,
+                    }],
+                }]
+            );
+            return;
+        }
+
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+        struct TempRepo(PathBuf);
+        impl Drop for TempRepo {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = TempRepo(
+            std::env::temp_dir().join(format!("speedread-gitdiff-{}-{n}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&base.0);
+        let main_dir = base.0.join("main");
+        let wt_dir = base.0.join("linked-wt");
+        let bogus_dir = base.0.join("nonexistent-git-dir");
+        std::fs::create_dir_all(&main_dir).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .arg("-c")
+                .arg("user.name=Test")
+                .arg("-c")
+                .arg("user.email=test@example.com")
+                .arg("-c")
+                .arg("commit.gpgsign=false")
+                .arg("-c")
+                .arg("core.hooksPath=/dev/null")
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
+                .output()
+                .expect("git must be available");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&main_dir, &["init", "-b", "main"]);
+        std::fs::write(main_dir.join("lib.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+        run_git(&main_dir, &["add", "lib.rs"]);
+        run_git(&main_dir, &["commit", "-m", "init"]);
+        run_git(
+            &main_dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt-branch",
+                wt_dir.to_str().unwrap(),
+            ],
+        );
+
+        std::fs::write(
+            wt_dir.join("lib.rs"),
+            "fn a() {}\nfn b_updated() {}\nfn b_extra() {}\nfn c() {}\n",
+        )
+        .unwrap();
+
+        let direct = git_worktree_diff_hunks(&wt_dir, &[]).unwrap();
+        assert_eq!(
+            direct,
+            vec![FileHunks {
+                path: "lib.rs".to_string(),
+                hunks: vec![GitHunk {
+                    old_start: 2,
+                    old_count: 1,
+                    new_start: 2,
+                    new_count: 2,
+                }],
+            }]
+        );
+
+        let poisoned_raw = Command::new("git")
+            .arg("-C")
+            .arg(&wt_dir)
+            .args(["diff", "--unified=0"])
+            .env("GIT_DIR", &bogus_dir)
+            .output()
+            .unwrap();
+        assert!(!poisoned_raw.status.success());
+
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "diff::tests::git_worktree_diff_hunks_in_linked_worktree_ignores_poisoned_git_env",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, &wt_dir)
+            .env("GIT_DIR", &bogus_dir)
+            .env("GIT_WORK_TREE", &main_dir)
+            .env("GIT_INDEX_FILE", base.0.join("bogus-index"))
+            .env("GIT_COMMON_DIR", &bogus_dir)
+            .output()
+            .unwrap();
+        let child_out = String::from_utf8_lossy(&child.stdout);
+        let child_err = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success() && child_out.contains("1 passed"),
+            "child test failed:\nstdout:\n{child_out}\nstderr:\n{child_err}"
+        );
+
+        run_git(&wt_dir, &["add", "lib.rs"]);
+        let cached = git_worktree_diff_hunks(&wt_dir, &["--cached"]).unwrap();
+        assert_eq!(cached, direct);
+
+        let pathspec = git_worktree_diff_hunks(&wt_dir, &["--cached", "--", "lib.rs"]).unwrap();
+        assert_eq!(pathspec, direct);
+
+        let other_path = git_worktree_diff_hunks(&wt_dir, &["--cached", "--", "other.rs"]).unwrap();
+        assert!(other_path.is_empty());
+
+        for bad in [
+            vec!["--output=/tmp/should-not-write"],
+            vec!["--ext-diff"],
+            vec!["--no-index", "a", "b"],
+            vec!["--color=always"],
+            vec!["--no-prefix"],
+            vec!["-U3"],
+        ] {
+            assert!(
+                git_worktree_diff_hunks(&wt_dir, &bad).is_err(),
+                "expected error for disallowed args: {bad:?}"
+            );
+        }
     }
 }
