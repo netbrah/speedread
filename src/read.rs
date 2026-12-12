@@ -226,6 +226,7 @@ struct Flags {
     outline: bool,
     collapsed: bool,
     truncated: bool,
+    sent: Vec<SentRange>,
 }
 
 const HEADER_EST: usize = 90;
@@ -1270,7 +1271,7 @@ fn read_request(e: &Engine, req: &ReadRequest) -> String {
             "Output cut to fit budget={budget}; use the continuation targets above, narrower targets, or a larger budget.\n"
         ));
     }
-    e.enforce_budget(&mut out, budget);
+    finish_read_dedup(e, &mut out, budget, &flags.sent);
     out
 }
 
@@ -1281,7 +1282,7 @@ fn workspace_symbol(ctx: &Ctx<'_>, name: &str) -> Vec<Item> {
         Ok(base) => e.ws.lookup_root(&base),
         Err(msg) => return vec![Item::text(format!("==> #{name}: {msg}\n"), 2)],
     };
-    let (hits, total) = crate::search::find_definitions(e, &root, name, 12);
+    let (hits, total, hint) = crate::search::find_definitions_with_hints(e, &root, name, 12);
     if hits.is_empty() && e.limits.stopped().is_some() {
         // Not "no definition": the lookup did not see every file.
         return vec![Item::text(
@@ -1293,13 +1294,12 @@ fn workspace_symbol(ctx: &Ctx<'_>, name: &str) -> Vec<Item> {
         )];
     }
     if hits.is_empty() {
-        return vec![Item::text(
-            format!(
-                "==> #{name}: no definition found in {} (try search)\n",
-                e.ws.display(&root)
-            ),
-            2,
-        )];
+        let root_disp = e.ws.display(&root);
+        let msg = match hint {
+            Some(h) => format!("==> #{name}: no definition found in {root_disp}; {h}\n"),
+            None => format!("==> #{name}: no definition found in {root_disp} (try search)\n"),
+        };
+        return vec![Item::text(msg, 2)];
     }
     let shown = 5.min(hits.len());
     let mut items: Vec<Item> = hits[..shown]
@@ -1567,6 +1567,25 @@ struct RenderBudget {
     omitted_tokens: usize,
 }
 
+struct SentRange {
+    src: Arc<Source>,
+    start: u32,
+    end: u32,
+    end_byte: usize,
+}
+
+fn finish_read_dedup(e: &Engine, out: &mut String, budget: usize, sent: &[SentRange]) {
+    let (_, kept_bytes) = e.enforce_budget_kept(out, budget);
+    if sent.is_empty() {
+        return;
+    }
+    for s in sent {
+        if s.end_byte <= kept_bytes {
+            e.record_sent_range(&s.src, s.start, s.end);
+        }
+    }
+}
+
 fn render_item(
     e: &Engine,
     it: &mut Item,
@@ -1818,20 +1837,41 @@ fn render_full(
     flags: &mut Flags,
 ) -> Option<usize> {
     let src = &d.src;
+    let dedup = crate::engine::dedup_enabled();
     let max_line = if d.full_mode || !d.whole {
         MAX_LINE_FULL
     } else {
         MAX_LINE
     };
     let Some(max) = max else {
-        push_lines(out, src, d.a, d.b, numbers, max_line, usize::MAX);
+        if let Some(end) = push_lines(out, src, d.a, d.b, numbers, max_line, usize::MAX)
+            && dedup
+        {
+            flags.sent.push(SentRange {
+                src: src.clone(),
+                start: d.a as u32,
+                end: end as u32,
+                end_byte: out.len(),
+            });
+        }
         return None;
     };
     flags.truncated = true;
     if d.head_tail {
         let head = max * 7 / 10;
         let tail = max - head;
-        let h_last = push_lines(out, src, d.a, d.b, numbers, max_line, head).unwrap_or(d.a);
+        let h_res = push_lines(out, src, d.a, d.b, numbers, max_line, head);
+        if let Some(end) = h_res
+            && dedup
+        {
+            flags.sent.push(SentRange {
+                src: src.clone(),
+                start: d.a as u32,
+                end: end as u32,
+                end_byte: out.len(),
+            });
+        }
+        let h_last = h_res.unwrap_or(d.a);
         if h_last >= d.b {
             return None;
         }
@@ -1850,10 +1890,30 @@ fn render_full(
                 t
             ));
         }
-        push_lines(out, src, t, d.b, numbers, max_line, usize::MAX);
+        if let Some(end) = push_lines(out, src, t, d.b, numbers, max_line, usize::MAX)
+            && dedup
+        {
+            flags.sent.push(SentRange {
+                src: src.clone(),
+                start: t as u32,
+                end: end as u32,
+                end_byte: out.len(),
+            });
+        }
         None
     } else {
-        let last = push_lines(out, src, d.a, d.b, numbers, max_line, max).unwrap_or(d.a);
+        let l_res = push_lines(out, src, d.a, d.b, numbers, max_line, max);
+        if let Some(end) = l_res
+            && dedup
+        {
+            flags.sent.push(SentRange {
+                src: src.clone(),
+                start: d.a as u32,
+                end: end as u32,
+                end_byte: out.len(),
+            });
+        }
+        let last = l_res.unwrap_or(d.a);
         if last < d.b {
             out.push_str(&format!(
                 "⋯ truncated at budget; continue with {}:{}-{}\n",

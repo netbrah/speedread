@@ -243,14 +243,21 @@ struct Mcp {
 
 impl Mcp {
     fn start(root: &std::path::Path) -> Mcp {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_speedread"))
-            .args(["--root", root.to_str().unwrap(), "mcp"])
+        Mcp::start_with_env(root, &[])
+    }
+
+    fn start_with_env(root: &std::path::Path, envs: &[(&str, &str)]) -> Mcp {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_speedread"));
+        cmd.args(["--root", root.to_str().unwrap(), "mcp"])
             .env_remove("CLAUDE_PROJECT_DIR")
+            .env_remove("SPEEDREAD_DEDUP")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::null());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let mut s = Mcp {
@@ -498,5 +505,273 @@ fn symbols_tight_budget_windows_around_late_match_line() {
     assert!(
         second_shown || second_reported,
         "second match at line 175 must be shown or reported via elision marker:\n{dual_out}"
+    );
+    assert!(
+        !out.contains("[full]"),
+        "windowed symbol must not carry [full] framing:\n{out}"
+    );
+    assert!(
+        !mid_out.contains("[full]"),
+        "mid-windowed symbol must not carry [full] framing:\n{mid_out}"
+    );
+}
+
+#[test]
+fn complete_symbols_carry_full_framing_while_over_span_does_not() {
+    let fx = Fx::new("full-framing");
+    fx.write("src/one.rs", &funcs(1));
+    let symbols = fx.search("symbols");
+    let auto = fx.search("auto");
+    let matches = fx.search("matches");
+    assert!(symbols.contains("[full]"), "{symbols}");
+    assert_eq!(auto, symbols);
+    assert!(!matches.contains("[full]"), "{matches}");
+
+    let over_span = SYMBOL_INLINE_MAX_SPAN as usize + 2;
+    fx.write("src/one.rs", &span_fn(over_span));
+    let over_out = fx.search_at("symbols", "100000");
+    assert!(
+        !over_out.contains("[full]"),
+        "non-inlined symbol exceeding span cap must not carry [full]:\n{over_out}"
+    );
+}
+
+#[test]
+fn mixed_small_and_over_span_symbols_omit_full_framing() {
+    let fx = Fx::new("mixed-full");
+    let mut small = vec![
+        "pub fn small_ok() {".to_string(),
+        "    let marker_small = 1;".to_string(),
+    ];
+    for i in 0..11 {
+        small.push(format!("    let s_{i} = {i};"));
+    }
+    small.push(format!("    let hit = \"{NEEDLE}\";"));
+    small.push("}".to_string());
+    assert_eq!(small.len(), 15);
+
+    let big = span_fn(220);
+    fx.write("src/mixed.rs", &format!("{}\n\n{big}", small.join("\n")));
+
+    let symbols = fx.search_at("symbols", "100000");
+    let auto = fx.search_at("auto", "100000");
+    assert_eq!(auto, symbols);
+    assert!(
+        symbols.contains("marker_small"),
+        "small symbol should still be inlined:\n{symbols}"
+    );
+    assert!(
+        !symbols.contains("marker_span"),
+        "over-span symbol should stay match lines:\n{symbols}"
+    );
+    assert!(
+        !symbols.contains("[full]"),
+        "mixed response with over-span symbol must not emit [full]:\n{symbols}"
+    );
+    assert!(
+        !auto.contains("[full]"),
+        "auto choosing symbols on mixed response must not emit [full]:\n{auto}"
+    );
+}
+
+#[test]
+fn dedup_excludes_range_whose_tail_falls_inside_dense_truncation_marker() {
+    let fx = Fx::new("dedup-dense-cut");
+    let first = "pub fn first_kept_fn(x: usize) -> usize {\n\
+         \x20   let a = x + 1;\n\
+         \x20   let b = a + 2;\n\
+         \x20   let c = b + 3;\n\
+         \x20   let d = c + 4;\n\
+         \x20   let e = d + 5;\n\
+         \x20   let f = e + 6;\n\
+         \x20   let m = \"dedup_kept_needle_zz\";\n\
+         \x20   let _ = (f, m);\n\
+         \x20   f\n\
+         }\n";
+    let mut second = String::from(
+        "pub fn second_cut_fn(x: usize) -> usize {\n\
+         \x20   let a = x + 1;\n\
+         \x20   let b = a + 2;\n\
+         \x20   let c = b + 3;\n\
+         \x20   let d = c + 4;\n\
+         \x20   let e = d + 5;\n\
+         \x20   let f = e + 6;\n\
+         \x20   let m = \"dedup_cut_needle_zz\";\n\
+         \x20   let _ = (f, m);\n\
+         \x20   let t = \"a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V2\";\n\
+         \x20   t.len()\n\
+         }\n",
+    );
+    for i in 0..120 {
+        second.push_str(&format!(
+            "// ordinary prose padding line number {i} for realistic average file density\n"
+        ));
+    }
+    fx.write("src/first.rs", first);
+    fx.write("src/second.rs", &second);
+
+    let mut mcp = Mcp::start_with_env(&fx.dir, &[("SPEEDREAD_DEDUP", "1")]);
+    let full_pair = mcp.call(
+        "read",
+        json!({"targets": ["src/first.rs:1-11", "src/second.rs:1-12"], "mode": "full", "budget": 4000}),
+    );
+    let mut mcp_tight = Mcp::start_with_env(&fx.dir, &[("SPEEDREAD_DEDUP", "1")]);
+    let cut_pair = mcp_tight.call(
+        "read",
+        json!({"targets": ["src/first.rs:1-11", "src/second.rs:1-12"], "mode": "full", "budget": 360}),
+    );
+    assert!(
+        cut_pair.contains("⋯ truncated: dense content reached the token budget"),
+        "expected dense-content enforce_budget truncation:\n{cut_pair}"
+    );
+    assert!(
+        cut_pair.contains("dedup_kept_needle_zz"),
+        "first file should survive before cut:\n{cut_pair}"
+    );
+    assert!(
+        !cut_pair.contains("t.len()"),
+        "second file tail should be truncated:\n{cut_pair}"
+    );
+    assert!(
+        full_pair.len() <= cut_pair.len(),
+        "trimmed tail must lie inside (cut, cut + marker_len] so out.len() would have falsely covered it (full={} vs cut={}):\n{cut_pair}",
+        full_pair.len(),
+        cut_pair.len()
+    );
+
+    let first_search = mcp_tight.call(
+        "search",
+        json!({"pattern": "dedup_kept_needle_zz", "output": "symbols"}),
+    );
+    assert!(
+        first_search.contains("Already sent in this session (@"),
+        "un-truncated first range must be recorded as sent:\n{first_search}"
+    );
+
+    let second_search = mcp_tight.call(
+        "search",
+        json!({"pattern": "dedup_cut_needle_zz", "output": "symbols"}),
+    );
+    assert!(
+        !second_search.contains("Already sent in this session"),
+        "truncated second range must NOT be recorded as sent:\n{second_search}"
+    );
+    assert!(
+        second_search.contains("t.len()"),
+        "full body of truncated second symbol must be emitted:\n{second_search}"
+    );
+}
+
+#[test]
+fn opt_in_dedup_suppresses_unchanged_long_symbols_and_reemits_after_edit() {
+    let fx = Fx::new("dedup-session");
+    let long_fn = format!(
+        "pub fn long_worker(x: usize) -> usize {{\n\
+         \x20   let a = x + 1;\n\
+         \x20   let b = a + 2;\n\
+         \x20   let c = b + 3;\n\
+         \x20   let d = c + 4;\n\
+         \x20   let e = d + 5;\n\
+         \x20   let f = e + 6;\n\
+         \x20   let marker = \"{NEEDLE}\";\n\
+         \x20   let _ = (f, marker);\n\
+         \x20   f\n\
+         }}\n"
+    );
+    let short_fn = "pub fn tiny_worker() {\n\
+         \x20   let marker = \"short_dedup_needle_zz\";\n\
+         \x20   let _ = marker;\n\
+         }\n";
+    fx.write("src/long.rs", &long_fn);
+    fx.write("src/short.rs", short_fn);
+
+    let mut default_mcp = Mcp::start(&fx.dir);
+    let def_first = default_mcp.call("search", json!({"pattern": NEEDLE, "output": "symbols"}));
+    let def_second = default_mcp.call("search", json!({"pattern": NEEDLE, "output": "symbols"}));
+    assert_eq!(
+        def_first, def_second,
+        "default (SPEEDREAD_DEDUP unset) must always emit full body byte-identically"
+    );
+    assert!(!def_second.contains("Already sent in this session"));
+
+    let mut dedup_mcp = Mcp::start_with_env(&fx.dir, &[("SPEEDREAD_DEDUP", "1")]);
+    let first = dedup_mcp.call("search", json!({"pattern": NEEDLE, "output": "symbols"}));
+    assert!(first.contains("let c = b + 3;"), "{first}");
+    assert!(first.contains("[full]"), "{first}");
+    let etag = first
+        .lines()
+        .find_map(|l| l.split_once(" @").map(|(_, rest)| rest[..16].to_string()))
+        .expect("etag");
+
+    let second = dedup_mcp.call("search", json!({"pattern": NEEDLE, "output": "symbols"}));
+    assert!(
+        second.contains(&format!(
+            "Already sent in this session (@{etag}): src/long.rs:1-11 (long_worker)"
+        )),
+        "{second}"
+    );
+    assert!(!second.contains("let c = b + 3;"), "{second}");
+    assert!(!second.contains("[full]"), "{second}");
+
+    let second_auto = dedup_mcp.call("search", json!({"pattern": NEEDLE, "output": "auto"}));
+    assert!(
+        second_auto.contains(&format!(
+            "Already sent in this session (@{etag}): src/long.rs:1-11 (long_worker)"
+        )),
+        "{second_auto}"
+    );
+
+    let short_first = dedup_mcp.call(
+        "search",
+        json!({"pattern": "short_dedup_needle_zz", "output": "symbols"}),
+    );
+    let short_second = dedup_mcp.call(
+        "search",
+        json!({"pattern": "short_dedup_needle_zz", "output": "symbols"}),
+    );
+    assert_eq!(
+        short_first, short_second,
+        "symbols shorter than 8 lines must not be suppressed"
+    );
+    assert!(!short_second.contains("Already sent in this session"));
+
+    let updated_fn = long_fn.replace("let c = b + 3;", "let c = b + 30;");
+    fx.write("src/long.rs", &updated_fn);
+    let after_edit = dedup_mcp.call("search", json!({"pattern": NEEDLE, "output": "symbols"}));
+    assert!(
+        after_edit.contains("let c = b + 30;"),
+        "file edit changing etag must re-emit full body:\n{after_edit}"
+    );
+    assert!(after_edit.contains("[full]"), "{after_edit}");
+    assert!(!after_edit.contains("Already sent in this session"));
+
+    fx.write(
+        "src/from_read.rs",
+        "pub fn pre_read(x: usize) -> usize {\n\
+         \x20   let a = x + 1;\n\
+         \x20   let b = a + 2;\n\
+         \x20   let c = b + 3;\n\
+         \x20   let d = c + 4;\n\
+         \x20   let e = d + 5;\n\
+         \x20   let f = e + 6;\n\
+         \x20   let marker = \"read_before_search_zz\";\n\
+         \x20   let _ = (f, marker);\n\
+         \x20   f\n\
+         }\n",
+    );
+    let read_out = dedup_mcp.call("read", json!({"targets": ["src/from_read.rs"]}));
+    let read_etag = read_out
+        .lines()
+        .find_map(|l| l.split_once(" @").map(|(_, rest)| rest[..16].to_string()))
+        .expect("read etag");
+    let search_after_read = dedup_mcp.call(
+        "search",
+        json!({"pattern": "read_before_search_zz", "output": "symbols"}),
+    );
+    assert!(
+        search_after_read.contains(&format!(
+            "Already sent in this session (@{read_etag}): src/from_read.rs:1-11 (pre_read)"
+        )),
+        "{search_after_read}"
     );
 }

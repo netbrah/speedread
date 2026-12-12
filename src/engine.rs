@@ -168,6 +168,19 @@ pub struct BigSnap {
 /// Cached relative file list of the primary root: (taken at, root, paths).
 type FileListCache = Option<(Instant, PathBuf, Arc<Vec<String>>)>;
 
+/// Minimum symbol line span eligible for session-level deduplication.
+pub const DEDUP_MIN_LINES: u32 = 8;
+
+const SENT_RANGE_CAP: usize = 256;
+const MAX_RANGES_PER_FILE: usize = 64;
+
+/// Whether session-level range deduplication is enabled via `SPEEDREAD_DEDUP=1`.
+pub fn dedup_enabled() -> bool {
+    std::env::var_os("SPEEDREAD_DEDUP").is_some_and(|v| v == "1")
+}
+
+type SentRangeMap = Lru<(PathBuf, u64), Vec<(u32, u32)>>;
+
 /// Caches and calibration shared by every per-request view of an engine.
 struct Shared {
     bpt: AtomicU32,
@@ -180,6 +193,7 @@ struct Shared {
     bigs: Mutex<Lru<PathBuf, Arc<BigFile>>>,
     big_snaps: Mutex<Lru<u64, BigSnap>>,
     files: Mutex<FileListCache>,
+    sent_ranges: Mutex<SentRangeMap>,
 }
 
 /// A workspace view plus shared state. [`Engine::scoped`] makes a view with a
@@ -208,6 +222,7 @@ impl Engine {
             bigs: Mutex::new(Lru::new(64)),
             big_snaps: Mutex::new(Lru::new(1024)),
             files: Mutex::new(None),
+            sent_ranges: Mutex::new(Lru::new(SENT_RANGE_CAP)),
         };
         Engine {
             ws,
@@ -307,7 +322,13 @@ impl Engine {
 
     /// Trim a finished response so its estimate fits `budget` (+5%).
     pub fn enforce_budget(&self, out: &mut String, budget: usize) -> bool {
-        crate::tokens::fit_text(out, budget + budget / 20, self.token_scale())
+        self.enforce_budget_kept(out, budget).0
+    }
+
+    /// Trim a finished response so its estimate fits `budget` (+5%), returning
+    /// `(truncated, kept_bytes)` where `kept_bytes` excludes any appended notice.
+    pub fn enforce_budget_kept(&self, out: &mut String, budget: usize) -> (bool, usize) {
+        crate::tokens::fit_text_kept(out, budget + budget / 20, self.token_scale())
     }
 
     /// Calibrate budgets to a tokenizer family. Ignored once pinned (e.g. by
@@ -477,6 +498,34 @@ impl Engine {
         self.shared.big_snaps.lock().get(&etag)
     }
 
+    /// Record a 0-based inclusive line range sent in full for `src` when `SPEEDREAD_DEDUP=1`.
+    pub fn record_sent_range(&self, src: &Source, start: u32, end: u32) {
+        if !dedup_enabled() || start > end {
+            return;
+        }
+        let key = (canonical_path_key(&src.path), src.etag());
+        let mut guard = self.shared.sent_ranges.lock();
+        let mut ranges = guard.get(&key).unwrap_or_default();
+        merge_range(&mut ranges, start, end);
+        guard.insert(key, ranges, 1);
+    }
+
+    /// True when `SPEEDREAD_DEDUP=1` and the 0-based inclusive range `start..=end`
+    /// (at least [`DEDUP_MIN_LINES`] lines) was already sent for the same content `etag`.
+    pub fn range_was_sent(&self, src: &Source, start: u32, end: u32) -> bool {
+        if !dedup_enabled() || start > end {
+            return false;
+        }
+        if end.saturating_sub(start).saturating_add(1) < DEDUP_MIN_LINES {
+            return false;
+        }
+        let key = (canonical_path_key(&src.path), src.etag());
+        let mut guard = self.shared.sent_ranges.lock();
+        guard
+            .get(&key)
+            .is_some_and(|ranges| range_covered(&ranges, start, end))
+    }
+
     /// Relative paths of all files under the base (cached briefly), for
     /// "did you mean" suggestions. Empty without a base: `/` is never walked.
     pub fn file_list(&self) -> Arc<Vec<String>> {
@@ -508,6 +557,34 @@ impl Engine {
         *self.shared.files.lock() = Some((Instant::now(), root, list.clone()));
         list
     }
+}
+
+fn canonical_path_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn merge_range(ranges: &mut Vec<(u32, u32)>, start: u32, end: u32) {
+    ranges.push((start, end));
+    ranges.sort_unstable();
+    let mut write = 0usize;
+    for read in 0..ranges.len() {
+        let (s, e) = ranges[read];
+        if write > 0 && s <= ranges[write - 1].1.saturating_add(1) {
+            ranges[write - 1].1 = ranges[write - 1].1.max(e);
+        } else {
+            ranges[write] = (s, e);
+            write += 1;
+        }
+    }
+    ranges.truncate(write);
+    if ranges.len() > MAX_RANGES_PER_FILE {
+        let excess = ranges.len() - MAX_RANGES_PER_FILE;
+        ranges.drain(..excess);
+    }
+}
+
+fn range_covered(ranges: &[(u32, u32)], start: u32, end: u32) -> bool {
+    ranges.iter().any(|&(a, b)| a <= start && end <= b)
 }
 
 fn push_note(out: &mut String, note: &str) {
@@ -561,5 +638,18 @@ mod tests {
         e.set_tokenizer(Legacy, true);
         e.set_tokenizer(OpenAi, false);
         assert_eq!(e.estimate(text.as_bytes()), base);
+    }
+
+    #[test]
+    fn sent_range_merging_and_coverage() {
+        let mut ranges = Vec::new();
+        merge_range(&mut ranges, 10, 20);
+        merge_range(&mut ranges, 21, 30);
+        assert_eq!(ranges, vec![(10, 30)]);
+        assert!(range_covered(&ranges, 12, 25));
+        assert!(!range_covered(&ranges, 9, 25));
+        assert!(!range_covered(&ranges, 12, 31));
+        merge_range(&mut ranges, 0, 5);
+        assert_eq!(ranges, vec![(0, 5), (10, 30)]);
     }
 }

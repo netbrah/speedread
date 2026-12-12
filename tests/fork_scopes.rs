@@ -692,3 +692,62 @@ fn preceding_sibling_early_exit_guards_appear_in_scopes_across_languages() {
     ]);
     assert!(!outside_out.contains("if !b"), "{outside_out}");
 }
+
+#[test]
+fn cli_scopes_renders_negated_else_conditions_end_to_end() {
+    let fx = Fx::new("cli-else");
+    fx.write(
+        "src/else_rs.rs",
+        "pub fn decide(cond: bool) {\n    if cond {\n        first();\n    } else {\n        fallback_hit();\n    }\n}\n",
+    );
+    fx.write(
+        "src/else_ts.ts",
+        "export function decide(a: number, b: number) {\n  if (a != b) {\n    first();\n  } else {\n    fallback_hit();\n  }\n}\n",
+    );
+    fx.write(
+        "src/else_chain.rs",
+        "pub fn chain(a: bool, b: bool) {\n    if a {\n        first();\n    } else if b {\n        second();\n    } else {\n        chain_hit();\n    }\n}\n",
+    );
+
+    let rs_out = fx.run(&[
+        "search",
+        "fallback_hit",
+        "src/else_rs.rs",
+        "--output",
+        "scopes",
+    ]);
+    assert!(
+        rs_out.contains("4\t    } else (!cond) {\n"),
+        "Rust else branch must render negated condition:\n{rs_out}"
+    );
+
+    let ts_out = fx.run(&[
+        "search",
+        "fallback_hit",
+        "src/else_ts.ts",
+        "--output",
+        "scopes",
+    ]);
+    assert!(
+        ts_out.contains("4\t  } else (a == b) {\n"),
+        "TypeScript else branch must flip comparison:\n{ts_out}"
+    );
+
+    let py_out = fx.run(&["search", "weigh", "src/total.py", "--output", "scopes"]);
+    assert!(
+        py_out.contains("8\t        else (y not in seen):\n"),
+        "Python else branch must negate `in` condition:\n{py_out}"
+    );
+
+    let chain_out = fx.run(&[
+        "search",
+        "chain_hit",
+        "src/else_chain.rs",
+        "--output",
+        "scopes",
+    ]);
+    assert!(
+        chain_out.contains("6\t    } else {\n"),
+        "else-if chain must keep bare else:\n{chain_out}"
+    );
+}
