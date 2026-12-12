@@ -20,11 +20,11 @@
 set -eu
 
 # Pinned by scripts/fork-release.sh; do not edit by hand.
-VERSION="0.2.1-netbrah.2"
-SHA_aarch64_apple_darwin="1f566e4dc8307e19d8be670ff8ff8607bd2c3546e6fdf8ece92bebff65b235b2"
-SHA_x86_64_apple_darwin="988022f7a9632aa518a311f9d758c283ba1d7f106cebda2dbfd11792bf412f5a"
-SHA_x86_64_unknown_linux_musl="519d0a09e123a4cc55e272e5f68c5f992b126602d7addf232f868d6e94b1e7d0"
-SHA_aarch64_unknown_linux_musl="98fb0592c8f32076de05833fd65c985c751e18f418c78a3ae81c47eef2b969cb"
+VERSION="0.2.2-netbrah.1"
+SHA_aarch64_apple_darwin="d75bf5afb8eac359f2f0a3614c58d2e194b49ca4b9d37a2be2095db56efdd94a"
+SHA_x86_64_apple_darwin="45d36b9e000762b820e4c44c8b82a9d9a648f5774fa559da7aa72c051d3dcac8"
+SHA_x86_64_unknown_linux_musl="4e7c3e6a53656962e15b0f922bf9c59431291ca750cad3270ed199c1da9d1728"
+SHA_aarch64_unknown_linux_musl="a55adfab667d2020fff976b36d2e1f9b27f004ed162d8cc73bbdf21a2bbb67ae"
 # End of pin.
 
 say() { printf 'speedread launcher: %s\n' "$*" >&2; }
