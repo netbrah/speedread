@@ -1512,3 +1512,299 @@ fn zero_schema_cost_search_diagnostics() {
         "{lit_plain}"
     );
 }
+
+#[test]
+fn numbers_budget_emits_named_symbol_elision_markers() {
+    let fx = Fx::new("named-elision");
+    let mut body = String::new();
+    for i in 0..45 {
+        body.push_str(&format!(
+            "pub fn handler_{i:02}() {{\n    let msg = \"elide_needle_zz padding_{i:02} 0123456789abcdef0123456789abcdef\";\n    let _ = msg;\n}}\n"
+        ));
+    }
+    fx.write("src/handlers.rs", &body);
+
+    let out = fx.run(&["search", "elide_needle_zz", "--budget", "320"]);
+    let elision_line = out
+        .lines()
+        .find(|l| l.contains("more in this file"))
+        .unwrap_or_else(|| panic!("expected named elision marker:\n{out}"));
+    assert!(
+        elision_line.contains("(in handler_"),
+        "expected named sym:line list in elision marker: {elision_line}\nfull:\n{out}"
+    );
+    assert!(
+        elision_line.contains("; read src/handlers.rs#handler_"),
+        "expected direct read pointer in elision marker: {elision_line}"
+    );
+    let list_part = elision_line
+        .split("(in ")
+        .nth(1)
+        .and_then(|s| s.split(';').next())
+        .unwrap();
+    let targets: Vec<&str> = list_part.split(", ").collect();
+    assert!(
+        !targets.is_empty() && targets.len() <= 5,
+        "expected 1..=5 named targets: {targets:?}"
+    );
+    for t in &targets {
+        let (sym, line) = t
+            .split_once(':')
+            .unwrap_or_else(|| panic!("expected sym:line target, got {t}"));
+        assert!(sym.starts_with("handler_"), "{t}");
+        assert!(line.parse::<u32>().is_ok(), "{t}");
+    }
+}
+
+#[test]
+fn tier_weighted_budget_prevents_noisy_file_starvation_and_cliffs_weak_tail() {
+    let fx = Fx::new("tier-budget");
+    let mut noisy = String::from("pub fn tier_needle_zz() {\n    let _ = 1;\n}\n");
+    for i in 0..299 {
+        noisy.push_str(&format!(
+            "pub fn noisy_caller_{i:03}() {{ tier_needle_zz(); }}\n"
+        ));
+    }
+    fx.write("src/a_noisy.rs", &noisy);
+    fx.write(
+        "src/b_core.rs",
+        "pub struct Core;\nimpl Core {\n    pub fn tier_needle_zz(&self) -> usize { 1 }\n}\n",
+    );
+    fx.write(
+        "src/c_router.rs",
+        "pub fn route() {\n    tier_needle_zz();\n}\n",
+    );
+    fx.write(
+        "src/d_service.rs",
+        "pub fn serve() {\n    tier_needle_zz();\n}\n",
+    );
+    fx.write(
+        "tests/lit_test.rs",
+        "#[test]\nfn check_msg() {\n    let _ = \"tier_needle_zz\";\n}\n",
+    );
+    fx.write("docs/guide.md", "# tier_needle_zz\n\nDocumentation.\n");
+    fx.write(
+        "vendor/third_party.js",
+        "export function tier_needle_zz() { return 1; }\n",
+    );
+
+    let out = fx.run(&["search", "tier_needle_zz", "--budget", "600"]);
+    let shown = file_order(&out);
+    for expected in [
+        "src/a_noisy.rs",
+        "src/b_core.rs",
+        "src/c_router.rs",
+        "src/d_service.rs",
+    ] {
+        assert!(
+            shown.iter().any(|p| p == expected),
+            "expected {expected} inline without starvation; shown={shown:?}\n{out}"
+        );
+    }
+    assert!(
+        out.contains("more in this file (in noisy_caller_"),
+        "noisy file should emit named elision marker:\n{out}"
+    );
+    assert!(
+        !shown.iter().any(|p| p == "vendor/third_party.js"),
+        "weak vendor tail should cliff to overflow when strong prod fills budget:\n{out}"
+    );
+    assert!(
+        out.contains("more files"),
+        "cliffed weak tail should appear in overflow:\n{out}"
+    );
+    assert!(out.contains("dirs: "), "{out}");
+
+    let slack_fx = Fx::new("tier-slack");
+    slack_fx.write("src/a.rs", "pub fn slack_needle_zz() {}\n");
+    slack_fx.write("docs/readme.md", "Mentions slack_needle_zz here.\n");
+    let slack = slack_fx.run(&["search", "slack_needle_zz", "--budget", "8000"]);
+    assert!(
+        file_order(&slack).contains(&"docs/readme.md".to_string()),
+        "ample slack should keep weak tail inline:\n{slack}"
+    );
+
+    let clamp_fx = Fx::new("tier-clamp");
+    let mut prod = String::new();
+    for i in 0..8 {
+        prod.push_str(&format!(
+            "pub fn prod_step_{i:02}() {{ clamp_needle_zz(); let _ = \"prod_context_payload_{i:02}\"; }}\n"
+        ));
+    }
+    clamp_fx.write("src/prod.rs", &prod);
+    let mut big_test = String::new();
+    for i in 0..40 {
+        big_test.push_str(&format!(
+            "#[test]\nfn test_case_{i:02}() {{ clamp_needle_zz(); }}\n"
+        ));
+    }
+    clamp_fx.write("tests/big_test.rs", &big_test);
+    clamp_fx.write(
+        "tests/extra_test.rs",
+        "#[test]\nfn extra_case() { clamp_needle_zz(); }\n",
+    );
+    let clamped = clamp_fx.run(&["search", "clamp_needle_zz", "--budget", "760"]);
+    let clamp_shown = file_order(&clamped);
+    assert!(
+        clamp_shown.contains(&"src/prod.rs".to_string()),
+        "prod file must render inline:\n{clamped}"
+    );
+    assert!(
+        clamp_shown.contains(&"tests/big_test.rs".to_string()),
+        "large test file should be clamped and rendered inline instead of rejected:\n{clamped}"
+    );
+    assert!(
+        clamped.contains("more in this file (in test_case_"),
+        "clamped large test file should emit named elision marker:\n{clamped}"
+    );
+}
+
+#[test]
+fn parsed_overflow_includes_symbols_when_budget_permits_and_keeps_footer_when_tight() {
+    let fx = Fx::new("overflow-syms");
+    for i in 0..8 {
+        let mut body = String::new();
+        for j in 0..12 {
+            body.push_str(&format!(
+                "pub fn alpha_{i}_{j}() {{ ovf_sym_needle(); /* padding_0123456789abcdef */ }}\n"
+            ));
+        }
+        fx.write(&format!("src/mod_{i:02}.rs"), &body);
+    }
+    let out = fx.run(&["search", "ovf_sym_needle", "--budget", "500"]);
+    let more_line = out
+        .lines()
+        .find(|l| l.starts_with("… "))
+        .unwrap_or_else(|| panic!("expected overflow line:\n{out}"));
+    assert!(
+        more_line.contains("alpha_"),
+        "parsed overflow entry should include hit symbol names when budget allows: {more_line}\n{out}"
+    );
+    assert!(out.contains("dirs: "), "{out}");
+
+    let tight = fx.run(&["search", "ovf_sym_needle", "--budget", "200"]);
+    let tight_more = tight
+        .lines()
+        .find(|l| l.starts_with("… "))
+        .unwrap_or_else(|| panic!("expected overflow line under tight budget:\n{tight}"));
+    assert!(
+        tight_more.contains("src/mod_"),
+        "first overflow file pointer must never be dropped: {tight_more}\n{tight}"
+    );
+    assert!(
+        tight.contains("dirs: "),
+        "dirs summary must survive under tight budget:\n{tight}"
+    );
+}
+
+#[test]
+fn module_qualified_find_definitions_and_wrong_qualifier_hints() {
+    let fx = Fx::new("mod-qual-defs");
+    fx.write(
+        "src/pkg/alpha.rs",
+        "pub struct Widget;\nimpl Widget {\n    pub fn render(&self) -> usize {\n        1\n    }\n}\n",
+    );
+    fx.write(
+        "src/pkg/beta.rs",
+        "pub struct Widget;\nimpl Widget {\n    pub fn render(&self) -> usize {\n        2\n    }\n}\n",
+    );
+    fx.write(
+        "src/net/mod.rs",
+        "pub struct Client;\nimpl Client {\n    pub fn send(&self) -> usize {\n        3\n    }\n}\n",
+    );
+    fx.write("src/foo.rs", "pub struct Bar {\n    pub x: usize,\n}\n");
+    fx.write("src/other.rs", "pub struct Bar {\n    pub y: usize,\n}\n");
+    fx.write("src/calc.py", "def compute(a, b):\n    return a + b\n");
+    fx.write(
+        "src/real_mod.rs",
+        "pub struct RealOwner;\nimpl RealOwner {\n    pub fn unique_action(&self) {\n        let _ = 1;\n    }\n}\n",
+    );
+
+    let ws = speedread::workspace::Workspace::new(vec![fx.dir.clone()], false, false).unwrap();
+    let engine = speedread::engine::Engine::new(ws, speedread::engine::Config::default());
+
+    let (hits, total) =
+        speedread::search::find_definitions(&engine, &fx.dir, "pkg.alpha.Widget.render", 10);
+    assert_eq!(total, 1);
+    assert_eq!(engine.ws.display(&hits[0].0.path), "src/pkg/alpha.rs");
+    assert_eq!(hits[0].1.qualified_name(hits[0].2), "Widget.render");
+
+    let (mod_hits, mod_total) =
+        speedread::search::find_definitions(&engine, &fx.dir, "net.Client.send", 10);
+    assert_eq!(mod_total, 1);
+    assert_eq!(engine.ws.display(&mod_hits[0].0.path), "src/net/mod.rs");
+
+    let (crate_hits, crate_total) =
+        speedread::search::find_definitions(&engine, &fx.dir, "crate::foo::Bar", 10);
+    assert_eq!(crate_total, 1);
+    assert_eq!(engine.ws.display(&crate_hits[0].0.path), "src/foo.rs");
+
+    let (arity_hits, arity_total) =
+        speedread::search::find_definitions(&engine, &fx.dir, "calc:compute/2", 10);
+    assert_eq!(arity_total, 1);
+    assert_eq!(engine.ws.display(&arity_hits[0].0.path), "src/calc.py");
+
+    let (miss_hits, miss_total, hint) = speedread::search::find_definitions_with_hints(
+        &engine,
+        &fx.dir,
+        "WrongOwner.unique_action",
+        10,
+    );
+    assert!(miss_hits.is_empty());
+    assert_eq!(miss_total, 0);
+    let hint = hint.expect("expected wrong-qualifier near-match hint");
+    assert!(
+        hint.contains("Did you mean: RealOwner.unique_action (src/real_mod.rs:3)"),
+        "{hint}"
+    );
+    assert_eq!(
+        speedread::search::suggest_workspace_definitions(
+            &engine,
+            &fx.dir,
+            "WrongOwner.unique_action",
+            10
+        ),
+        Some(hint)
+    );
+}
+
+#[test]
+fn search_skips_expanded_binary_extensions() {
+    let fx = Fx::new("skip-ext");
+    fx.write(
+        "src/live.rs",
+        "pub fn live() { let _ = \"bin_ext_needle_zz\"; }\n",
+    );
+    for ext in [
+        "swiftmodule",
+        "swiftdoc",
+        "swiftsourceinfo",
+        "storyboardc",
+        "profdata",
+        "ipa",
+        "apk",
+        "aar",
+        "avif",
+        "tif",
+        "eot",
+        "avi",
+        "webm",
+        "ogg",
+        "flac",
+        "m4a",
+        "m4v",
+        "mkv",
+        "tar",
+        "lib",
+        "obj",
+        "pyo",
+        "pdb",
+        "sqlite3",
+        "realm",
+    ] {
+        fx.write(&format!("blobs/artifact.{ext}"), "bin_ext_needle_zz\n");
+    }
+
+    let out = fx.run(&["search", "bin_ext_needle_zz"]);
+    assert_eq!(file_order(&out), vec!["src/live.rs".to_string()], "{out}");
+}

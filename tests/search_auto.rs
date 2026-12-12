@@ -410,3 +410,93 @@ fn auto_code_only_reports_hidden_matches_and_narrow_adds_no_dirs_footer() {
     let narrow = fx.search("auto");
     assert!(!narrow.contains("dirs:"), "{narrow}");
 }
+
+#[test]
+fn symbols_tight_budget_windows_around_late_match_line() {
+    let mut lines = Vec::with_capacity(180);
+    lines.push("pub fn long_worker() {".to_string());
+    for i in 2..=179 {
+        if i == 170 {
+            lines.push(format!("    let found = \"{NEEDLE}\";"));
+        } else {
+            lines.push(format!(
+                "    let step_{i:03} = \"padding_value_to_force_windowing_{i:03}\";"
+            ));
+        }
+    }
+    lines.push("}".to_string());
+    assert_eq!(lines.len(), 180);
+
+    let fx = Fx::new("symbols-window");
+    fx.write("src/worker.rs", &(lines.join("\n") + "\n"));
+    let out = fx.search_at("symbols", "300");
+    assert!(out.contains("[1-180] pub fn long_worker()"), "{out}");
+    assert!(
+        out.contains(&format!("170\t    let found = \"{NEEDLE}\";")),
+        "match line 170 must be retained under tight budget:\n{out}"
+    );
+    assert!(
+        out.contains("\n⋯\n"),
+        "windowed symbol should include elision marker:\n{out}"
+    );
+    assert!(
+        out.contains("165\t"),
+        "window should anchor around match_line - 5:\n{out}"
+    );
+    assert!(
+        !out.contains("2\t    let step_002"),
+        "top lines before the anchored window should be elided:\n{out}"
+    );
+
+    let mut mid_lines = Vec::with_capacity(180);
+    mid_lines.push("pub fn mid_worker() {".to_string());
+    for i in 2..=179 {
+        if i == 90 {
+            mid_lines.push(format!("    let found = \"{NEEDLE}\";"));
+        } else {
+            mid_lines.push(format!(
+                "    let step_{i:03} = \"padding_value_to_force_windowing_{i:03}\";"
+            ));
+        }
+    }
+    mid_lines.push("}".to_string());
+    fx.write("src/worker.rs", &(mid_lines.join("\n") + "\n"));
+    let mid_out = fx.search_at("symbols", "300");
+    assert!(
+        mid_out.contains(&format!("90\t    let found = \"{NEEDLE}\";")),
+        "mid-function match line 90 must be retained:\n{mid_out}"
+    );
+    assert!(
+        mid_out.matches("\n⋯\n").count() >= 2
+            || (mid_out.contains("\n⋯\n") && mid_out.ends_with("⋯\n")),
+        "mid-function window should elide both before and after:\n{mid_out}"
+    );
+
+    let mut dual_lines = Vec::with_capacity(180);
+    dual_lines.push("pub fn dual_worker() {".to_string());
+    for i in 2..=179 {
+        if i == 10 {
+            dual_lines.push(format!("    let first = \"{NEEDLE}\";"));
+        } else if i == 175 {
+            dual_lines.push(format!("    let second = \"{NEEDLE}\";"));
+        } else {
+            dual_lines.push(format!(
+                "    let step_{i:03} = \"padding_value_to_force_windowing_{i:03}\";"
+            ));
+        }
+    }
+    dual_lines.push("}".to_string());
+    fx.write("src/worker.rs", &(dual_lines.join("\n") + "\n"));
+    let dual_out = fx.search_at("symbols", "300");
+    assert!(
+        dual_out.contains(&format!("10\t    let first = \"{NEEDLE}\";")),
+        "first match at line 10 must appear in windowed output:\n{dual_out}"
+    );
+    let second_shown = dual_out.contains(&format!("175\t    let second = \"{NEEDLE}\";"));
+    let second_reported = dual_out.contains("more in this file")
+        && (dual_out.contains("dual_worker:175") || dual_out.contains("1 match more in this file"));
+    assert!(
+        second_shown || second_reported,
+        "second match at line 175 must be shown or reported via elision marker:\n{dual_out}"
+    );
+}

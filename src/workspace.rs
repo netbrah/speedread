@@ -541,34 +541,77 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
 
 /// Rank candidate files for a path that does not exist.
 pub fn suggest(wanted: &str, files: &[String], limit: usize) -> Vec<String> {
-    let wanted = wanted.trim_start_matches("./").to_ascii_lowercase();
+    let wanted_raw = wanted.trim_start_matches("./");
+    let wname_raw = wanted_raw.rsplit('/').next().unwrap_or(wanted_raw);
+    let wstem_raw = wname_raw.split('.').next().unwrap_or(wname_raw);
+    let wtokens = crate::util::split_ident_tokens(wstem_raw);
+
+    let wanted = wanted_raw.to_ascii_lowercase();
     let wname = wanted.rsplit('/').next().unwrap_or(&wanted).to_string();
     let wstem = wname.split('.').next().unwrap_or(&wname).to_string();
+    let wext = wname.rsplit_once('.').map(|(_, ext)| ext);
     let wdirs: Vec<&str> = wanted.split('/').collect();
     let mut scored: Vec<(i64, &String)> = Vec::new();
     for f in files {
+        let fname_raw = f.rsplit('/').next().unwrap_or(f);
+        let fstem_raw = fname_raw.split('.').next().unwrap_or(fname_raw);
         let fl = f.to_ascii_lowercase();
         let name = fl.rsplit('/').next().unwrap_or(&fl);
         let stem = name.split('.').next().unwrap_or(name);
+        let fext = name.rsplit_once('.').map(|(_, ext)| ext);
         let mut score: i64 = if name == wname {
             1000
         } else if stem == wstem && !wstem.is_empty() {
             600
-        } else if wname.len() >= 4 {
-            let d = crate::util::levenshtein(name, &wname);
-            if d <= (wname.len() / 4).max(1) {
-                400 - 50 * d as i64
-            } else if name.contains(&wstem) && wstem.len() >= 4 {
-                200
-            } else {
-                continue;
-            }
         } else {
-            continue;
+            let mut best: Option<i64> = None;
+            if !wtokens.is_empty() {
+                let ftokens = crate::util::split_ident_tokens(fstem_raw);
+                if let Some(ts) = crate::util::ident_token_similarity(&wtokens, &ftokens) {
+                    best = Some(ts);
+                }
+            }
+            if wname.len() >= 4 {
+                let max_d = (wname.len() / 4).max(1);
+                if let Some(d) = crate::util::bounded_levenshtein(name, &wname, max_d) {
+                    let s = 400 - 50 * d as i64;
+                    best = Some(best.map_or(s, |b| b.max(s)));
+                } else if name.contains(&wstem) && wstem.len() >= 4 {
+                    best = Some(best.map_or(200, |b| b.max(200)));
+                }
+            }
+            if wstem.len() >= 4 {
+                let max_d = (wstem.len() / 4).max(1);
+                if let Some(d) = crate::util::bounded_levenshtein(stem, &wstem, max_d) {
+                    let s = 350 - 50 * d as i64;
+                    best = Some(best.map_or(s, |b| b.max(s)));
+                }
+            }
+            let Some(s) = best else {
+                continue;
+            };
+            s
         };
-        // Reward shared directory components, penalize depth.
+        if wext.is_some() && wext == fext {
+            score += 15;
+        }
         let fdirs: Vec<&str> = fl.split('/').collect();
-        score += 20 * wdirs.iter().filter(|d| fdirs.contains(d)).count() as i64;
+        let dir_hits: i64 = wdirs
+            .iter()
+            .map(|wd| {
+                if fdirs.contains(wd) {
+                    20
+                } else if fdirs
+                    .iter()
+                    .any(|fd| crate::util::abbrev_equivalent(wd, fd))
+                {
+                    10
+                } else {
+                    0
+                }
+            })
+            .sum();
+        score += dir_hits;
         score -= fdirs.len() as i64;
         scored.push((score, f));
     }
@@ -608,6 +651,30 @@ mod tests {
             Some(PathBuf::from("/Users/me/My App"))
         );
         assert_eq!(file_uri_to_path("/nope"), None);
+    }
+
+    #[test]
+    fn suggestions_recover_abbreviations_and_camelcase_acronyms() {
+        let files: Vec<String> = [
+            "src/config.rs",
+            "src/xml_parser.rs",
+            "src/parseConfiguration.ts",
+            "src/get_context.go",
+            "src/other.rs",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(suggest("src/cfg.rs", &files, 2)[0], "src/config.rs");
+        assert_eq!(
+            suggest("src/XMLParser.rs", &files, 2)[0],
+            "src/xml_parser.rs"
+        );
+        assert_eq!(
+            suggest("src/parseCfg.ts", &files, 2)[0],
+            "src/parseConfiguration.ts"
+        );
+        assert_eq!(suggest("src/getCtx.go", &files, 2)[0], "src/get_context.go");
     }
 
     fn tmp(name: &str) -> PathBuf {
