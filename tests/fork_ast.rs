@@ -527,3 +527,19 @@ fn c_calls_match_as_expressions_and_define_bodies_are_counted() {
         "{out}"
     );
 }
+
+#[test]
+fn macro_and_top_level_overlap_deduplicates_exact_span() {
+    let fx = Fx::new("dedup-macro");
+    std::fs::write(
+        fx.dir.join("src/mac.rs"),
+        "pub fn check(a: Option<u32>) {\n    assert!(a.unwrap() > 0);\n}\n",
+    )
+    .unwrap();
+    let out = fx.run(&["unwrap", "--lang", "rust", "src/mac.rs"]);
+    assert!(
+        out.starts_with("1 match in 1 file for structural `unwrap` (rust)\n"),
+        "{out}"
+    );
+    assert_eq!(hits(&out), vec!["2\t    assert!(a.unwrap() > 0);"], "{out}");
+}

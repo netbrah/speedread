@@ -9,14 +9,13 @@
 //! every directory). Dataless iCloud placeholders and firmlinks are skipped.
 //! Other platforms fall back to `ignore::WalkParallel`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "macos")]
 use ignore::Match;
-#[cfg(target_os = "macos")]
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::overrides::{Override, OverrideBuilder};
 
@@ -446,6 +445,86 @@ fn use_portable() -> bool {
     *PORTABLE.get_or_init(|| std::env::var("SPEEDREAD_WALKER").is_ok_and(|v| v == "portable"))
 }
 
+const MAX_GITFILE_BYTES: u64 = 4096;
+
+struct GitInfo {
+    exclude_dir: PathBuf,
+    is_linked_worktree: bool,
+}
+
+fn read_small_line(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_GITFILE_BYTES).read_to_end(&mut buf).ok()?;
+    let text = std::str::from_utf8(&buf).ok()?;
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_string)
+}
+
+fn is_git_common_dir(dir: &Path) -> bool {
+    dir.join("HEAD").is_file()
+        || dir.join("objects").is_dir()
+        || dir.join("info").is_dir()
+        || dir.join("config").is_file()
+        || std::fs::canonicalize(dir)
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n == ".git"))
+            .unwrap_or(false)
+}
+
+fn inspect_git_file(dir: &Path) -> Option<GitInfo> {
+    let line = read_small_line(&dir.join(".git"))?;
+    let raw = line.strip_prefix("gitdir:")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let gitdir = dir.join(raw);
+    let commondir_file = gitdir.join("commondir");
+    if commondir_file.is_file()
+        && let Some(common_raw) = read_small_line(&commondir_file)
+    {
+        let common_dir = gitdir.join(common_raw);
+        if common_dir.is_dir() {
+            let is_linked_worktree = is_git_common_dir(&common_dir);
+            return Some(GitInfo {
+                exclude_dir: common_dir,
+                is_linked_worktree,
+            });
+        }
+    }
+    Some(GitInfo {
+        exclude_dir: gitdir,
+        is_linked_worktree: false,
+    })
+}
+
+fn inspect_git_dir(dir: &Path) -> Option<GitInfo> {
+    let dot_git = dir.join(".git");
+    let md = std::fs::metadata(&dot_git).ok()?;
+    if md.is_dir() {
+        Some(GitInfo {
+            exclude_dir: dot_git,
+            is_linked_worktree: false,
+        })
+    } else if md.is_file() {
+        inspect_git_file(dir)
+    } else {
+        None
+    }
+}
+
+fn load_exclude_matcher(root: &Path, exclude_file: &Path) -> Option<Gitignore> {
+    if !exclude_file.is_file() {
+        return None;
+    }
+    let mut b = GitignoreBuilder::new(root);
+    let _ = b.add(exclude_file);
+    b.build().ok().filter(|g| !g.is_empty())
+}
+
 #[cfg(target_os = "macos")]
 struct IgnoreNode {
     parent: Option<Arc<IgnoreNode>>,
@@ -469,7 +548,6 @@ fn is_ignored(stack: &Option<Arc<IgnoreNode>>, path: &Path, is_dir: bool) -> boo
     false
 }
 
-#[cfg(target_os = "macos")]
 fn load_matcher(dir: &Path, files: &[&str]) -> Option<Gitignore> {
     let mut b = GitignoreBuilder::new(dir);
     let mut any = false;
@@ -504,10 +582,10 @@ fn global_node() -> Option<Arc<IgnoreNode>> {
 /// repository (a dotfiles repo in `~`, a monorepo around a nested checkout)
 /// never apply inside it, exactly as in git.
 #[cfg(target_os = "macos")]
-fn initial_stack(root: &Path, global: Option<Arc<IgnoreNode>>) -> Option<Arc<IgnoreNode>> {
+fn initial_stack(root: &Path, global: Option<Arc<IgnoreNode>>) -> (Option<Arc<IgnoreNode>>, bool) {
     let mut node = global;
     if root.join(".git").exists() {
-        return node;
+        return (node, false);
     }
     let mut ancestors: Vec<&Path> = Vec::new();
     let mut cur = root.parent();
@@ -518,12 +596,12 @@ fn initial_stack(root: &Path, global: Option<Arc<IgnoreNode>>) -> Option<Arc<Ign
         }
         cur = p.parent();
     }
-    // Only use ancestors if we actually found an enclosing repository.
-    if ancestors.last().is_some_and(|p| p.join(".git").exists()) {
+    let in_git = ancestors.last().is_some_and(|p| p.join(".git").exists());
+    if in_git {
         for dir in ancestors.into_iter().rev() {
             let mut matchers = Vec::new();
-            if dir.join(".git").exists()
-                && let Some(m) = load_matcher(dir, &[".git/info/exclude"])
+            if let Some(info) = inspect_git_dir(dir)
+                && let Some(m) = load_exclude_matcher(dir, &info.exclude_dir.join("info/exclude"))
             {
                 matchers.push(m);
             }
@@ -541,7 +619,7 @@ fn initial_stack(root: &Path, global: Option<Arc<IgnoreNode>>) -> Option<Arc<Ign
             }
         }
     }
-    node
+    (node, in_git)
 }
 
 #[cfg(target_os = "macos")]
@@ -748,10 +826,10 @@ mod fast {
             include_dirs: opts.include_dirs,
             include_symlinks: opts.include_symlinks,
         };
-        let stack = initial_stack(root, ctx.global.clone());
+        let (stack, in_git) = initial_stack(root, ctx.global.clone());
         let ctx = &ctx;
         rayon::in_place_scope(|s| {
-            s.spawn(move |s| process(s, ctx, root.to_path_buf(), 1, stack));
+            s.spawn(move |s| process(s, ctx, root.to_path_buf(), 1, stack, in_git, None));
         });
     }
 
@@ -761,6 +839,8 @@ mod fast {
         dir: PathBuf,
         depth: usize,
         parent: Option<Arc<IgnoreNode>>,
+        in_git: bool,
+        dir_entry: Option<Entry>,
     ) where
         F: Fn(Vec<Entry>) -> bool + Sync,
     {
@@ -768,18 +848,43 @@ mod fast {
             return;
         }
         let Ok(mut entries) = list_dir(&dir) else {
+            if let Some(de) = dir_entry
+                && !(ctx.f)(vec![de])
+            {
+                ctx.stop.store(true, Ordering::Relaxed);
+            }
             return;
         };
-        let mut batch: Vec<Entry> = Vec::with_capacity(entries.len());
+        let mut batch: Vec<Entry> =
+            Vec::with_capacity(entries.len() + usize::from(dir_entry.is_some()));
         // Deterministic order within a directory (APFS returns hash order).
         entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        let git_entry = entries.iter().find(|e| e.name == b".git");
+        let git_info = git_entry.and_then(|e| match e.objtype {
+            VDIR => Some(GitInfo {
+                exclude_dir: dir.join(".git"),
+                is_linked_worktree: false,
+            }),
+            VREG => inspect_git_file(&dir),
+            _ => inspect_git_dir(&dir),
+        });
+        if depth > 1 && in_git && git_info.as_ref().is_some_and(|g| g.is_linked_worktree) {
+            return;
+        }
+        if let Some(de) = dir_entry {
+            batch.push(de);
+        }
         let has = |n: &[u8]| entries.iter().any(|e| e.name == n);
-        let (git, gi, ig) = (has(b".git"), has(b".gitignore"), has(b".ignore"));
+        let git = git_info.is_some();
+        let (gi, ig) = (has(b".gitignore"), has(b".ignore"));
+        let child_in_git = in_git || git;
         // A nested repository starts a fresh stack (global excludes only).
         let parent = if git { ctx.global.clone() } else { parent };
         let stack = if git || gi || ig {
             let mut matchers = Vec::new();
-            if git && let Some(m) = load_matcher(&dir, &[".git/info/exclude"]) {
+            if let Some(info) = &git_info
+                && let Some(m) = load_exclude_matcher(&dir, &info.exclude_dir.join("info/exclude"))
+            {
                 matchers.push(m);
             }
             if gi && let Some(m) = load_matcher(&dir, &[".gitignore"]) {
@@ -837,9 +942,12 @@ mod fast {
                 if ctx.max_depth.is_none_or(|m| depth < m) {
                     let st = stack.clone();
                     let p = entry.path.clone();
-                    s.spawn(move |s| process(s, ctx, p, depth + 1, st));
-                }
-                if ctx.include_dirs {
+                    let emit = ctx.include_dirs.then_some(entry);
+                    s.spawn(move |s| process(s, ctx, p, depth + 1, st, child_in_git, emit));
+                } else if ctx.include_dirs
+                    && !(child_in_git
+                        && inspect_git_file(&entry.path).is_some_and(|g| g.is_linked_worktree))
+                {
                     batch.push(entry);
                 }
             } else {
@@ -859,25 +967,194 @@ mod portable {
 
     use super::*;
 
+    fn enclosing_git_root(root: &Path) -> Option<PathBuf> {
+        let mut cur = Some(root);
+        while let Some(p) = cur {
+            if p.join(".git").exists() {
+                return Some(p.to_path_buf());
+            }
+            cur = p.parent();
+        }
+        None
+    }
+
+    fn has_git_ancestor_within(path: &Path, stop_at: &Path) -> bool {
+        let mut cur = path.parent();
+        while let Some(p) = cur {
+            if p.join(".git").exists() {
+                return true;
+            }
+            if p == stop_at {
+                break;
+            }
+            cur = p.parent();
+        }
+        false
+    }
+
+    struct RepoBoundary {
+        root: PathBuf,
+        exclude: Option<Gitignore>,
+    }
+
+    fn local_ignore_decision(
+        path: &Path,
+        is_dir: bool,
+        boundary_root: &Path,
+        cache: &parking_lot::RwLock<HashMap<PathBuf, Vec<Gitignore>>>,
+    ) -> Option<bool> {
+        let mut cur = path.parent();
+        while let Some(dir) = cur {
+            let decision = {
+                let guard = cache.read();
+                guard.get(dir).map(|matchers| {
+                    for m in matchers.iter().rev() {
+                        match m.matched(path, is_dir) {
+                            Match::None => {}
+                            Match::Whitelist(_) => return Some(true),
+                            Match::Ignore(_) => return Some(false),
+                        }
+                    }
+                    None
+                })
+            };
+            let decided = match decision {
+                Some(res) => res,
+                None => {
+                    let mut matchers = Vec::new();
+                    if let Some(m) = load_matcher(dir, &[".gitignore"]) {
+                        matchers.push(m);
+                    }
+                    if let Some(m) = load_matcher(dir, &[".ignore"]) {
+                        matchers.push(m);
+                    }
+                    let mut res = None;
+                    for m in matchers.iter().rev() {
+                        match m.matched(path, is_dir) {
+                            Match::None => {}
+                            Match::Whitelist(_) => {
+                                res = Some(true);
+                                break;
+                            }
+                            Match::Ignore(_) => {
+                                res = Some(false);
+                                break;
+                            }
+                        }
+                    }
+                    cache.write().insert(dir.to_path_buf(), matchers);
+                    res
+                }
+            };
+            if decided.is_some() {
+                return decided;
+            }
+            if dir == boundary_root {
+                break;
+            }
+            cur = dir.parent();
+        }
+        None
+    }
+
     pub(super) fn walk<F>(root: &Path, opts: &WalkOpts, overrides: Option<Override>, f: &F)
     where
         F: Fn(Entry) -> bool + Sync,
     {
         let mut b = WalkBuilder::new(root);
+        let repo_root = enclosing_git_root(root);
+        let root_in_git = repo_root.is_some();
+        let mut initial_boundaries = Vec::new();
+        let mut initial_active = false;
+        if let Some(repo) = &repo_root {
+            let exclude = inspect_git_dir(repo).and_then(|info| {
+                load_exclude_matcher(repo, &info.exclude_dir.join("info/exclude"))
+            });
+            if exclude.is_some() {
+                initial_active = true;
+            }
+            initial_boundaries.push(RepoBoundary {
+                root: repo.clone(),
+                exclude,
+            });
+        }
+        let boundaries = Arc::new(parking_lot::RwLock::new(initial_boundaries));
+        let has_active_exclude = Arc::new(AtomicBool::new(initial_active));
+        let local_ignores: Arc<parking_lot::RwLock<HashMap<PathBuf, Vec<Gitignore>>>> =
+            Arc::new(parking_lot::RwLock::new(HashMap::new()));
+        let ov_for_filter = overrides.clone();
+        let root_owned = root.to_path_buf();
+        let boundaries_f = boundaries.clone();
+        let has_active_exclude_f = has_active_exclude.clone();
+        let local_ignores_f = local_ignores.clone();
         b.hidden(false)
             .git_ignore(true)
             .git_global(true)
-            .git_exclude(true)
+            .git_exclude(false)
             .ignore(true)
             // A root that is itself a repository ignores enclosing repos' rules.
             .parents(!root.join(".git").exists())
             .require_git(false)
             .follow_links(false)
             .max_depth(opts.max_depth)
-            .filter_entry(|e| {
-                !ALWAYS_SKIP
+            .filter_entry(move |e| {
+                if ALWAYS_SKIP
                     .iter()
                     .any(|s| e.file_name() == std::ffi::OsStr::new(s))
+                {
+                    return false;
+                }
+                let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
+                if e.depth() > 0 && has_active_exclude_f.load(Ordering::Acquire) {
+                    let whitelisted = ov_for_filter
+                        .as_ref()
+                        .is_some_and(|ov| ov.matched(e.path(), is_dir).is_whitelist());
+                    if !whitelisted {
+                        let excluded_in = {
+                            let list = boundaries_f.read();
+                            list.iter()
+                                .filter(|b| e.path() != b.root && e.path().starts_with(&b.root))
+                                .max_by_key(|b| b.root.as_os_str().len())
+                                .and_then(|b| {
+                                    b.exclude
+                                        .as_ref()
+                                        .filter(|gi| gi.matched(e.path(), is_dir).is_ignore())
+                                        .map(|_| b.root.clone())
+                                })
+                        };
+                        if let Some(boundary_root) = excluded_in
+                            && local_ignore_decision(
+                                e.path(),
+                                is_dir,
+                                &boundary_root,
+                                &local_ignores_f,
+                            ) != Some(true)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                if e.depth() > 0
+                    && is_dir
+                    && let Some(info) = inspect_git_dir(e.path())
+                {
+                    if info.is_linked_worktree
+                        && (root_in_git || has_git_ancestor_within(e.path(), &root_owned))
+                    {
+                        return false;
+                    }
+                    let exclude =
+                        load_exclude_matcher(e.path(), &info.exclude_dir.join("info/exclude"));
+                    let active = exclude.is_some();
+                    boundaries_f.write().push(RepoBoundary {
+                        root: e.path().to_path_buf(),
+                        exclude,
+                    });
+                    if active {
+                        has_active_exclude_f.store(true, Ordering::Release);
+                    }
+                }
+                true
             });
         if let Some(ov) = overrides {
             b.overrides(ov);
@@ -1115,5 +1392,406 @@ mod tests {
         assert_eq!(limits.stopped(), None);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn collect_walk(target: &Path, portable_only: bool) -> Vec<String> {
+        let mut out: Vec<Entry> = Vec::new();
+        let collected = parking_lot::Mutex::new(&mut out);
+        let opts = WalkOpts::default();
+        if portable_only {
+            portable::walk(target, &opts, None, &|e| {
+                collected.lock().push(e);
+                true
+            });
+        } else {
+            #[cfg(target_os = "macos")]
+            fast::walk(target, &opts, None, &|batch| {
+                collected.lock().extend(batch);
+                true
+            });
+            #[cfg(not(target_os = "macos"))]
+            portable::walk(target, &opts, None, &|e| {
+                collected.lock().push(e);
+                true
+            });
+        }
+        sort_by_path(&mut out);
+        out.into_iter()
+            .map(|e| {
+                e.path
+                    .strip_prefix(target)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    fn temp_walk_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("speedread-walk-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn linked_worktree_honors_commondir_exclude_and_gitignore_negation() {
+        let root = temp_walk_dir("wt-exclude");
+        fs::create_dir_all(root.join("main/.git/info")).unwrap();
+        fs::write(
+            root.join("main/.git/info/exclude"),
+            "*.excluded\n/root-only.tmp\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("main/.git/worktrees/wt1")).unwrap();
+        fs::write(root.join("main/.git/worktrees/wt1/commondir"), "../..\n").unwrap();
+        fs::create_dir_all(root.join("wt1/sub")).unwrap();
+        fs::write(
+            root.join("wt1/.git"),
+            "gitdir: ../main/.git/worktrees/wt1\n",
+        )
+        .unwrap();
+        fs::write(root.join("wt1/.gitignore"), "!keep.excluded\n").unwrap();
+        fs::write(root.join("wt1/app.rs"), "pub fn wt1_file() {}\n").unwrap();
+        fs::write(root.join("wt1/drop.excluded"), "excluded\n").unwrap();
+        fs::write(root.join("wt1/keep.excluded"), "kept\n").unwrap();
+        fs::write(root.join("wt1/root-only.tmp"), "excluded\n").unwrap();
+        fs::write(root.join("wt1/sub/root-only.tmp"), "kept\n").unwrap();
+        fs::write(root.join("wt1/sub/nested.excluded"), "excluded\n").unwrap();
+
+        for portable_only in [false, true] {
+            let mode = if portable_only { "portable" } else { "native" };
+            let wt1 = collect_walk(&root.join("wt1"), portable_only);
+            assert!(wt1.iter().any(|p| p == "app.rs"), "{mode}: {wt1:?}");
+            assert!(wt1.iter().any(|p| p == "keep.excluded"), "{mode}: {wt1:?}");
+            assert!(
+                wt1.iter().any(|p| p == "sub/root-only.tmp"),
+                "{mode}: {wt1:?}"
+            );
+            assert!(!wt1.iter().any(|p| p == "drop.excluded"), "{mode}: {wt1:?}");
+            assert!(!wt1.iter().any(|p| p == "root-only.tmp"), "{mode}: {wt1:?}");
+            assert!(
+                !wt1.iter().any(|p| p == "sub/nested.excluded"),
+                "{mode}: {wt1:?}"
+            );
+
+            let wt1_sub = collect_walk(&root.join("wt1/sub"), portable_only);
+            assert!(
+                wt1_sub.iter().any(|p| p == "root-only.tmp"),
+                "{mode}: {wt1_sub:?}"
+            );
+            assert!(
+                !wt1_sub.iter().any(|p| p == "nested.excluded"),
+                "{mode}: {wt1_sub:?}"
+            );
+        }
+
+        assert!(
+            inspect_git_dir(&root.join("wt1"))
+                .unwrap()
+                .is_linked_worktree
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn nested_linked_worktrees_skipped_at_depth_gt_0_and_walked_at_depth_0() {
+        let root = temp_walk_dir("wt-nested");
+        fs::create_dir_all(root.join("main/.git/info")).unwrap();
+        fs::write(root.join("main/.git/info/exclude"), "*.excluded\n").unwrap();
+        fs::write(root.join("main/src.rs"), "pub fn main_file() {}\n").unwrap();
+
+        fs::create_dir_all(root.join("main/.git/worktrees/nested-x")).unwrap();
+        fs::write(
+            root.join("main/.git/worktrees/nested-x/commondir"),
+            "../..\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("main/.claude/worktrees/x")).unwrap();
+        fs::write(
+            root.join("main/.claude/worktrees/x/.git"),
+            format!(
+                "gitdir: {}\n",
+                root.join("main/.git/worktrees/nested-x").display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("main/.claude/worktrees/x/dup.rs"),
+            "fn dup() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("main/.claude/worktrees/x/hidden.excluded"),
+            "excluded\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(root.join("main/.git/modules/sub/worktrees/s1")).unwrap();
+        fs::write(
+            root.join("main/.git/modules/sub/HEAD"),
+            "ref: refs/heads/main\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("main/.git/modules/sub/worktrees/s1/commondir"),
+            "../..\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("main/.claude/worktrees/sub-wt")).unwrap();
+        fs::write(
+            root.join("main/.claude/worktrees/sub-wt/.git"),
+            "gitdir: ../../../.git/modules/sub/worktrees/s1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("main/.claude/worktrees/sub-wt/dup2.rs"),
+            "fn dup2() {}\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(root.join("bare-repo/worktrees/bw")).unwrap();
+        fs::write(root.join("bare-repo/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(root.join("bare-repo/worktrees/bw/commondir"), "../..\n").unwrap();
+        fs::create_dir_all(root.join("main/.claude/worktrees/bare-wt")).unwrap();
+        fs::write(
+            root.join("main/.claude/worktrees/bare-wt/.git"),
+            format!(
+                "gitdir: {}\n",
+                root.join("bare-repo/worktrees/bw").display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("main/.claude/worktrees/bare-wt/bare.rs"),
+            "fn bare() {}\n",
+        )
+        .unwrap();
+
+        for portable_only in [false, true] {
+            let mode = if portable_only { "portable" } else { "native" };
+            let main_files = collect_walk(&root.join("main"), portable_only);
+            assert!(
+                main_files.iter().any(|p| p == "src.rs"),
+                "{mode}: {main_files:?}"
+            );
+            assert!(
+                !main_files.iter().any(|p| p.contains(".claude/worktrees/x")),
+                "{mode}: {main_files:?}"
+            );
+            assert!(
+                !main_files
+                    .iter()
+                    .any(|p| p.contains(".claude/worktrees/sub-wt")),
+                "{mode}: {main_files:?}"
+            );
+            assert!(
+                !main_files
+                    .iter()
+                    .any(|p| p.contains(".claude/worktrees/bare-wt")),
+                "{mode}: {main_files:?}"
+            );
+
+            let direct = collect_walk(&root.join("main/.claude/worktrees/x"), portable_only);
+            assert_eq!(direct, vec!["dup.rs"], "{mode}: {direct:?}");
+        }
+
+        assert!(
+            inspect_git_dir(&root.join("main/.claude/worktrees/bare-wt"))
+                .unwrap()
+                .is_linked_worktree
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn submodules_are_not_skipped_and_honor_own_exclude_and_negation() {
+        let root = temp_walk_dir("wt-submodules");
+        fs::create_dir_all(root.join("main/.git/modules/vendor-lib/info")).unwrap();
+        fs::write(
+            root.join("main/.git/modules/vendor-lib/info/exclude"),
+            "*.subexcl\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("main/vendor/lib")).unwrap();
+        fs::write(
+            root.join("main/vendor/lib/.git"),
+            "gitdir: ../../.git/modules/vendor-lib\n",
+        )
+        .unwrap();
+        fs::write(root.join("main/vendor/lib/.gitignore"), "!keep.subexcl\n").unwrap();
+        fs::write(root.join("main/vendor/lib/mod.rs"), "pub fn sub() {}\n").unwrap();
+        fs::write(root.join("main/vendor/lib/skip.subexcl"), "excluded\n").unwrap();
+        fs::write(root.join("main/vendor/lib/keep.subexcl"), "kept\n").unwrap();
+
+        fs::create_dir_all(root.join("main/.git/modules/worktrees/child")).unwrap();
+        fs::create_dir_all(root.join("main/worktrees/child")).unwrap();
+        fs::write(
+            root.join("main/worktrees/child/.git"),
+            "gitdir: ../../.git/modules/worktrees/child\n",
+        )
+        .unwrap();
+        fs::write(root.join("main/worktrees/child/ok.rs"), "pub fn ok() {}\n").unwrap();
+
+        assert!(
+            !inspect_git_dir(&root.join("main/vendor/lib"))
+                .unwrap()
+                .is_linked_worktree
+        );
+        assert!(
+            !inspect_git_dir(&root.join("main/worktrees/child"))
+                .unwrap()
+                .is_linked_worktree
+        );
+
+        for portable_only in [false, true] {
+            let mode = if portable_only { "portable" } else { "native" };
+            let main_files = collect_walk(&root.join("main"), portable_only);
+            assert!(
+                main_files.iter().any(|p| p == "vendor/lib/mod.rs"),
+                "{mode}: {main_files:?}"
+            );
+            assert!(
+                main_files.iter().any(|p| p == "vendor/lib/keep.subexcl"),
+                "{mode}: {main_files:?}"
+            );
+            assert!(
+                !main_files.iter().any(|p| p == "vendor/lib/skip.subexcl"),
+                "{mode}: {main_files:?}"
+            );
+            assert!(
+                main_files.iter().any(|p| p == "worktrees/child/ok.rs"),
+                "{mode}: {main_files:?}"
+            );
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn non_git_parent_walks_child_worktrees_with_exclude_and_negation() {
+        let root = temp_walk_dir("wt-parent");
+        fs::create_dir_all(root.join("main/.git/info")).unwrap();
+        fs::write(root.join("main/.git/info/exclude"), "*.excluded\n").unwrap();
+        fs::create_dir_all(root.join("main/.git/worktrees/wt2")).unwrap();
+        fs::write(root.join("main/.git/worktrees/wt2/commondir"), "../..\n").unwrap();
+        fs::create_dir_all(root.join("main/.git/worktrees/wt2-inner")).unwrap();
+        fs::write(
+            root.join("main/.git/worktrees/wt2-inner/commondir"),
+            "../..\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(root.join("parent/wt2/.claude/worktrees/inner")).unwrap();
+        fs::write(
+            root.join("parent/wt2/.git"),
+            "gitdir: ../../main/.git/worktrees/wt2\n",
+        )
+        .unwrap();
+        fs::write(root.join("parent/wt2/.gitignore"), "!keep.excluded\n").unwrap();
+        fs::write(root.join("parent/wt2/kept.rs"), "pub fn wt2_fn() {}\n").unwrap();
+        fs::write(root.join("parent/wt2/drop.excluded"), "excluded\n").unwrap();
+        fs::write(root.join("parent/wt2/keep.excluded"), "kept\n").unwrap();
+        fs::write(
+            root.join("parent/wt2/.claude/worktrees/inner/.git"),
+            format!(
+                "gitdir: {}\n",
+                root.join("main/.git/worktrees/wt2-inner").display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("parent/wt2/.claude/worktrees/inner/dup.rs"),
+            "fn dup() {}\n",
+        )
+        .unwrap();
+
+        for portable_only in [false, true] {
+            let mode = if portable_only { "portable" } else { "native" };
+            let files = collect_walk(&root.join("parent"), portable_only);
+            assert!(
+                files.iter().any(|p| p == "wt2/kept.rs"),
+                "{mode}: {files:?}"
+            );
+            assert!(
+                files.iter().any(|p| p == "wt2/keep.excluded"),
+                "{mode}: {files:?}"
+            );
+            assert!(
+                !files.iter().any(|p| p == "wt2/drop.excluded"),
+                "{mode}: {files:?}"
+            );
+            assert!(
+                !files.iter().any(|p| p.contains(".claude/worktrees/inner")),
+                "{mode}: {files:?}"
+            );
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn outer_info_exclude_does_not_leak_into_nested_repos_or_submodules() {
+        let root = temp_walk_dir("wt-boundary");
+        fs::create_dir_all(root.join("main/.git/info")).unwrap();
+        fs::write(root.join("main/.git/info/exclude"), "*.excluded\n").unwrap();
+        fs::create_dir_all(root.join("main/.git/worktrees/wt1")).unwrap();
+        fs::write(root.join("main/.git/worktrees/wt1/commondir"), "../..\n").unwrap();
+        fs::create_dir_all(root.join("main/.git/modules/sub")).unwrap();
+
+        fs::create_dir_all(root.join("wt1/inner/.git")).unwrap();
+        fs::write(
+            root.join("wt1/.git"),
+            "gitdir: ../main/.git/worktrees/wt1\n",
+        )
+        .unwrap();
+        fs::write(root.join("wt1/drop.excluded"), "excluded\n").unwrap();
+        fs::write(root.join("wt1/inner/keep.excluded"), "nested repo\n").unwrap();
+
+        fs::create_dir_all(root.join("wt1/vendor/sub")).unwrap();
+        fs::write(
+            root.join("wt1/vendor/sub/.git"),
+            "gitdir: ../../../main/.git/modules/sub\n",
+        )
+        .unwrap();
+        fs::write(root.join("wt1/vendor/sub/keep.excluded"), "submodule\n").unwrap();
+
+        fs::create_dir_all(root.join("parent/wt2/inner/.git")).unwrap();
+        fs::create_dir_all(root.join("main/.git/worktrees/wt2")).unwrap();
+        fs::write(root.join("main/.git/worktrees/wt2/commondir"), "../..\n").unwrap();
+        fs::write(
+            root.join("parent/wt2/.git"),
+            "gitdir: ../../main/.git/worktrees/wt2\n",
+        )
+        .unwrap();
+        fs::write(root.join("parent/wt2/drop.excluded"), "excluded\n").unwrap();
+        fs::write(root.join("parent/wt2/inner/keep.excluded"), "nested\n").unwrap();
+
+        for portable_only in [false, true] {
+            let mode = if portable_only { "portable" } else { "native" };
+            let wt1 = collect_walk(&root.join("wt1"), portable_only);
+            assert!(!wt1.iter().any(|p| p == "drop.excluded"), "{mode}: {wt1:?}");
+            assert!(
+                wt1.iter().any(|p| p == "inner/keep.excluded"),
+                "{mode}: {wt1:?}"
+            );
+            assert!(
+                wt1.iter().any(|p| p == "vendor/sub/keep.excluded"),
+                "{mode}: {wt1:?}"
+            );
+
+            let parent = collect_walk(&root.join("parent"), portable_only);
+            assert!(
+                !parent.iter().any(|p| p == "wt2/drop.excluded"),
+                "{mode}: {parent:?}"
+            );
+            assert!(
+                parent.iter().any(|p| p == "wt2/inner/keep.excluded"),
+                "{mode}: {parent:?}"
+            );
+        }
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }
