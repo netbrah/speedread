@@ -393,3 +393,223 @@ fn fields_types_and_getters_are_not_value_uses() {
         "{limit}"
     );
 }
+
+#[test]
+fn rust_inline_cfg_test_sorts_below_prod_callers_and_respects_target_is_test() {
+    let fx = Fx::new("inline-cfg-test");
+    std::fs::write(
+        fx.dir.join("src/core.rs"),
+        "\
+pub fn compute_val(x: u32) -> u32 {
+    x + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_val;
+
+    fn test_helper(x: u32) -> u32 {
+        compute_val(x)
+    }
+
+    #[test]
+    fn t_one() {
+        let _ = compute_val(1);
+        let _ = test_helper(1);
+    }
+
+    #[test]
+    fn t_two() {
+        let _ = compute_val(2);
+        let _ = test_helper(2);
+    }
+
+    #[test]
+    fn t_three() {
+        let _ = compute_val(3);
+    }
+}
+",
+    )
+    .unwrap();
+    std::fs::write(
+        fx.dir.join("src/service.rs"),
+        "\
+use crate::core::compute_val;
+
+pub fn handle_req() -> u32 {
+    compute_val(9)
+}
+",
+    )
+    .unwrap();
+
+    let out = fx.trace(&["src/core.rs#compute_val"]);
+    let p_service = out
+        .find("src/service.rs")
+        .expect("service.rs caller missing");
+    let p_inline_test = out.find("fn t_one()").expect("inline test missing");
+    assert!(
+        p_service < p_inline_test,
+        "cross-file prod caller must outrank inline #[cfg(test)] mod tests:\n{out}"
+    );
+
+    let tight = fx.trace(&["src/core.rs#compute_val", "--budget", "90"]);
+    assert!(
+        tight.contains("in tests"),
+        "omitted inline #[cfg(test)] callers must count as tests:\n{tight}"
+    );
+
+    let helper_callers = fx.trace(&["src/core.rs#test_helper"]);
+    assert!(helper_callers.contains("fn t_one()"), "{helper_callers}");
+    assert!(helper_callers.contains("fn t_two()"), "{helper_callers}");
+
+    std::fs::create_dir_all(fx.dir.join("tests")).unwrap();
+    std::fs::write(
+        fx.dir.join("tests/harness.rs"),
+        "\
+pub fn harness_step() {}
+
+#[test]
+fn local_test_caller() {
+    harness_step();
+}
+",
+    )
+    .unwrap();
+    std::fs::write(
+        fx.dir.join("src/runner.rs"),
+        "pub fn prod_runner() {\n    harness_step();\n}\n",
+    )
+    .unwrap();
+    let harness_out = fx.trace(&["tests/harness.rs#harness_step"]);
+    let p_local = harness_out
+        .find("tests/harness.rs")
+        .expect("local test caller missing");
+    let p_prod = harness_out
+        .find("src/runner.rs")
+        .expect("prod caller missing");
+    assert!(
+        p_local < p_prod,
+        "tracing inside a test target must not demote test callers below farther prod callers:\n{harness_out}"
+    );
+}
+
+#[test]
+fn js_ts_reexport_and_require_classified_as_imports() {
+    let fx = Fx::new("js-ts-imports");
+    std::fs::write(
+        fx.dir.join("src/source.ts"),
+        "\
+export function alphaOp(x: number): number {
+  return x + 1;
+}
+export function resolvePath(): string {
+  return \"./source\";
+}
+",
+    )
+    .unwrap();
+    std::fs::write(
+        fx.dir.join("src/reexport.ts"),
+        "export { alphaOp } from \"./source\";\nexport { alphaOp as renamedOp } from \"./source\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fx.dir.join("src/cjs.js"),
+        "\
+const { alphaOp } = require(\"./source\");
+const refFn = require(\"./source\").alphaOp;
+const dynMod = require(resolvePath());
+export function runCjs(router) {
+  const a = alphaOp(1);
+  const b = require(\"./source\").alphaOp(2);
+  router.use(require(\"./source\").alphaOp);
+  return a + b + dynMod;
+}
+",
+    )
+    .unwrap();
+    std::fs::write(
+        fx.dir.join("src/ts_req.ts"),
+        "import alphaOp = require(\"./source\");\nexport function runTsReq() {\n  return alphaOp(3);\n}\n",
+    )
+    .unwrap();
+
+    let callers = fx.trace(&["src/source.ts#alphaOp"]);
+    assert!(
+        !callers.contains("src/reexport.ts"),
+        "re-exports must not appear as callers:\n{callers}"
+    );
+    assert!(
+        !callers.contains("const { alphaOp } = require"),
+        "require destructuring must not appear as caller:\n{callers}"
+    );
+    assert!(
+        !callers.contains("const refFn = require"),
+        "require member bind must not appear as caller:\n{callers}"
+    );
+    assert!(
+        !callers.contains("import alphaOp = require"),
+        "import_require_clause must not appear as caller:\n{callers}"
+    );
+    assert_eq!(
+        site(&callers, 5),
+        Some("5\tconst a = alphaOp(1);"),
+        "{callers}"
+    );
+    assert_eq!(
+        site(&callers, 6),
+        Some("6\tconst b = require(\"./source\").alphaOp(2);"),
+        "{callers}"
+    );
+    assert!(callers.contains("runTsReq"), "{callers}");
+
+    let resolve_callers = fx.trace(&["src/source.ts#resolvePath"]);
+    assert_eq!(
+        site(&resolve_callers, 3),
+        Some("3\tconst dynMod = require(resolvePath());"),
+        "call inside require(...) arguments must not be swallowed as import:\n{resolve_callers}"
+    );
+
+    let refs = fx.trace(&["src/source.ts#alphaOp", "-d", "refs"]);
+    assert!(
+        refs.contains("(imports)") && refs.contains("src/reexport.ts"),
+        "re-export must be grouped under (imports):\n{refs}"
+    );
+    assert!(
+        refs.contains("5 imports, 1 other"),
+        "expected 5 imports and 1 non-import callback ref (router.use):\n{refs}"
+    );
+}
+
+#[test]
+fn impls_single_pass_finds_outlined_and_synthesized_subtypes() {
+    let fx = Fx::new("impls-single-pass");
+    std::fs::write(
+        fx.dir.join("src/base.py"),
+        "class BaseCodec:\n    def encode(self, x):\n        return x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fx.dir.join("src/sub.py"),
+        "\
+from base import BaseCodec
+
+class JsonCodec(BaseCodec):
+    def encode(self, x):
+        return str(x)
+
+def make_local():
+    class LocalCodec(BaseCodec):
+        def encode(self, x):
+            return x
+    return LocalCodec()
+",
+    )
+    .unwrap();
+
+    let out = fx.trace(&["src/base.py#BaseCodec", "-d", "impls"]);
+    assert!(out.contains("JsonCodec"), "{out}");
+    assert!(out.contains("LocalCodec"), "{out}");
+}

@@ -707,7 +707,15 @@ pub(crate) fn files_with(
     files
 }
 
+pub(crate) const MAX_PATHS: usize = 100;
+
 pub(crate) fn resolve_roots(e: &Engine, paths: &[String]) -> Result<Vec<PathBuf>, String> {
+    if paths.len() > MAX_PATHS {
+        return Err(format!(
+            "Too many paths ({}; max {MAX_PATHS}). Pass a parent directory or use globs to narrow the search.\n",
+            paths.len()
+        ));
+    }
     if paths.is_empty() {
         // The base exactly: never widened to its repository, never `/`.
         return e
@@ -745,6 +753,438 @@ pub(crate) fn resolve_roots(e: &Engine, paths: &[String]) -> Result<Vec<PathBuf>
 
 const RANK_PARSE_LIMIT: usize = 256;
 
+fn eq_ci(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    let (sb, pb) = (s.as_bytes(), prefix.as_bytes());
+    sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb)
+}
+
+fn ends_with_ci(s: &str, suffix: &str) -> bool {
+    let (sb, pb) = (s.as_bytes(), suffix.as_bytes());
+    sb.len() >= pb.len() && sb[sb.len() - pb.len()..].eq_ignore_ascii_case(pb)
+}
+
+fn contains_ci(s: &str, needle: &str) -> bool {
+    let (sb, nb) = (s.as_bytes(), needle.as_bytes());
+    if nb.is_empty() {
+        return true;
+    }
+    if sb.len() < nb.len() {
+        return false;
+    }
+    sb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+fn has_sep_test_token(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(b, b'.' | b'_' | b'-') {
+            let rest = &bytes[i + 1..];
+            for tok in [
+                b"test.".as_slice(),
+                b"tests.".as_slice(),
+                b"unittest.".as_slice(),
+                b"unittests.".as_slice(),
+                b"spec.".as_slice(),
+                b"specs.".as_slice(),
+            ] {
+                if rest.len() >= tok.len() && rest[..tok.len()].eq_ignore_ascii_case(tok) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn split_dir_and_name(p: &str) -> (&str, &str) {
+    match p.rfind(['/', '\\']) {
+        Some(pos) => (&p[..pos], &p[pos + 1..]),
+        None => ("", p),
+    }
+}
+
+fn is_test_dir_seg(seg: &str) -> bool {
+    eq_ci(seg, "test")
+        || eq_ci(seg, "tests")
+        || eq_ci(seg, "__tests__")
+        || eq_ci(seg, "spec")
+        || eq_ci(seg, "specs")
+        || eq_ci(seg, "testing")
+        || eq_ci(seg, "testdata")
+        || eq_ci(seg, "mocks")
+        || eq_ci(seg, "__mocks__")
+        || eq_ci(seg, "stubs")
+        || seg.ends_with("Tests")
+        || ends_with_ci(seg, "_tests")
+        || ends_with_ci(seg, "-tests")
+}
+
+fn is_non_prod_dir_seg(seg: &str) -> bool {
+    eq_ci(seg, "examples")
+        || eq_ci(seg, "samples")
+        || eq_ci(seg, "fixtures")
+        || eq_ci(seg, "benchmarks")
+        || eq_ci(seg, "benches")
+        || eq_ci(seg, "demos")
+        || eq_ci(seg, "integration")
+}
+
+fn is_vendor_dir_seg(seg: &str) -> bool {
+    eq_ci(seg, "vendor")
+        || eq_ci(seg, "vendored")
+        || eq_ci(seg, "third_party")
+        || eq_ci(seg, "__generated__")
+        || eq_ci(seg, "_generated")
+        || eq_ci(seg, "generated")
+        || eq_ci(seg, "dist")
+        || eq_ci(seg, "build")
+        || eq_ci(seg, "target")
+}
+
+pub(crate) fn is_test_path(p: &str) -> bool {
+    let (dir, name) = split_dir_and_name(p);
+    if dir
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .any(is_test_dir_seg)
+    {
+        return true;
+    }
+    if name.is_empty() {
+        return false;
+    }
+    if starts_with_ci(name, "test_")
+        || has_sep_test_token(name)
+        || ends_with_ci(name, "tests.swift")
+        || ends_with_ci(name, "test.java")
+        || ends_with_ci(name, "test.kt")
+    {
+        return true;
+    }
+    if let Some((stem_part, _ext)) = name.rsplit_once('.') {
+        for part in stem_part.split('.') {
+            if part.ends_with("Test")
+                || part.ends_with("Tests")
+                || part.ends_with("Spec")
+                || part.ends_with("Specs")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn is_non_prod_dir(p: &str) -> bool {
+    let (dir, _) = split_dir_and_name(p);
+    dir.split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .any(is_non_prod_dir_seg)
+}
+
+pub(crate) fn is_vendor_or_generated_path(p: &str) -> bool {
+    let (dir, name) = split_dir_and_name(p);
+    if dir
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .any(is_vendor_dir_seg)
+    {
+        return true;
+    }
+    if name.is_empty() {
+        return false;
+    }
+    eq_ci(name, "cargo.lock")
+        || eq_ci(name, "package-lock.json")
+        || eq_ci(name, "yarn.lock")
+        || eq_ci(name, "pnpm-lock.yaml")
+        || eq_ci(name, "go.sum")
+        || eq_ci(name, "poetry.lock")
+        || eq_ci(name, "uv.lock")
+        || eq_ci(name, "gemfile.lock")
+        || eq_ci(name, "composer.lock")
+        || eq_ci(name, "pipfile.lock")
+        || eq_ci(name, "flake.lock")
+        || eq_ci(name, "bun.lock")
+        || ends_with_ci(name, ".min.js")
+        || ends_with_ci(name, ".min.css")
+        || ends_with_ci(name, ".min.mjs")
+        || ends_with_ci(name, ".min.cjs")
+        || contains_ci(name, ".generated.")
+        || contains_ci(name, ".gen.")
+        || ends_with_ci(name, ".pb.go")
+        || ends_with_ci(name, ".g.dart")
+        || ends_with_ci(name, ".d.ts")
+        || ends_with_ci(name, ".d.mts")
+        || ends_with_ci(name, ".d.cts")
+}
+
+fn visit_words(raw: &str, mut f: impl FnMut(&str) -> bool) -> bool {
+    let bytes = raw.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= bytes.len() {
+        let split = if i == bytes.len() {
+            true
+        } else {
+            let b = bytes[i];
+            !b.is_ascii_alphanumeric()
+                || (i > start
+                    && b.is_ascii_uppercase()
+                    && (bytes[i - 1].is_ascii_lowercase()
+                        || (bytes[i - 1].is_ascii_uppercase()
+                            && bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase))))
+        };
+        if split {
+            if i > start && f(&raw[start..i]) {
+                return true;
+            }
+            start = if i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i
+            } else {
+                i + 1
+            };
+        }
+        i += 1;
+    }
+    false
+}
+
+fn strip_regex_escapes(pattern: &str) -> String {
+    let mut cleaned = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                if next.is_ascii_alphabetic() {
+                    cleaned.push(' ');
+                } else {
+                    cleaned.push(next);
+                }
+            }
+        } else {
+            cleaned.push(c);
+        }
+    }
+    cleaned
+}
+
+fn pattern_has_word(pattern: &str, targets: &[&str]) -> bool {
+    let cleaned = strip_regex_escapes(pattern);
+    visit_words(&cleaned, |w| targets.iter().any(|t| eq_ci(w, t)))
+}
+
+fn matches_target_path(p: &str, path_fn: fn(&str) -> bool, dir_fn: fn(&str) -> bool) -> bool {
+    if path_fn(p) {
+        return true;
+    }
+    let trimmed = p.trim_end_matches(['/', '\\']);
+    let last = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    !last.is_empty() && dir_fn(last)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PathPolicy {
+    waive_test: bool,
+    waive_non_prod: bool,
+    waive_vendor: bool,
+}
+
+impl PathPolicy {
+    fn from_request(req: &SearchRequest) -> PathPolicy {
+        const TEST_WORDS: &[&str] = &[
+            "test",
+            "tests",
+            "testing",
+            "unittest",
+            "unittests",
+            "spec",
+            "specs",
+            "bench",
+            "benches",
+            "benchmark",
+            "benchmarks",
+            "mock",
+            "mocks",
+            "example",
+            "examples",
+        ];
+        const NON_PROD_WORDS: &[&str] = &[
+            "bench",
+            "benches",
+            "benchmark",
+            "benchmarks",
+            "example",
+            "examples",
+            "sample",
+            "samples",
+            "fixture",
+            "fixtures",
+            "demo",
+            "demos",
+            "integration",
+        ];
+        let query_test = pattern_has_word(&req.pattern, TEST_WORDS);
+        let query_non_prod = pattern_has_word(&req.pattern, NON_PROD_WORDS);
+        let pos_globs = || req.globs.iter().filter(|g| !g.starts_with('!'));
+        let waive_test = query_test
+            || req
+                .paths
+                .iter()
+                .any(|p| matches_target_path(p, is_test_path, is_test_dir_seg))
+            || pos_globs().any(|g| matches_target_path(g, is_test_path, is_test_dir_seg));
+        let waive_non_prod = query_non_prod
+            || req
+                .paths
+                .iter()
+                .any(|p| matches_target_path(p, is_non_prod_dir, is_non_prod_dir_seg))
+            || pos_globs().any(|g| matches_target_path(g, is_non_prod_dir, is_non_prod_dir_seg));
+        let waive_vendor = req
+            .paths
+            .iter()
+            .any(|p| matches_target_path(p, is_vendor_or_generated_path, is_vendor_dir_seg))
+            || pos_globs()
+                .any(|g| matches_target_path(g, is_vendor_or_generated_path, is_vendor_dir_seg));
+        PathPolicy {
+            waive_test,
+            waive_non_prod,
+            waive_vendor,
+        }
+    }
+}
+
+fn extract_query_words(pattern: &str) -> Vec<String> {
+    let cleaned = strip_regex_escapes(pattern);
+    let mut words = Vec::new();
+    visit_words(&cleaned, |w| {
+        if w.len() >= 3 {
+            let lower = w.to_ascii_lowercase();
+            if !words.contains(&lower) {
+                words.push(lower);
+            }
+        }
+        words.len() >= 8
+    });
+    words
+}
+
+fn segment_matches_word(seg: &str, word: &str) -> bool {
+    visit_words(seg, |w| eq_ci(w, word))
+}
+
+fn path_segment_score(rel: &str, words: &[String]) -> (u8, u8) {
+    if words.is_empty() {
+        return (0, 0);
+    }
+    let name = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
+    let stem = name.split('.').next().unwrap_or(name);
+    let mut file_hits = 0u8;
+    let mut total_hits = 0u8;
+    for w in words {
+        if segment_matches_word(stem, w) {
+            file_hits = file_hits.saturating_add(1);
+            total_hits = total_hits.saturating_add(1);
+        } else if rel
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .any(|seg| segment_matches_word(seg, w))
+        {
+            total_hits = total_hits.saturating_add(1);
+        }
+    }
+    (file_hits, total_hits)
+}
+
+fn is_stub_or_header_path(rel: &str) -> bool {
+    let name = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
+    ends_with_ci(name, ".d.ts")
+        || ends_with_ci(name, ".d.mts")
+        || ends_with_ci(name, ".d.cts")
+        || ends_with_ci(name, ".h")
+        || ends_with_ci(name, ".hpp")
+        || ends_with_ci(name, ".hh")
+        || ends_with_ci(name, ".hxx")
+        || ends_with_ci(name, ".pyi")
+}
+
+fn trim_ascii_end(b: &[u8]) -> &[u8] {
+    let mut end = b.len();
+    while end > 0 && b[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    &b[..end]
+}
+
+fn body_def_rank(
+    rel_path: &str,
+    src: Option<&Arc<Source>>,
+    o: Option<&Arc<Outline>>,
+    sym: Option<usize>,
+) -> u8 {
+    let Some((o, i)) = o.zip(sym) else {
+        return 1;
+    };
+    let s = &o.symbols[i];
+    if s.collapse.is_some() {
+        return 0;
+    }
+    if is_stub_or_header_path(rel_path) {
+        return 2;
+    }
+    if matches!(s.kind, Kind::Function | Kind::Method | Kind::Constructor)
+        && let Some(src) = src
+        && s.end == s.def
+        && let Some((_, line)) = source_line(src, s.def)
+    {
+        let trimmed = trim_ascii_end(line);
+        if trimmed.ends_with(b";") && !trimmed.contains(&b'{') {
+            return 2;
+        }
+    }
+    1
+}
+
+fn pre_sort_bucket(rel: &str, path: &Path, policy: PathPolicy) -> u8 {
+    if !policy.waive_vendor && is_vendor_or_generated_path(rel) {
+        return 5;
+    }
+    let lang = crate::lang::detect(path, &[]);
+    if lang == Some(LangId::Markdown) {
+        return 4;
+    }
+    if !policy.waive_test && is_test_path(rel) {
+        return 3;
+    }
+    if !policy.waive_non_prod && is_non_prod_dir(rel) {
+        return 2;
+    }
+    if lang.is_some_and(|l| !l.is_structured_data()) {
+        0
+    } else {
+        1
+    }
+}
+
+fn pending_tier(rel: &str, path: &Path, policy: PathPolicy) -> HitTier {
+    if !policy.waive_vendor && is_vendor_or_generated_path(rel) {
+        return HitTier::Vendor;
+    }
+    if crate::lang::detect(path, &[]) == Some(LangId::Markdown) {
+        return HitTier::Doc;
+    }
+    if !policy.waive_test && is_test_path(rel) {
+        return HitTier::TestUsage;
+    }
+    if !policy.waive_non_prod && is_non_prod_dir(rel) {
+        return HitTier::NonProdUsage;
+    }
+    HitTier::Plain
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HitSpanTag {
     Comment,
@@ -776,13 +1216,19 @@ enum HitTier {
     ProdReExport,
     ProdImport,
     Plain,
+    NonProdDef,
+    NonProdUsage,
     TestDef,
     TestUsage,
     TestImport,
     ProdString,
     ProdComment,
     Doc,
+    NonProdLiteral,
     TestLiteral,
+    VendorDef,
+    Vendor,
+    VendorLiteral,
     Context,
 }
 
@@ -791,6 +1237,7 @@ struct HitMeta {
     sym: Option<usize>,
     span: Option<HitSpanTag>,
     is_def: bool,
+    def_rank: u8,
     tier: HitTier,
 }
 
@@ -800,6 +1247,7 @@ struct AnalyzeCtx<'a> {
     matcher: &'a RegexMatcher,
     req: &'a SearchRequest,
     context: usize,
+    policy: PathPolicy,
 }
 
 struct ParsedFile {
@@ -809,6 +1257,7 @@ struct ParsedFile {
     scopes: Option<ScopeIndex>,
     ranked: Vec<RankedHit>,
     best_tier: HitTier,
+    best_def_rank: u8,
 }
 
 struct FileView<'a> {
@@ -839,6 +1288,8 @@ enum SearchEntry {
 struct EntrySlot {
     entry: SearchEntry,
     tier: HitTier,
+    def_rank: u8,
+    path_score: (u8, u8),
     orig_idx: usize,
 }
 
@@ -868,7 +1319,7 @@ fn is_markdown(src: Option<&Arc<Source>>, path: &Path) -> bool {
     }
 }
 
-fn symbol_is_test(o: &Outline, mut i: usize) -> bool {
+pub(crate) fn symbol_is_test(o: &Outline, mut i: usize) -> bool {
     loop {
         if o.symbols[i].is_test {
             return true;
@@ -912,7 +1363,7 @@ fn is_bare_cfg_test(attr: &str) -> bool {
         .is_some_and(|inner| inner.trim() == "test")
 }
 
-fn file_is_test(o: &Outline) -> bool {
+pub(crate) fn file_is_test(o: &Outline) -> bool {
     o.file_attrs.iter().any(|a| {
         a == "test"
             || a.strip_prefix("cfg(")
@@ -1389,11 +1840,11 @@ fn classify_line_span(
 
 fn classify_hit(
     h: &Hit,
+    rel_path: &str,
     path: &Path,
     src: Option<&Arc<Source>>,
     o: Option<&Arc<Outline>>,
-    matcher: &RegexMatcher,
-    ast: bool,
+    ctx: &AnalyzeCtx<'_>,
 ) -> HitMeta {
     let line0 = h.line.saturating_sub(1);
     let sym = o.and_then(|o| owner(o, line0));
@@ -1402,9 +1853,13 @@ fn classify_hit(
             sym,
             span: None,
             is_def: false,
+            def_rank: 0,
             tier: HitTier::Context,
         };
     }
+    let ast = ctx.req.ast;
+    let matcher = ctx.matcher;
+    let policy = ctx.policy;
     let code = is_code_lang(src);
     let md = is_markdown(src, path);
     let span = if code && !ast {
@@ -1415,11 +1870,14 @@ fn classify_hit(
     } else {
         None
     };
-    let in_test = match (sym, o) {
+    let vendor = !policy.waive_vendor && is_vendor_or_generated_path(rel_path);
+    let ast_test = match (sym, o) {
         (Some(i), Some(o)) => symbol_is_test(o, i),
         (None, Some(o)) => file_is_test(o),
         _ => false,
     };
+    let in_test = !policy.waive_test && (ast_test || is_test_path(rel_path));
+    let non_prod = !policy.waive_non_prod && is_non_prod_dir(rel_path);
     let decl_match = if code && !ast && span.is_none() {
         match (sym, src, o) {
             (Some(i), Some(s), Some(o)) => match_decl_name(s, o, &o.symbols[i], line0, matcher),
@@ -1430,17 +1888,46 @@ fn classify_hit(
     };
     let is_def = decl_match.is_some();
     let exact_def = decl_match == Some(true);
-    let tier = if md {
+    let def_rank = if is_def {
+        body_def_rank(rel_path, src, o, sym)
+    } else {
+        0
+    };
+    let tier = if vendor {
+        if !code {
+            HitTier::Vendor
+        } else {
+            match span {
+                None if is_def => HitTier::VendorDef,
+                Some(HitSpanTag::String | HitSpanTag::Comment) => HitTier::VendorLiteral,
+                _ => HitTier::Vendor,
+            }
+        }
+    } else if md {
         HitTier::Doc
+    } else if in_test {
+        if !code {
+            HitTier::TestUsage
+        } else {
+            match span {
+                None if is_def => HitTier::TestDef,
+                None => HitTier::TestUsage,
+                Some(HitSpanTag::ReExport | HitSpanTag::Import) => HitTier::TestImport,
+                Some(HitSpanTag::String | HitSpanTag::Comment) => HitTier::TestLiteral,
+            }
+        }
+    } else if non_prod {
+        if !code {
+            HitTier::NonProdUsage
+        } else {
+            match span {
+                None if is_def => HitTier::NonProdDef,
+                Some(HitSpanTag::String | HitSpanTag::Comment) => HitTier::NonProdLiteral,
+                _ => HitTier::NonProdUsage,
+            }
+        }
     } else if !code {
         HitTier::Plain
-    } else if in_test {
-        match span {
-            None if is_def => HitTier::TestDef,
-            None => HitTier::TestUsage,
-            Some(HitSpanTag::ReExport | HitSpanTag::Import) => HitTier::TestImport,
-            Some(HitSpanTag::String | HitSpanTag::Comment) => HitTier::TestLiteral,
-        }
     } else {
         match span {
             None if exact_def => HitTier::ProdExactDef,
@@ -1456,6 +1943,7 @@ fn classify_hit(
         sym,
         span,
         is_def,
+        def_rank,
         tier,
     }
 }
@@ -1539,7 +2027,7 @@ fn rank_hits(hits: Vec<RankedHit>, output: Output) -> Vec<RankedHit> {
     if output != Output::Scopes {
         for (sym, g) in &mut groups {
             if sym.is_some() && g.len() > 1 {
-                g.sort_by_key(|(h, m)| (m.tier, h.line));
+                g.sort_by_key(|(h, m)| (m.tier, m.def_rank, h.line));
             }
         }
     }
@@ -1547,9 +2035,9 @@ fn rank_hits(hits: Vec<RankedHit>, output: Output) -> Vec<RankedHit> {
         let best = g
             .iter()
             .filter(|(h, _)| h.is_match)
-            .map(|(_, m)| m.tier)
+            .map(|(_, m)| (m.tier, m.def_rank))
             .min()
-            .unwrap_or(HitTier::Context);
+            .unwrap_or((HitTier::Context, 0));
         let first = g.iter().map(|(h, _)| h.line).min().unwrap_or(u32::MAX);
         (best, first)
     });
@@ -1609,6 +2097,7 @@ fn apply_code_only_filter(
 
 fn analyze_file(
     mut f: FileHits,
+    rel_path: &str,
     src: Option<Arc<Source>>,
     outline: Option<Arc<Outline>>,
     scopes: Option<ScopeIndex>,
@@ -1618,14 +2107,7 @@ fn analyze_file(
     let mut classified: Vec<RankedHit> = raw
         .into_iter()
         .map(|h| {
-            let meta = classify_hit(
-                &h,
-                &f.path,
-                src.as_ref(),
-                outline.as_ref(),
-                ctx.matcher,
-                ctx.req.ast,
-            );
+            let meta = classify_hit(&h, rel_path, &f.path, src.as_ref(), outline.as_ref(), ctx);
             (h, meta)
         })
         .collect();
@@ -1637,12 +2119,12 @@ fn analyze_file(
     {
         return None;
     }
-    let best_tier = classified
+    let (best_tier, best_def_rank) = classified
         .iter()
         .filter(|(h, _)| h.is_match)
-        .map(|(_, m)| m.tier)
+        .map(|(_, m)| (m.tier, m.def_rank))
         .min()
-        .unwrap_or(HitTier::Plain);
+        .unwrap_or((HitTier::Plain, 0));
     let ranked = rank_hits(classified, ctx.req.output);
     Some(ParsedFile {
         file: f,
@@ -1651,6 +2133,7 @@ fn analyze_file(
         scopes,
         ranked,
         best_tier,
+        best_def_rank,
     })
 }
 
@@ -1672,11 +2155,18 @@ pub(crate) fn filter_code_only_file(
     if !req.code_only || req.ast || !is_code_lang(src.as_ref()) || outline.is_none() {
         return Some((f, outline));
     }
+    let rel = e.ws.display(&f.path);
+    let ctx = AnalyzeCtx {
+        matcher,
+        req,
+        context,
+        policy: PathPolicy::from_request(req),
+    };
     let raw = ordered_hits(&f);
     let mut classified: Vec<RankedHit> = raw
         .into_iter()
         .map(|h| {
-            let meta = classify_hit(&h, &f.path, src.as_ref(), outline.as_ref(), matcher, false);
+            let meta = classify_hit(&h, &rel, &f.path, src.as_ref(), outline.as_ref(), &ctx);
             (h, meta)
         })
         .collect();
@@ -1986,17 +2476,18 @@ fn resolve_auto_sources<'a>(
                     .as_ref()
                     .filter(|s| s.data.len() <= MAX_GROUP_BYTES)
                     .and_then(|s| e.outline(s));
+                let rel = e.ws.display(&f.path);
                 owned_ranked = rank_hits(
                     ordered_hits(f)
                         .into_iter()
                         .map(|h| {
                             let m = classify_hit(
                                 &h,
+                                &rel,
                                 &f.path,
                                 owned_src.as_ref(),
                                 owned_outline.as_ref(),
-                                ctx.matcher,
-                                ctx.req.ast,
+                                ctx,
                             );
                             (h, m)
                         })
@@ -2081,6 +2572,7 @@ pub(crate) fn resolve_auto(
         matcher,
         req,
         context: 0,
+        policy: PathPolicy::from_request(req),
     };
     resolve_auto_sources(
         e,
@@ -2099,6 +2591,19 @@ fn no_matches_message(e: &Engine, req: &SearchRequest, scope: &str, searched: us
             req.pattern,
             plural(searched, "file")
         )
+    } else if searched == 0 && (!req.globs.is_empty() || !req.paths.is_empty()) {
+        if !req.globs.is_empty() {
+            format!(
+                "No matches for /{}/ in {scope}: 0 files matched globs [{}] (.gitignored files skipped).",
+                req.pattern,
+                req.globs.join(", ")
+            )
+        } else {
+            format!(
+                "No matches for /{}/ in {scope}: 0 searchable files matched path filter (.gitignored files skipped).",
+                req.pattern
+            )
+        }
     } else {
         format!(
             "No matches for /{}/ in {scope} ({} searched; .gitignored files skipped).",
@@ -2106,17 +2611,21 @@ fn no_matches_message(e: &Engine, req: &SearchRequest, scope: &str, searched: us
             plural(searched, "file")
         )
     };
-    if req.case == Case::Sensitive
-        || (req.case == Case::Smart && req.pattern.chars().any(|c| c.is_uppercase()))
-    {
-        t.push_str(" Try case=insensitive.");
-    }
-    if !req.literal
-        && req
-            .pattern
-            .contains(['(', '[', '.', '*', '+', '?', '|', '\\', '{'])
-    {
-        t.push_str(" Pattern is a regex; pass literal=true for exact text.");
+    if searched > 0 {
+        if req.case == Case::Sensitive
+            || (req.case == Case::Smart && req.pattern.chars().any(|c| c.is_uppercase()))
+        {
+            t.push_str(" Try case=insensitive.");
+        }
+        if !req.literal
+            && req
+                .pattern
+                .contains(['(', '[', '.', '*', '+', '?', '|', '\\', '{'])
+        {
+            t.push_str(" Pattern is a regex; pass literal=true for exact text.");
+        } else if req.literal && (req.pattern.contains('|') || req.pattern.contains(' ')) {
+            t.push_str(" Note: literal=true searches exact text (not regex alternation or keywords); omit literal=true for regex.");
+        }
     }
     t.push('\n');
     t
@@ -2134,6 +2643,7 @@ fn load_and_analyze(
     ctx: &AnalyzeCtx<'_>,
     eager_scopes: bool,
 ) -> Option<ParsedFile> {
+    let rel = e.ws.display(&f.path);
     let src = e.load_text(&f.path).ok();
     let (outline, scopes) = if e.limits.expired() {
         (None, None)
@@ -2153,12 +2663,197 @@ fn load_and_analyze(
             .and_then(|s| e.outline(s));
         (o, None)
     };
-    analyze_file(f, src, outline, scopes, ctx)
+    analyze_file(f, &rel, src, outline, scopes, ctx)
+}
+
+fn dir_bucket(rel: &str) -> String {
+    let mut parts = rel
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".");
+    let Some(first) = parts.next() else {
+        return "./".to_string();
+    };
+    let Some(second) = parts.next() else {
+        return "./".to_string();
+    };
+    if parts.next().is_some() {
+        format!("{first}/{second}/")
+    } else {
+        format!("{first}/")
+    }
+}
+
+fn path_dir_rank(rel: &str, policy: PathPolicy) -> u8 {
+    if !policy.waive_vendor && is_vendor_or_generated_path(rel) {
+        3
+    } else if !policy.waive_test && is_test_path(rel) {
+        2
+    } else if !policy.waive_non_prod && is_non_prod_dir(rel) {
+        1
+    } else {
+        0
+    }
+}
+
+fn slot_is_test_file(e: &Engine, slot: &EntrySlot) -> bool {
+    let disp = e.ws.display(&slot.file().path);
+    if is_test_path(&disp) {
+        return true;
+    }
+    if matches!(
+        slot.tier,
+        HitTier::TestDef | HitTier::TestUsage | HitTier::TestImport | HitTier::TestLiteral
+    ) {
+        return true;
+    }
+    matches!(
+        &slot.entry,
+        SearchEntry::Parsed(p) if p.outline.as_ref().is_some_and(|o| file_is_test(o))
+    )
+}
+
+fn format_dirs_summary(
+    e: &Engine,
+    items: &[(String, usize)],
+    policy: PathPolicy,
+    max_tokens: usize,
+) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    struct Acc {
+        files: usize,
+        matches: usize,
+        rank: u8,
+    }
+    let mut map: std::collections::HashMap<String, Acc> = std::collections::HashMap::new();
+    for (disp, matches) in items {
+        let dir = dir_bucket(disp);
+        let rank = path_dir_rank(disp, policy);
+        map.entry(dir)
+            .and_modify(|a| {
+                a.files += 1;
+                a.matches += *matches;
+                a.rank = a.rank.min(rank);
+            })
+            .or_insert(Acc {
+                files: 1,
+                matches: *matches,
+                rank,
+            });
+    }
+    let mut buckets: Vec<(String, Acc)> = map.into_iter().collect();
+    buckets.sort_by(|(da, a), (db, b)| {
+        (
+            a.rank,
+            std::cmp::Reverse(a.matches),
+            std::cmp::Reverse(a.files),
+            da.as_str(),
+        )
+            .cmp(&(
+                b.rank,
+                std::cmp::Reverse(b.matches),
+                std::cmp::Reverse(b.files),
+                db.as_str(),
+            ))
+    });
+    let mut line = String::from("dirs: ");
+    for (i, (dir, acc)) in buckets.iter().enumerate() {
+        let item = format!(
+            "{}{} ({}, {})",
+            if i > 0 { ", " } else { "" },
+            dir,
+            plural(acc.files, "file"),
+            plural(acc.matches, "match")
+        );
+        if i > 0
+            && (i >= 8 || e.estimate(line.as_bytes()) + e.estimate(item.as_bytes()) > max_tokens)
+        {
+            line.push_str(", …");
+            break;
+        }
+        line.push_str(&item);
+    }
+    line.push('\n');
+    line
+}
+
+fn append_footer_within_budget(
+    e: &Engine,
+    out: &mut String,
+    footer: &str,
+    budget: usize,
+    strip_dangling_headers: bool,
+) {
+    if footer.is_empty() {
+        e.enforce_budget(out, budget);
+        return;
+    }
+    let limit = (budget + budget / 20) as f32;
+    let scale = e.token_scale();
+    let mut full = crate::tokens::Counter::default();
+    full.feed(out.as_bytes());
+    full.feed(footer.as_bytes());
+    if full.tokens() * scale <= limit {
+        out.push_str(footer);
+        return;
+    }
+    let trunc_marker = "⋯ truncated\n";
+    let reserved = (crate::tokens::estimate(footer.as_bytes())
+        + crate::tokens::estimate(trunc_marker.as_bytes()))
+        * scale;
+    let body_limit = (limit - reserved).max(0.0);
+    let bytes = out.as_bytes();
+    let first_end = memchr::memchr(b'\n', bytes).map_or(bytes.len(), |i| i + 1);
+    let mut c = crate::tokens::Counter::default();
+    let mut cut = 0usize;
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let end = memchr::memchr(b'\n', &bytes[start..]).map_or(bytes.len(), |i| start + i + 1);
+        c.feed(&bytes[start..end]);
+        if c.tokens() * scale > body_limit {
+            break;
+        }
+        cut = end;
+        start = end;
+    }
+    if cut < first_end {
+        cut = first_end;
+    }
+    if strip_dangling_headers {
+        while cut > first_end {
+            let prev = &out[..cut];
+            let trimmed = prev.strip_suffix('\n').unwrap_or(prev);
+            let last_start = trimmed.rfind('\n').map_or(0, |i| i + 1);
+            let last_line = &trimmed[last_start..];
+            if last_line.starts_with("==> ") || last_line.starts_with('[') {
+                cut = last_start;
+            } else {
+                break;
+            }
+        }
+    }
+    if cut < out.len() {
+        out.truncate(cut);
+        out.push_str(trunc_marker);
+    }
+    out.push_str(footer);
+    let mut final_c = crate::tokens::Counter::default();
+    final_c.feed(out.as_bytes());
+    if final_c.tokens() * scale > limit {
+        e.enforce_budget(out, budget);
+    }
 }
 
 fn search_request(e: &Engine, req: &SearchRequest) -> String {
     let budget = e.budget(req.budget);
     let max_bytes = e.bytes_for(budget);
+    if req.globs.len() > MAX_PATHS {
+        return format!(
+            "Too many globs ({}; max {MAX_PATHS}). Combine patterns (e.g. \"*.{{ts,tsx}}\") or narrow with paths.\n",
+            req.globs.len()
+        );
+    }
     let matcher = match line_matcher(req) {
         Ok(m) => m,
         Err(msg) => return msg,
@@ -2210,10 +2905,13 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
     if sc.files.is_empty() {
         return no_matches_message(e, req, &scope, sc.searched);
     }
+    let policy = PathPolicy::from_request(req);
+    let query_words = extract_query_words(&req.pattern);
     let ctx = AnalyzeCtx {
         matcher: &matcher,
         req,
         context,
+        policy,
     };
     let eager_scopes = req.output == Output::Scopes && sc.files.len() <= 32;
     let mut indexed: Vec<(usize, FileHits)> = sc.files.into_iter().enumerate().collect();
@@ -2223,40 +2921,73 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
         indexed.len().min(RANK_PARSE_LIMIT)
     };
     if indexed.len() > parse_count {
-        indexed.sort_by_key(|(idx, f)| {
-            let md = crate::lang::detect(&f.path, &[]) == Some(LangId::Markdown);
-            (md, *idx)
+        indexed.sort_by_cached_key(|(idx, f)| {
+            let rel = e.ws.display(&f.path);
+            let bucket = pre_sort_bucket(&rel, &f.path, policy);
+            let score = path_segment_score(&rel, &query_words);
+            (bucket, std::cmp::Reverse(score), *idx)
         });
     }
     let tail = indexed.split_off(parse_count);
+    let code_only_dropped_files = AtomicUsize::new(0);
+    let code_only_dropped_matches = AtomicUsize::new(0);
     let mut entries: Vec<EntrySlot> = indexed
         .into_par_iter()
         .filter_map(|(orig_idx, f)| {
-            let parsed = load_and_analyze(e, f, &ctx, eager_scopes)?;
+            let orig_matches = f.matches;
+            let rel = e.ws.display(&f.path);
+            let path_score = path_segment_score(&rel, &query_words);
+            let Some(parsed) = load_and_analyze(e, f, &ctx, eager_scopes) else {
+                if req.code_only && !req.ast {
+                    code_only_dropped_files.fetch_add(1, Ordering::Relaxed);
+                    code_only_dropped_matches.fetch_add(orig_matches, Ordering::Relaxed);
+                }
+                return None;
+            };
             let tier = parsed.best_tier;
+            let def_rank = parsed.best_def_rank;
             Some(EntrySlot {
                 entry: SearchEntry::Parsed(parsed),
                 tier,
+                def_rank,
+                path_score,
                 orig_idx,
             })
         })
         .collect();
     for (orig_idx, f) in tail {
-        let tier = if crate::lang::detect(&f.path, &[]) == Some(LangId::Markdown) {
-            HitTier::Doc
-        } else {
-            HitTier::Plain
-        };
+        let rel = e.ws.display(&f.path);
+        let tier = pending_tier(&rel, &f.path, policy);
+        let path_score = path_segment_score(&rel, &query_words);
         entries.push(EntrySlot {
             entry: SearchEntry::Pending(f),
             tier,
+            def_rank: 0,
+            path_score,
             orig_idx,
         });
     }
-    entries.sort_by_key(|a| (a.tier, a.orig_idx));
+    entries.sort_by_key(|a| {
+        (
+            a.tier,
+            a.def_rank,
+            std::cmp::Reverse(a.path_score),
+            a.orig_idx,
+        )
+    });
     if entries.is_empty() {
         if let Some(a) = &ast {
             return a.nothing(e, &req.pattern, &scope);
+        }
+        let dropped_files = code_only_dropped_files.load(Ordering::Relaxed);
+        let dropped_matches = code_only_dropped_matches.load(Ordering::Relaxed);
+        if req.code_only && dropped_files > 0 {
+            return format!(
+                "0 code matches ({} in {} hidden by code_only=true) for /{}/ in {scope}.\n",
+                plural(dropped_matches, "match"),
+                plural(dropped_files, "file"),
+                req.pattern
+            );
         }
         return no_matches_message(e, req, &scope, sc.searched);
     }
@@ -2296,6 +3027,7 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
     };
     let per_file_cap = (max_bytes / 2).max(2000);
     let mut rendered_files = 0usize;
+    let mut rendered_summary: Vec<(String, usize)> = Vec::new();
     let mut iter = entries.into_iter();
     let mut overflow: Vec<EntrySlot> = Vec::new();
     while let Some(slot) = iter.next() {
@@ -2310,6 +3042,8 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
                         overflow.push(EntrySlot {
                             entry: SearchEntry::Pending(f),
                             tier: slot.tier,
+                            def_rank: slot.def_rank,
+                            path_score: slot.path_score,
                             orig_idx: slot.orig_idx,
                         });
                         overflow.extend(iter);
@@ -2323,6 +3057,9 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
                     }
                     if let Some(s) = &src {
                         e.remember(s);
+                    }
+                    if sc.stopped {
+                        rendered_summary.push((e.ws.display(&f.path), f.matches));
                     }
                     rendered_files += 1;
                     continue;
@@ -2348,6 +3085,8 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
             overflow.push(EntrySlot {
                 entry: SearchEntry::Parsed(parsed),
                 tier: slot.tier,
+                def_rank: slot.def_rank,
+                path_score: slot.path_score,
                 orig_idx: slot.orig_idx,
             });
             overflow.extend(iter);
@@ -2361,28 +3100,58 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
         if let Some(s) = &parsed.src {
             e.remember(s);
         }
+        if sc.stopped {
+            rendered_summary.push((e.ws.display(&parsed.file.path), parsed.file.matches));
+        }
         rendered_files += 1;
     }
-    if !overflow.is_empty() {
-        let mut t = format!("… {} more files: ", overflow.len());
-        for (i, a) in overflow.iter().enumerate() {
-            let f = a.file();
-            let item = format!(
-                "{}{} ({})",
-                if i > 0 { ", " } else { "" },
-                e.ws.display(&f.path),
-                f.matches
-            );
-            if out.len() + t.len() + item.len() > max_bytes + 400 {
-                t.push_str(", …");
-                break;
+    let mut footer = String::new();
+    if !overflow.is_empty() || sc.stopped {
+        let dir_items: Vec<(String, usize)> = if !overflow.is_empty() {
+            overflow
+                .iter()
+                .map(|a| {
+                    let f = a.file();
+                    (e.ws.display(&f.path), f.matches)
+                })
+                .collect()
+        } else {
+            rendered_summary
+        };
+        let dirs_budget = (budget / 4).min(70);
+        let dirs_line = format_dirs_summary(e, &dir_items, policy, dirs_budget);
+        if !overflow.is_empty() {
+            let test_files = overflow.iter().filter(|a| slot_is_test_file(e, a)).count();
+            let mut t = if test_files > 0 {
+                format!("… {} more files ({} test): ", overflow.len(), test_files)
+            } else {
+                format!("… {} more files: ", overflow.len())
+            };
+            let suffix = ". Narrow with path/glob or raise budget.\n";
+            let overflow_budget = (budget / 4)
+                .min(90)
+                .saturating_sub(e.estimate(suffix.as_bytes()));
+            for (i, a) in overflow.iter().enumerate() {
+                let f = a.file();
+                let item = format!(
+                    "{}{} ({})",
+                    if i > 0 { ", " } else { "" },
+                    e.ws.display(&f.path),
+                    f.matches
+                );
+                if i > 0 && e.estimate(t.as_bytes()) + e.estimate(item.as_bytes()) > overflow_budget
+                {
+                    t.push_str(", …");
+                    break;
+                }
+                t.push_str(&item);
             }
-            t.push_str(&item);
+            t.push_str(suffix);
+            footer.push_str(&t);
         }
-        t.push_str(". Narrow with path/glob or raise budget.\n");
-        out.push_str(&t);
+        footer.push_str(&dirs_line);
     }
-    e.enforce_budget(&mut out, budget);
+    append_footer_within_budget(e, &mut out, &footer, budget, output != Output::Files);
     out
 }
 
@@ -2458,11 +3227,13 @@ pub fn find_definitions(
         let body = |h: &(Arc<Source>, Arc<Outline>, usize, i32)| {
             h.1.symbols[h.2].collapse.is_none() as i32
         };
-        // Then canonical locations first: non-test, shallower paths.
         let place = |h: &(Arc<Source>, Arc<Outline>, usize, i32)| {
-            let disp = h.0.path.to_string_lossy();
+            let disp = e.ws.display(&h.0.path);
+            let test = is_test_path(&disp) || symbol_is_test(&h.1, h.2) || file_is_test(&h.1);
             (
-                crate::trace::is_test_path(&disp),
+                is_vendor_or_generated_path(&disp),
+                test,
+                is_non_prod_dir(&disp),
                 h.0.path.components().count(),
             )
         };
@@ -2717,5 +3488,112 @@ mod tests {
             ),
             AutoChoice::Matches
         );
+    }
+
+    #[test]
+    fn path_classifiers_cover_test_non_prod_and_vendor_without_false_positives() {
+        for p in [
+            "tests/foo.rs",
+            "src/test/foo.rs",
+            "pkg/__tests__/app.tsx",
+            "pkg/testdata/sample.json",
+            "src/mocks/client.ts",
+            "src/stubs/auth.go",
+            "AppTests/Router.swift",
+            "src/test_auth.py",
+            "src/auth_test.go",
+            "src/auth.test.ts",
+            "src/auth-test.js",
+            "src/auth.tests.cs",
+            "src/auth_unittest.cc",
+            "src/auth.spec.ts",
+            "src/auth_spec.rb",
+            "src/AuthTest.java",
+            "src/AuthTests.swift",
+            "src/AuthSpec.scala",
+            "src/ButtonTest.tsx",
+        ] {
+            assert!(is_test_path(p), "expected test path: {p}");
+        }
+        for p in [
+            "src/latest.rs",
+            "src/contest.rs",
+            "src/attest.go",
+            "src/inspect.ts",
+            "src/aspect.py",
+            "src/testable.rs",
+            "src/protests/handler.rs",
+        ] {
+            assert!(!is_test_path(p), "unexpected test path: {p}");
+        }
+
+        for p in [
+            "examples/basic.rs",
+            "samples/app.ts",
+            "fixtures/data.json",
+            "benchmarks/bench.go",
+            "benches/search.rs",
+            "demos/index.html",
+            "integration/api.rs",
+        ] {
+            assert!(is_non_prod_dir(p), "expected non-prod dir: {p}");
+        }
+        for p in ["src/examples.rs", "src/integration.rs", "src/lib.rs"] {
+            assert!(!is_non_prod_dir(p), "unexpected non-prod dir: {p}");
+        }
+
+        for p in [
+            "Cargo.lock",
+            "package-lock.json",
+            "yarn.lock",
+            "pnpm-lock.yaml",
+            "go.sum",
+            "assets/app.min.js",
+            "assets/app.min.css",
+            "src/types.generated.ts",
+            "pkg/model.gen.go",
+            "proto/api.pb.go",
+            "lib/user.g.dart",
+            "styles/btn.module.css.d.ts",
+            "types/index.d.ts",
+            "vendor/pkg/a.go",
+            "vendored/lib.rs",
+            "third_party/foo/bar.cc",
+            "src/__generated__/schema.ts",
+            "src/_generated/types.ts",
+            "generated/api.rs",
+            "dist/index.js",
+            "build/output.js",
+            "target/debug/out.rs",
+        ] {
+            assert!(
+                is_vendor_or_generated_path(p),
+                "expected vendor/generated path: {p}"
+            );
+        }
+        for p in [
+            "build.rs",
+            "pkg/BUILD",
+            "src/generator.rs",
+            "src/gen.rs",
+            "src/target.rs",
+            "src/app.ts",
+        ] {
+            assert!(
+                !is_vendor_or_generated_path(p),
+                "unexpected vendor/generated path: {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_word_path_tiebreak_prefers_filename_and_segment_matches() {
+        let words = extract_query_words(r"\bhttpRouter\b");
+        assert_eq!(words, vec!["http", "router"]);
+        let file_and_dir = path_segment_score("src/http/router.rs", &words);
+        let file_only = path_segment_score("src/router.rs", &words);
+        let dir_only = path_segment_score("src/http/handler.rs", &words);
+        let none = path_segment_score("src/misc/app.rs", &words);
+        assert!(file_and_dir > file_only && file_only > dir_only && dir_only > none);
     }
 }
