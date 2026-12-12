@@ -760,7 +760,7 @@ pub async fn serve(engine: Arc<Engine>) -> anyhow::Result<()> {
     let rss_log = std::env::var(crate::descriptions::RSS_LOG_ENV)
         .ok()
         .filter(|p| !p.is_empty());
-    let service = server.serve(rmcp::transport::stdio()).await?;
+    let service = server.serve(crate::transport::stdio()).await?;
     service.waiting().await?;
     if let Some(path) = rss_log {
         crate::descriptions::write_rss_log(&path);

@@ -20,6 +20,7 @@ pub mod structural;
 pub mod structured;
 pub mod tokens;
 pub mod trace;
+pub mod transport;
 pub mod util;
 pub mod walk;
 pub mod workspace;

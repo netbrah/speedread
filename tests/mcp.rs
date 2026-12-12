@@ -1187,3 +1187,147 @@ fn tools_list_schemas_omit_dialect_and_adapt_to_rootless_server() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn oversized_request_line_returns_invalid_request_and_keeps_session_open() {
+    let dir = std::env::temp_dir().join(format!("speedread-mcp-oversize-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("hello.rs"),
+        "pub fn greet() -> &'static str { \"hi\" }\n",
+    )
+    .unwrap();
+
+    let mut c = Client::start(&dir);
+    let init = c.rpc(
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    assert!(init.get("error").is_none(), "init failed: {init}");
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let pad = "a".repeat(speedread::transport::MAX_REQUEST_BYTES + 1024);
+    writeln!(
+        c.stdin,
+        "{{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"tools/call\",\"params\":{{\"name\":\"read\",\"arguments\":{{\"targets\":[\"{pad}\"]}}}}}}"
+    )
+    .unwrap();
+    c.stdin.flush().unwrap();
+
+    let mut line = String::new();
+    assert!(c.stdout.read_line(&mut line).unwrap() > 0);
+    let err1: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(err1["id"], json!(77), "err1: {err1}");
+    assert_eq!(err1["error"]["code"], json!(-32600), "err1: {err1}");
+
+    writeln!(c.stdin, "{pad}").unwrap();
+    c.stdin.flush().unwrap();
+
+    line.clear();
+    assert!(c.stdout.read_line(&mut line).unwrap() > 0);
+    let err2: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(err2["id"], Value::Null, "err2: {err2}");
+    assert_eq!(err2["error"]["code"], json!(-32600), "err2: {err2}");
+
+    let out = c.call("read", json!({"targets": ["hello.rs"]}));
+    assert!(
+        out.contains("pub fn greet()"),
+        "read failed after oversize: {out}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pre_init_server_discover_returns_method_not_found_and_allows_initialize() {
+    let dir = std::env::temp_dir().join(format!("speedread-mcp-preinit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut c = Client::start(&dir);
+
+    c.send(json!({"jsonrpc": "2.0", "id": 11, "method": "server/discover"}));
+    let mut line = String::new();
+    assert!(c.stdout.read_line(&mut line).unwrap() > 0);
+    let r1: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(r1["id"], json!(11), "r1: {r1}");
+    assert_eq!(r1["error"]["code"], json!(-32601), "r1: {r1}");
+
+    c.send(json!({"jsonrpc": "2.0", "id": "probe-str", "method": "server/discover", "params": {}}));
+    line.clear();
+    assert!(c.stdout.read_line(&mut line).unwrap() > 0);
+    let r2: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(r2["id"], json!("probe-str"), "r2: {r2}");
+    assert_eq!(r2["error"]["code"], json!(-32601), "r2: {r2}");
+
+    c.send(json!({"jsonrpc": "2.0", "id": "ext-1", "method": "copilot/probe", "params": {"v": 1}}));
+    line.clear();
+    assert!(c.stdout.read_line(&mut line).unwrap() > 0);
+    let r3: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(r3["id"], json!("ext-1"), "r3: {r3}");
+    assert_eq!(r3["error"]["code"], json!(-32601), "r3: {r3}");
+
+    let init = c.rpc(
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    assert!(
+        init.get("error").is_none(),
+        "init failed after probes: {init}"
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let listed = c.rpc("tools/list", json!({}));
+    assert!(listed.get("error").is_none(), "tools/list failed: {listed}");
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "read"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn partial_multi_chunk_framing_and_bom_succeed_over_stdio() {
+    let dir = std::env::temp_dir().join(format!("speedread-mcp-chunks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("chunk.rs"),
+        "pub fn chunked_ok() -> bool { true }\n",
+    )
+    .unwrap();
+
+    let mut c = Client::start(&dir);
+
+    let init_line = "\u{FEFF}{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"0\"}}}\r\n";
+    c.stdin.write_all(b"   \r\n\n").unwrap();
+    c.stdin.flush().unwrap();
+    for chunk in init_line.as_bytes().chunks(19) {
+        c.stdin.write_all(chunk).unwrap();
+        c.stdin.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let mut line = String::new();
+    assert!(c.stdout.read_line(&mut line).unwrap() > 0);
+    let init: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(init["id"], json!(1), "init: {init}");
+    assert!(init.get("error").is_none(), "init: {init}");
+
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let read_line = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"targets\":[\"chunk.rs\"]}}}\n";
+    for chunk in read_line.as_bytes().chunks(17) {
+        c.stdin.write_all(chunk).unwrap();
+        c.stdin.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    line.clear();
+    assert!(c.stdout.read_line(&mut line).unwrap() > 0);
+    let resp: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(resp["id"], json!(2), "resp: {resp}");
+    assert!(resp.get("error").is_none(), "resp: {resp}");
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("pub fn chunked_ok()"), "text: {text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
