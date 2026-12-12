@@ -2,6 +2,16 @@
 
 Notable changes by release. Before 1.0, minor versions may change tool arguments and output formats.
 
+## Fork (`netbrah/speedread`, on upstream `37abea2`) — 0.2.3-netbrah.1
+
+Release notes: [docs/releases/v0.2.3-netbrah.1.md](docs/releases/v0.2.3-netbrah.1.md). Full GitHub release (not a pre-release).
+
+- `flow`, `search`, `read`, and `render` (#52): adds zero-I/O tree-sitter callable graph extraction across all 19 code languages (`src/flow.rs`), emitting an additive non-displacing `flow:` call-chain line in `search` (`->` / `{a, b} -> c -> d, e`, cycle-safe, permutation-invariant, `(lang)` tags only on multi-family output) and same-file collapsed-body call hints (`⋯ -> helper1, helper2`) in `[skeleton]` and `[outline]` `read` views while keeping `Mode::Full` untouched and preserving `compact <= skeleton <= full` monotonicity.
+- `trace`, `resolve_local`, and `imports` (#50, #51): adds compact `trace` tails, zero-extra-I/O zero-caller ref/import diagnostics, on-the-fly single-file local receiver disambiguation (`src/resolve_local.rs`), and zero-index single-file import resolution with external-receiver suppression (`src/imports.rs`, with exact-case macOS APFS probing and nested polyglot JS workspace discovery).
+- `search` ranking, packing, scopes, and diagnostics (#42, #44, #49): fixes `Pending` (>256) tier inversion, adds shared production/test/vendor/generated path classifiers, tier-weighted `PackingBudget` with weak-tail cliffing, match-anchored `Output::Symbols` windowing, named `sym:line` elision markers, `else (!cond)` branch annotations in `Output::Scopes`, dual-layout overflow directory grouping, and `SPEEDREAD_SEARCH_DEBUG=1`.
+- `read`, `diff`, `outline`, `walk`, and `transport` (#41, #43, #45, #46, #48, #49): adds bounded 1 MiB stdio framing (`src/transport.rs`), per-call caps and fair-share `fit()`, linked-worktree `<gitdir>/commondir` exclusion and nested worktree skipping, `ParseOptions` deadline recovery, AST cosmetic `@etag` detection, intra-file rename pairing, `, generated` badges, `[full]` framing, opt-in `SPEEDREAD_DEDUP=1`, acronym/abbreviation symbol hints, C/C++ `#ifdef __cplusplus` guard recovery, AsciiDoc support, backtick `path::Symbol` links, and worktree-safe `git_worktree_diff_hunks`.
+- Plugin, evals, and verification (#47, #52, #53): adds `verify_evals.py --self-test` (9 single-defect mutants) and `P6a` to `P6d` (22 live properties total), deterministic `scripts/scale_fixture.py`, expanded 10-repo / 10-language `evals/flow_hints_eval.py` and `evals/agy_flow_tasks.json`, counts `trace` in `evals/adoption.py`, and documents `flow:` and `⋯ ->` call hints in `plugins/speedread-netbrah/rules/speedread.md`.
+
 ## Fork (`netbrah/speedread`, on upstream `37abea2`) — 0.2.2-netbrah.1
 
 Release notes: [docs/releases/v0.2.2-netbrah.1.md](docs/releases/v0.2.2-netbrah.1.md). Full GitHub release (not a pre-release).
