@@ -388,6 +388,9 @@ impl Workspace {
         if direct.symlink_metadata().is_ok() {
             return self.check_md_candidate(direct, None, dir_only);
         }
+        if !trimmed.contains('/') && !trimmed.contains('\\') {
+            return None;
+        }
         if target.split(['/', '\\']).any(|s| s == "." || s == "..") {
             return None;
         }
@@ -402,15 +405,10 @@ impl Workspace {
                 if !disp.ends_with('/') {
                     disp.push('/');
                 }
+                disp
             }
-            ResolvedMdTarget::File(_) => {
-                if let Some(a) = anchor {
-                    disp.push('#');
-                    disp.push_str(a);
-                }
-            }
+            ResolvedMdTarget::File(_) => crate::structured::format_doc_target(&disp, anchor),
         }
-        disp
     }
 
     fn check_md_candidate(
@@ -828,10 +826,16 @@ mod tests {
         {
             std::os::unix::fs::symlink(d.join("outside.md"), ws_root.join("escape_root.md"))
                 .unwrap();
+            std::os::unix::fs::symlink(d.join("outside.md"), ws_root.join("docs/escape_root.md"))
+                .unwrap();
             let unrestricted =
                 Workspace::with_options(vec![ws_root.clone()], true, false, true).unwrap();
             assert_eq!(
                 unrestricted.resolve_markdown_target(&skill, "escape_root.md"),
+                None
+            );
+            assert_eq!(
+                unrestricted.resolve_markdown_target(&skill, "docs/escape_root.md"),
                 None
             );
             let fifo = ws_root.join("skills/ops/pipe.md");
@@ -840,6 +844,57 @@ mod tests {
                 assert_eq!(ws.resolve_markdown_target(&skill, "pipe.md"), None);
             }
         }
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn resolve_markdown_target_formats_symbols_lines_enforces_adjacent_bare_and_blocks_routes() {
+        let d = tmp("md-backtick-wiring");
+        std::fs::create_dir_all(d.join("ws/src")).unwrap();
+        std::fs::create_dir_all(d.join("ws/docs")).unwrap();
+        std::fs::create_dir_all(d.join("ws/templates")).unwrap();
+        std::fs::write(d.join("outside.rs"), "fn outside() {}\n").unwrap();
+        std::fs::write(d.join("ws/src/foo.rs"), "pub struct Bar;\n").unwrap();
+        std::fs::write(d.join("ws/docs/sibling.rs"), "fn helper() {}\n").unwrap();
+        std::fs::write(d.join("ws/root_only.rs"), "fn top() {}\n").unwrap();
+        let md = "\
+# Refs
+
+See `src/foo.rs::Bar`, `src/foo.rs::Type::method`, `src/foo.rs#L10-L20`, `src/foo.rs#L10`, `sibling.rs`, `sibling.rs::helper`, `root_only.rs`, `templates/`, `/api/v1/users`, `/healthz`, and `../../outside.rs`.
+";
+        let guide = d.join("ws/docs/guide.md");
+        std::fs::write(&guide, md).unwrap();
+
+        let ws_root = d.join("ws");
+        let ws = Workspace::with_options(vec![ws_root], false, false, true).unwrap();
+        let ls = crate::source::line_starts(md.as_bytes());
+        let o = crate::structured::outline(crate::lang::LangId::Markdown, md.as_bytes(), &ls);
+        let displayed: Vec<String> = o
+            .links
+            .iter()
+            .filter_map(|link| {
+                let resolved = ws.resolve_markdown_target(&guide, &link.target)?;
+                Some(ws.display_md_target(&resolved, link.anchor.as_deref()))
+            })
+            .collect();
+        assert_eq!(
+            displayed,
+            vec![
+                "src/foo.rs#Bar",
+                "src/foo.rs#Type.method",
+                "src/foo.rs:10-20",
+                "src/foo.rs:10",
+                "docs/sibling.rs",
+                "docs/sibling.rs#helper",
+            ]
+        );
+
+        assert_eq!(ws.resolve_markdown_target(&guide, "root_only.rs"), None);
+        assert_eq!(ws.resolve_markdown_target(&guide, "templates/"), None);
+        assert_eq!(ws.resolve_markdown_target(&guide, "/api/v1/users"), None);
+        assert_eq!(ws.resolve_markdown_target(&guide, "/healthz"), None);
+        assert_eq!(ws.resolve_markdown_target(&guide, "../../outside.rs"), None);
 
         let _ = std::fs::remove_dir_all(&d);
     }

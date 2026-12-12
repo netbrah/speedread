@@ -1391,3 +1391,79 @@ void init_platform_b(void) {
     assert_eq!(so.find("init_platform_a").len(), 1, "{:?}", so.symbols);
     assert_eq!(so.find("init_platform_b").len(), 1, "{:?}", so.symbols);
 }
+
+#[test]
+fn asciidoc_outline_slugs_includes_and_link_annotations() {
+    assert_eq!(
+        speedread::lang::detect(Path::new("docs/guide.adoc"), b""),
+        Some(LangId::AsciiDoc)
+    );
+    assert_eq!(
+        speedread::lang::detect(Path::new("docs/spec.asciidoc"), b""),
+        Some(LangId::AsciiDoc)
+    );
+
+    let adoc = "\
+= Architecture
+
+Overview paragraph.
+
+== Networking
+
+Detail line 1.
+include::chapters/net.adoc[leveloffset=+1]
+Detail line 2.
+Detail line 3.
+
+----
+== Fake Heading
+include::chapters/fake.adoc[]
+----
+
+=== TLS Handshake
+
+Step 1.
+Step 2.
+include::chapters/tls.adoc[]
+Step 3.
+";
+    let o = outline_of(LangId::AsciiDoc, adoc);
+    assert_eq!(o.symbols.len(), 3);
+    assert_eq!(o.symbols[0].label, "= Architecture");
+    assert_eq!(o.symbols[1].label, "== Networking");
+    assert_eq!(o.symbols[2].label, "=== TLS Handshake");
+    assert_eq!(o.find("networking"), vec![1]);
+    assert_eq!(o.find("tls-handshake"), vec![2]);
+    assert_eq!(o.symbols[0].collapse, None);
+    assert_eq!(o.symbols[1].collapse, None);
+    assert!(o.symbols[2].collapse.is_some());
+
+    let links: Vec<(u32, String)> = o.links.iter().map(|l| (l.line, l.target.clone())).collect();
+    assert_eq!(
+        links,
+        vec![
+            (7, "chapters/net.adoc".to_string()),
+            (20, "chapters/tls.adoc".to_string()),
+        ]
+    );
+
+    let rendered = speedread::render::outline_text_with_links(
+        &o,
+        0,
+        adoc.lines().count().saturating_sub(1),
+        None,
+        &links,
+    );
+    assert!(
+        rendered.contains("→ chapters/net.adoc"),
+        "expected networking include annotation:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("→ chapters/tls.adoc"),
+        "expected tls include annotation:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("fake.adoc"),
+        "delimited block include leaked:\n{rendered}"
+    );
+}

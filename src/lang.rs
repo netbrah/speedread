@@ -26,6 +26,7 @@ pub enum LangId {
     Luau,
     ObjC,
     Markdown,
+    AsciiDoc,
     Json,
     Yaml,
     Toml,
@@ -54,6 +55,7 @@ impl LangId {
             LangId::Luau => "luau",
             LangId::ObjC => "objc",
             LangId::Markdown => "markdown",
+            LangId::AsciiDoc => "asciidoc",
             LangId::Json => "json",
             LangId::Yaml => "yaml",
             LangId::Toml => "toml",
@@ -82,7 +84,9 @@ impl LangId {
             LangId::Lua => tree_sitter_lua::LANGUAGE.into(),
             LangId::Luau => tree_sitter_luau::LANGUAGE.into(),
             LangId::ObjC => tree_sitter_objc::LANGUAGE.into(),
-            LangId::Markdown | LangId::Json | LangId::Yaml | LangId::Toml => return None,
+            LangId::Markdown | LangId::AsciiDoc | LangId::Json | LangId::Yaml | LangId::Toml => {
+                return None;
+            }
         })
     }
 
@@ -90,7 +94,7 @@ impl LangId {
     pub fn is_structured_data(self) -> bool {
         matches!(
             self,
-            LangId::Markdown | LangId::Json | LangId::Yaml | LangId::Toml
+            LangId::Markdown | LangId::AsciiDoc | LangId::Json | LangId::Yaml | LangId::Toml
         )
     }
 }
@@ -149,6 +153,7 @@ pub fn detect(path: &Path, head: &[u8]) -> Option<LangId> {
         }
         "luau" => LangId::Luau,
         "md" | "markdown" | "mdx" | "mdc" => LangId::Markdown,
+        "adoc" | "asciidoc" => LangId::AsciiDoc,
         "json" | "jsonc" | "json5" | "geojson" | "webmanifest" | "code-workspace" => LangId::Json,
         "yml" | "yaml" => LangId::Yaml,
         "toml" => LangId::Toml,
@@ -297,6 +302,14 @@ mod tests {
             detect(Path::new("run"), b"#!/usr/bin/env lune\n"),
             Some(LangId::Luau)
         );
+        assert_eq!(detect(Path::new("guide.adoc"), b""), Some(LangId::AsciiDoc));
+        assert_eq!(
+            detect(Path::new("SPEC.ASCIIDOC"), b""),
+            Some(LangId::AsciiDoc)
+        );
+        assert_eq!(LangId::AsciiDoc.name(), "asciidoc");
+        assert!(LangId::AsciiDoc.grammar().is_none());
+        assert!(LangId::AsciiDoc.is_structured_data());
         assert_eq!(detect(Path::new(".gitignore"), b""), None);
         assert_eq!(detect(Path::new("notes.txt"), b""), None);
     }

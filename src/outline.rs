@@ -1745,7 +1745,9 @@ impl<'a> Extractor<'a> {
             LangId::Kotlin => self.kotlin(n, k, parent),
             LangId::Scala => self.scala(n, k, parent),
             LangId::Lua | LangId::Luau => self.lua(n, k),
-            LangId::Markdown | LangId::Json | LangId::Yaml | LangId::Toml => None,
+            LangId::Markdown | LangId::AsciiDoc | LangId::Json | LangId::Yaml | LangId::Toml => {
+                None
+            }
         }
     }
 
