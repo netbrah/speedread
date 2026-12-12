@@ -19,6 +19,7 @@ use rayon::prelude::*;
 use tree_sitter::{Node, Tree};
 
 use crate::engine::Engine;
+use crate::imports::{FileImports, ImportMatch, QualifiedSite};
 use crate::lang::LangId;
 use crate::outline::{Kind, Outline, Symbol};
 use crate::resolve_local::{LocalResolver, ResolvedReceiver};
@@ -1039,6 +1040,7 @@ struct Occ {
     qualifier: Option<String>,
     resolved_owner: Option<String>,
     super_bases: Vec<String>,
+    import_match: Option<ImportMatch>,
     /// The qualifier is a path segment (`m::name`), not a receiver.
     path: bool,
     in_closure: bool,
@@ -1077,6 +1079,7 @@ struct ScanOpts<'a> {
     target_is_test: bool,
     collect_heritage: bool,
     resolve_locals: bool,
+    resolve_imports: bool,
 }
 
 /// Occurrences of any of `names` (definitions, comments and strings
@@ -1125,7 +1128,16 @@ fn scan_names(e: &Engine, names: &[String], near: &Path, opts: &ScanOpts<'_>) ->
     let n = hits.len().min(opts.max_files.max(1));
     let files: Vec<FileScan> = hits[..n]
         .par_iter()
-        .filter_map(|f| classify_file(e, f, names, opts.collect_heritage, opts.resolve_locals))
+        .filter_map(|f| {
+            classify_file(
+                e,
+                f,
+                names,
+                opts.collect_heritage,
+                opts.resolve_locals,
+                opts.resolve_imports,
+            )
+        })
         .collect();
     Scanned {
         files,
@@ -1176,12 +1188,417 @@ fn qualifier_is_chained(line: &[u8], col: usize, lang: Option<LangId>) -> bool {
     k > 0 && matches!(line[k - 1], b'.' | b':' | b'>')
 }
 
+fn local_declares(stmt: Node<'_>, data: &[u8], name: &[u8]) -> bool {
+    if declares(stmt, data, name) {
+        return true;
+    }
+    if stmt.kind() == "var_declaration" {
+        let mut c = stmt.walk();
+        for ch in stmt.named_children(&mut c) {
+            if ch.kind() == "var_spec"
+                && let Some(n) = ch.child_by_field_name("name")
+                && binds(n, data, name)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn ident_shadowed_locally(node: Node<'_>, data: &[u8], name: &[u8], lang: LangId) -> bool {
+    let mut child = node;
+    let mut cur = node.parent();
+    let mut depth = 0usize;
+    while let Some(n) = cur {
+        if n.parent().is_none() || matches!(n.kind(), "source_file" | "program" | "module") {
+            break;
+        }
+        for field in ["parameters", "parameter", "receiver"] {
+            if let Some(p) = n.child_by_field_name(field)
+                && p.id() != child.id()
+                && binds(p, data, name)
+            {
+                return true;
+            }
+        }
+        if lang == LangId::Go
+            && let Some(res) = n.child_by_field_name("result")
+            && res.kind() == "parameter_list"
+            && res.id() != child.id()
+            && binds(res, data, name)
+        {
+            return true;
+        }
+        match n.kind() {
+            "for_statement" | "for_in_statement" | "for_in_clause" | "range_clause" => {
+                if let Some(lhs) = n.child_by_field_name("left")
+                    && lhs.id() != child.id()
+                    && binds(lhs, data, name)
+                {
+                    return true;
+                }
+                if let Some(init) = n.child_by_field_name("initializer")
+                    && init.id() != child.id()
+                    && local_declares(init, data, name)
+                {
+                    return true;
+                }
+                if lang == LangId::Go && n.kind() == "for_statement" {
+                    let mut c = n.walk();
+                    for ch in n.named_children(&mut c) {
+                        if ch.id() == child.id() {
+                            continue;
+                        }
+                        if ch.kind() == "range_clause"
+                            && let Some(lhs) = ch.child_by_field_name("left")
+                            && binds(lhs, data, name)
+                        {
+                            return true;
+                        }
+                        if ch.kind() == "for_clause"
+                            && let Some(init) = ch.child_by_field_name("initializer")
+                            && local_declares(init, data, name)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "for_expression" | "match_arm" | "let_condition" => {
+                if let Some(pat) = n.child_by_field_name("pattern")
+                    && pat.id() != child.id()
+                    && binds(pat, data, name)
+                {
+                    return true;
+                }
+            }
+            "if_expression" | "while_expression" => {
+                if let Some(cond) = n.child_by_field_name("condition")
+                    && cond.kind() == "let_condition"
+                    && cond.id() != child.id()
+                    && let Some(pat) = cond.child_by_field_name("pattern")
+                    && binds(pat, data, name)
+                {
+                    return true;
+                }
+            }
+            "except_clause" | "with_statement" => {
+                let mut c = n.walk();
+                for ch in n.named_children(&mut c) {
+                    if ch.id() != child.id()
+                        && ch.kind() != "block"
+                        && binds_as_target(ch, data, name)
+                    {
+                        return true;
+                    }
+                }
+            }
+            "type_switch_statement" => {
+                if let Some(alias) = n.child_by_field_name("alias")
+                    && alias.id() != child.id()
+                    && binds(alias, data, name)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        let mut c = n.walk();
+        for (seen, sib) in n.named_children(&mut c).enumerate() {
+            if sib.start_byte() >= child.start_byte() || seen > 400 {
+                break;
+            }
+            if local_declares(sib, data, name) {
+                return true;
+            }
+        }
+        depth += 1;
+        if depth > 48 {
+            break;
+        }
+        child = n;
+        cur = n.parent();
+    }
+    false
+}
+
+fn binds_as_target(node: Node<'_>, data: &[u8], name: &[u8]) -> bool {
+    let mut stack = vec![(node, 0usize)];
+    while let Some((n, depth)) = stack.pop() {
+        if depth > 6 {
+            continue;
+        }
+        if n.kind() == "as_pattern_target" && binds(n, data, name) {
+            return true;
+        }
+        if n.kind() == "as_pattern"
+            && let Some(alias) = n.child_by_field_name("alias")
+            && binds(alias, data, name)
+        {
+            return true;
+        }
+        let mut c = n.walk();
+        for ch in n.named_children(&mut c) {
+            stack.push((ch, depth + 1));
+        }
+    }
+    false
+}
+
+fn flatten_qualifier_chain<'a>(
+    n: Node<'_>,
+    data: &'a [u8],
+    lang: LangId,
+    out: &mut Vec<&'a str>,
+    depth: usize,
+) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    let text = |x: Node<'_>| {
+        data.get(x.start_byte()..x.end_byte())
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or("")
+    };
+    match n.kind() {
+        "identifier" | "crate" | "self" | "super" | "type_identifier" | "package_identifier" => {
+            let t = text(n);
+            if t.is_empty() {
+                return false;
+            }
+            out.push(t);
+            true
+        }
+        "member_expression"
+            if matches!(lang, LangId::JavaScript | LangId::TypeScript | LangId::Tsx) =>
+        {
+            let Some(obj) = n.child_by_field_name("object") else {
+                return false;
+            };
+            let Some(prop) = n.child_by_field_name("property") else {
+                return false;
+            };
+            if !flatten_qualifier_chain(obj, data, lang, out, depth + 1) {
+                return false;
+            }
+            let p = text(prop);
+            if p.is_empty() {
+                return false;
+            }
+            out.push(p);
+            true
+        }
+        "attribute" if lang == LangId::Python => {
+            let Some(obj) = n.child_by_field_name("object") else {
+                return false;
+            };
+            let Some(attr) = n.child_by_field_name("attribute") else {
+                return false;
+            };
+            if !flatten_qualifier_chain(obj, data, lang, out, depth + 1) {
+                return false;
+            }
+            let p = text(attr);
+            if p.is_empty() {
+                return false;
+            }
+            out.push(p);
+            true
+        }
+        "selector_expression" if lang == LangId::Go => {
+            let Some(op) = n.child_by_field_name("operand") else {
+                return false;
+            };
+            let Some(fld) = n.child_by_field_name("field") else {
+                return false;
+            };
+            if !flatten_qualifier_chain(op, data, lang, out, depth + 1) {
+                return false;
+            }
+            let p = text(fld);
+            if p.is_empty() {
+                return false;
+            }
+            out.push(p);
+            true
+        }
+        "scoped_identifier" | "scoped_type_identifier" if lang == LangId::Rust => {
+            if let Some(p) = n.child_by_field_name("path")
+                && !flatten_qualifier_chain(p, data, lang, out, depth + 1)
+            {
+                return false;
+            }
+            let Some(nm) = n.child_by_field_name("name") else {
+                return false;
+            };
+            let t = text(nm);
+            if t.is_empty() {
+                return false;
+            }
+            out.push(t);
+            true
+        }
+        "field_expression" if lang == LangId::Rust => {
+            let Some(val) = n.child_by_field_name("value") else {
+                return false;
+            };
+            let Some(fld) = n.child_by_field_name("field") else {
+                return false;
+            };
+            if !flatten_qualifier_chain(val, data, lang, out, depth + 1) {
+                return false;
+            }
+            let t = text(fld);
+            if t.is_empty() {
+                return false;
+            }
+            out.push(t);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn extract_qualifier_chain<'a>(
+    tree: &Tree,
+    data: &'a [u8],
+    start: usize,
+    end: usize,
+    lang: LangId,
+) -> Option<Vec<&'a str>> {
+    let mut cur = tree.root_node().descendant_for_byte_range(start, end)?;
+    for _ in 0..4 {
+        let lhs = match (lang, cur.kind()) {
+            (LangId::JavaScript | LangId::TypeScript | LangId::Tsx, "member_expression")
+                if cur
+                    .child_by_field_name("property")
+                    .is_some_and(|p| p.start_byte() <= start && end <= p.end_byte()) =>
+            {
+                cur.child_by_field_name("object")
+            }
+            (LangId::Python, "attribute")
+                if cur
+                    .child_by_field_name("attribute")
+                    .is_some_and(|p| p.start_byte() <= start && end <= p.end_byte()) =>
+            {
+                cur.child_by_field_name("object")
+            }
+            (LangId::Go, "selector_expression")
+                if cur
+                    .child_by_field_name("field")
+                    .is_some_and(|p| p.start_byte() <= start && end <= p.end_byte()) =>
+            {
+                cur.child_by_field_name("operand")
+            }
+            (LangId::Rust, "scoped_identifier" | "scoped_type_identifier")
+                if cur
+                    .child_by_field_name("name")
+                    .is_some_and(|p| p.start_byte() <= start && end <= p.end_byte()) =>
+            {
+                cur.child_by_field_name("path")
+            }
+            (LangId::Rust, "field_expression")
+                if cur
+                    .child_by_field_name("field")
+                    .is_some_and(|p| p.start_byte() <= start && end <= p.end_byte()) =>
+            {
+                cur.child_by_field_name("value")
+            }
+            _ => None,
+        };
+        if let Some(left) = lhs {
+            let mut segs = Vec::new();
+            if flatten_qualifier_chain(left, data, lang, &mut segs, 0) && !segs.is_empty() {
+                return Some(segs);
+            }
+            return None;
+        }
+        cur = cur.parent()?;
+    }
+    None
+}
+
+struct ImportSite<'a> {
+    name: &'a str,
+    qualifier: Option<&'a str>,
+    start: usize,
+    end: usize,
+    is_path: bool,
+    chained: bool,
+    competing: bool,
+}
+
+fn resolve_site_import(
+    e: &Engine,
+    src: &Source,
+    tree: &Tree,
+    file_imports: &mut Option<Option<FileImports>>,
+    site: ImportSite<'_>,
+) -> Option<ImportMatch> {
+    let lang = src.lang?;
+    if !FileImports::supported(lang) {
+        return None;
+    }
+    let anchor = tree
+        .root_node()
+        .descendant_for_byte_range(site.start, site.end);
+    match site.qualifier {
+        None => {
+            if anchor
+                .is_some_and(|n| ident_shadowed_locally(n, &src.data, site.name.as_bytes(), lang))
+            {
+                return None;
+            }
+            let fi = file_imports
+                .get_or_insert_with(|| FileImports::parse(lang, tree, &src.data))
+                .as_mut()?;
+            fi.resolve_unqualified(e, &src.path, site.name, site.start, site.competing)
+        }
+        Some(q) if !q.is_empty() => {
+            if matches!(q, "this" | "Self" | "cls" | "static" | "$this")
+                || (q == "self" && !(lang == LangId::Rust && site.is_path))
+            {
+                return None;
+            }
+            let ast_chain = extract_qualifier_chain(tree, &src.data, site.start, site.end, lang);
+            let segs: Vec<&str> = match ast_chain {
+                Some(v) => v,
+                None if !site.chained => vec![q],
+                None => return None,
+            };
+            if !(lang == LangId::Rust && site.is_path)
+                && anchor
+                    .is_some_and(|n| ident_shadowed_locally(n, &src.data, segs[0].as_bytes(), lang))
+            {
+                return None;
+            }
+            let fi = file_imports
+                .get_or_insert_with(|| FileImports::parse(lang, tree, &src.data))
+                .as_mut()?;
+            fi.resolve_qualified(
+                e,
+                &src.path,
+                QualifiedSite {
+                    chain_segs: &segs,
+                    member: site.name,
+                    pos: site.start,
+                    is_path: site.is_path,
+                    competing: site.competing,
+                },
+            )
+        }
+        Some(_) => None,
+    }
+}
+
 fn classify_file(
     e: &Engine,
     f: &crate::search::FileHits,
     names: &[String],
     collect_heritage: bool,
     resolve_locals: bool,
+    resolve_imports: bool,
 ) -> Option<FileScan> {
     if e.limits.expired() {
         return None;
@@ -1198,6 +1615,7 @@ fn classify_file(
     let mut heritage = Vec::new();
     let mut seen_heritage: HashSet<u32> = HashSet::new();
     let mut local_resolver: Option<LocalResolver<'_>> = None;
+    let mut file_imports: Option<Option<FileImports>> = None;
     for h in f.hits.iter().filter(|h| h.is_match) {
         let line0 = h.line.saturating_sub(1);
         let text = src.line(line0 as usize);
@@ -1291,6 +1709,29 @@ fn classify_file(
                         }
                     }
                 }
+                let mut import_match = None;
+                if resolve_imports
+                    && class.kind != OccKind::Import
+                    && resolved_owner.is_none()
+                    && super_bases.is_empty()
+                    && let Some(t) = &tree
+                {
+                    import_match = resolve_site_import(
+                        e,
+                        &src,
+                        t,
+                        &mut file_imports,
+                        ImportSite {
+                            name: n,
+                            qualifier: qualifier.as_deref(),
+                            start,
+                            end,
+                            is_path,
+                            chained: qualifier_is_chained(text, col, src.lang),
+                            competing: resolve_locals,
+                        },
+                    );
+                }
                 occs.push(Occ {
                     name: ni,
                     line0,
@@ -1298,6 +1739,7 @@ fn classify_file(
                     qualifier,
                     resolved_owner,
                     super_bases,
+                    import_match,
                     path: is_path,
                     in_closure: class.in_closure,
                     value: class.value,
@@ -1488,6 +1930,55 @@ fn attribute_raw(occ: &Occ, f: &FileScan, t: &Info, others: &[Info]) -> Attr {
             return Attr::Other;
         }
         return Attr::Unknown;
+    }
+    if let Some(im) = &occ.import_match {
+        match im {
+            ImportMatch::External => return Attr::Other,
+            ImportMatch::Symbol { path, symbol } | ImportMatch::ModuleFile { path, symbol } => {
+                let matches_target = !t.is_method()
+                    && t.path == *path
+                    && symbol.as_deref().is_none_or(|s| t.name == s);
+                return if matches_target {
+                    Attr::Target
+                } else {
+                    Attr::Other
+                };
+            }
+            ImportMatch::ModuleDir(dir) => {
+                return if !t.is_method() && t.dir == *dir {
+                    Attr::Target
+                } else {
+                    Attr::Other
+                };
+            }
+            ImportMatch::OwnerFile { path, owner } => {
+                if t.owner.as_deref() == Some(owner.as_str()) {
+                    if t.path == *path {
+                        return own(owner);
+                    }
+                    if others
+                        .iter()
+                        .any(|o| o.owner.as_deref() == Some(owner.as_str()) && o.path == *path)
+                        || t.lang != Some(LangId::Rust)
+                    {
+                        return Attr::Other;
+                    }
+                } else if others
+                    .iter()
+                    .any(|o| o.owner.as_deref() == Some(owner.as_str()) && o.path == *path)
+                {
+                    return Attr::Other;
+                }
+            }
+            ImportMatch::DotDirs(dirs) if go => {
+                return if !t.is_method() && (file_dir == t.dir || dirs.contains(&t.dir)) {
+                    Attr::Target
+                } else {
+                    Attr::Other
+                };
+            }
+            ImportMatch::DotDirs(_) => {}
+        }
     }
     match occ.qualifier.as_deref() {
         Some("self" | "this" | "Self" | "cls" | "static" | "$this") => owner_is(&here),
@@ -1685,6 +2176,7 @@ fn sites_for(
         target_is_test: query.target_is_test,
         collect_heritage: false,
         resolve_locals,
+        resolve_imports: true,
     };
     let sc = scan_names(e, &names, query.near, &scan_opts);
     stats.stopped |= sc.stopped;
@@ -1891,6 +2383,8 @@ struct Callee {
     qualifier: Option<String>,
     resolved_owner: Option<String>,
     super_bases: Vec<String>,
+    import_match: Option<ImportMatch>,
+    path: bool,
     call_byte: usize,
     call_end: usize,
     from_macro: bool,
@@ -2060,6 +2554,8 @@ fn scan_rust_macro_callees(root_tt: Node<'_>, src: &Source, s: &Symbol, out: &mu
                                     qualifier: path_qual.clone(),
                                     resolved_owner: None,
                                     super_bases: Vec::new(),
+                                    import_match: None,
+                                    path: path_qual.is_some(),
                                     call_byte: last.start_byte(),
                                     call_end: last.end_byte(),
                                     from_macro: true,
@@ -2095,6 +2591,8 @@ fn scan_rust_macro_callees(root_tt: Node<'_>, src: &Source, s: &Symbol, out: &mu
                                     qualifier: prev_recv.clone(),
                                     resolved_owner: None,
                                     super_bases: Vec::new(),
+                                    import_match: None,
+                                    path: false,
                                     call_byte: member.start_byte(),
                                     call_end: member.end_byte(),
                                     from_macro: true,
@@ -2156,6 +2654,7 @@ fn calls_in(d: &Def) -> (Vec<Callee>, Option<Tree>) {
             } else {
                 None
             };
+            let is_path = cs >= line_start + 2 && &src.data[cs - 2..cs] == b"::";
             push_callee(
                 &mut out,
                 s,
@@ -2165,6 +2664,8 @@ fn calls_in(d: &Def) -> (Vec<Callee>, Option<Tree>) {
                     qualifier: q,
                     resolved_owner: None,
                     super_bases: Vec::new(),
+                    import_match: None,
+                    path: is_path,
                     call_byte: cs,
                     call_end: ce,
                     from_macro: false,
@@ -2205,6 +2706,61 @@ fn resolve_callee<'a>(c: &Callee, caller: &Def, cands: &'a [Def]) -> Vec<&'a Def
             .into_iter()
             .filter(|d| d.info().owner.as_deref() == Some(q))
             .collect();
+    }
+    if let Some(im) = &c.import_match {
+        match im {
+            ImportMatch::External => return Vec::new(),
+            ImportMatch::Symbol { path, symbol } | ImportMatch::ModuleFile { path, symbol } => {
+                let matched: Vec<&Def> = callable
+                    .iter()
+                    .copied()
+                    .filter(|d| {
+                        let info = d.info();
+                        !info.is_method()
+                            && info.path == *path
+                            && symbol.as_deref().is_none_or(|s| info.name == s)
+                    })
+                    .collect();
+                return matched;
+            }
+            ImportMatch::ModuleDir(dir) => {
+                return callable
+                    .iter()
+                    .copied()
+                    .filter(|d| {
+                        let info = d.info();
+                        !info.is_method() && info.dir == *dir
+                    })
+                    .collect();
+            }
+            ImportMatch::OwnerFile { path, owner } => {
+                let matched: Vec<&Def> = callable
+                    .iter()
+                    .copied()
+                    .filter(|d| {
+                        let info = d.info();
+                        info.owner.as_deref() == Some(owner.as_str()) && info.path == *path
+                    })
+                    .collect();
+                if !matched.is_empty() {
+                    return matched;
+                }
+            }
+            ImportMatch::DotDirs(dirs) => {
+                let me_dir = caller.info().dir;
+                let matched: Vec<&Def> = callable
+                    .iter()
+                    .copied()
+                    .filter(|d| {
+                        let info = d.info();
+                        !info.is_method() && (info.dir == me_dir || dirs.contains(&info.dir))
+                    })
+                    .collect();
+                if !matched.is_empty() {
+                    return matched;
+                }
+            }
+        }
     }
     if callable.len() <= 1 {
         return callable;
@@ -2281,6 +2837,38 @@ struct LevelCalls {
     tree: Option<Tree>,
 }
 
+fn def_in_file(e: &Engine, path: &Path, name: &str) -> Vec<Def> {
+    let Ok(canon) = std::fs::canonicalize(path) else {
+        return Vec::new();
+    };
+    if !e.ws.allowed(&canon) {
+        return Vec::new();
+    }
+    let Ok(src) = e.load_text(&canon) else {
+        return Vec::new();
+    };
+    let Some(o) = e.outline(&src) else {
+        return Vec::new();
+    };
+    o.symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.name == name
+                && s.parent.is_none()
+                && (is_callable(s.kind)
+                    || s.kind.is_type_like()
+                    || s.kind == Kind::Property
+                    || s.kind == Kind::Const)
+        })
+        .map(|(i, _)| Def {
+            src: src.clone(),
+            o: o.clone(),
+            i,
+        })
+        .collect()
+}
+
 fn callee_tree(
     e: &Engine,
     root: &Def,
@@ -2323,6 +2911,7 @@ fn callee_tree(
         } in calls
         {
             let mut local_resolver: Option<LocalResolver<'_>> = None;
+            let mut file_imports: Option<Option<FileImports>> = None;
             let mut nodes: Vec<CalleeNode> = Vec::new();
             for mut c in cs {
                 let cands = all.get(&c.name);
@@ -2370,7 +2959,34 @@ fn callee_tree(
                         }
                     }
                 }
-                let defs: Vec<Def> = cands
+                if c.resolved_owner.is_none()
+                    && c.super_bases.is_empty()
+                    && let Some(t) = &tree
+                {
+                    let line_start = caller.src.offset_of_line(c.line0 as usize);
+                    let chained = c.call_byte >= line_start
+                        && qualifier_is_chained(
+                            caller.src.line(c.line0 as usize),
+                            c.call_byte - line_start,
+                            caller.src.lang,
+                        );
+                    c.import_match = resolve_site_import(
+                        e,
+                        &caller.src,
+                        t,
+                        &mut file_imports,
+                        ImportSite {
+                            name: &c.name,
+                            qualifier: c.qualifier.as_deref(),
+                            start: c.call_byte,
+                            end: c.call_end,
+                            is_path: c.path,
+                            chained,
+                            competing: multi_callable,
+                        },
+                    );
+                }
+                let mut defs: Vec<Def> = cands
                     .map(|v| {
                         resolve_callee(&c, &caller, v)
                             .into_iter()
@@ -2378,6 +2994,21 @@ fn callee_tree(
                             .collect()
                     })
                     .unwrap_or_default();
+                if defs.is_empty()
+                    && let Some(
+                        ImportMatch::Symbol {
+                            path: target_path,
+                            symbol: Some(orig),
+                        }
+                        | ImportMatch::ModuleFile {
+                            path: target_path,
+                            symbol: Some(orig),
+                        },
+                    ) = &c.import_match
+                    && orig != &c.name
+                {
+                    defs = def_in_file(e, target_path, orig);
+                }
                 if defs.is_empty() && lvl == 0 {
                     let q = match c.qualifier.as_deref() {
                         Some(q) if !q.is_empty() => format!("{q}.{}", c.name),
@@ -2397,6 +3028,7 @@ fn callee_tree(
                         && n.callee.qualifier == c.qualifier
                         && n.callee.resolved_owner == c.resolved_owner
                         && n.callee.super_bases == c.super_bases
+                        && n.callee.import_match == c.import_match
                         && n.defs.len() == def_keys.len()
                         && n.defs.iter().map(Def::key).eq(def_keys.iter().cloned())
                 }) {
@@ -2646,6 +3278,7 @@ fn impl_candidates(
         target_is_test,
         collect_heritage: true,
         resolve_locals: false,
+        resolve_imports: false,
     };
     let sc = scan_names(e, &names, &exclude.0, &scan_opts);
     *rest += sc.rest_files;

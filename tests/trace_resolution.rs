@@ -1682,3 +1682,1154 @@ pub fn use_wrap(w: Wrap) -> u32 {
     );
     assert!(tuple_rs.contains("w.0.save()"), "{tuple_rs}");
 }
+
+#[test]
+fn t3_js_ts_monorepo_tsconfig_exports_subpath_esm_and_barrel_chase() {
+    let fx = Fx::new("t3-js-monorepo");
+    fx.write(
+        "package.json",
+        r#"{
+  "name": "acme-root",
+  "private": true,
+  "workspaces": ["packages/*", "apps/*"]
+}
+"#,
+    );
+    fx.write(
+        "tsconfig.base.json",
+        r#"{
+  // Base monorepo paths with JSONC comments and trailing commas
+  "compilerOptions": {
+    "baseUrl": ".",
+    /* keep URL string intact: https://example.com//docs */
+    "paths": {
+      "@acme/alias": ["./packages/alias/src/index.ts",],
+      "@acme/alias/*": ["./packages/alias/src/*",],
+    },
+  },
+}
+"#,
+    );
+    fx.write(
+        "apps/web/tsconfig.json",
+        r#"{
+  // Inherits base paths via extensionless relative extends
+  "extends": "../../tsconfig.base",
+  "compilerOptions": {
+    "strict": true,
+  },
+}
+"#,
+    );
+    fx.write(
+        "packages/core/package.json",
+        r#"{
+  "name": "@acme/core",
+  "exports": {
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "import": "./dist/esm/index.js",
+      "require": "./dist/cjs/index.cjs"
+    },
+    "./*": {
+      "types": "./dist/types/*.d.ts",
+      "import": "./dist/esm/*.js"
+    }
+  }
+}
+"#,
+    );
+    fx.write(
+        "packages/core/src/index.ts",
+        "\
+export * from \"./sub\";
+export { orig as aliasedOp } from \"./renamed\";
+export { default as DefaultOp } from \"./default_op\";
+",
+    );
+    fx.write(
+        "packages/core/src/sub.ts",
+        "export { compute } from \"./impl\";\n",
+    );
+    fx.write(
+        "packages/core/src/impl.ts",
+        "export function compute(x: number): number {\n  return x + 1;\n}\n",
+    );
+    fx.write(
+        "packages/core/src/renamed.ts",
+        "export function orig(x: number): number {\n  return x * 2;\n}\n",
+    );
+    fx.write(
+        "packages/core/src/default_op.ts",
+        "export default function defaultOp(x: number): number {\n  return x * 3;\n}\n",
+    );
+    fx.write(
+        "packages/core/src/math.ts",
+        "export function compute(x: number): number {\n  return x + 100;\n}\n",
+    );
+    fx.write(
+        "packages/alias/src/index.ts",
+        "export function compute(x: number): number {\n  return x + 200;\n}\n",
+    );
+    fx.write(
+        "apps/web/package.json",
+        r##"{
+  "name": "@acme/web",
+  "imports": {
+    "#internal/*": "./src/internal/*.ts"
+  }
+}
+"##,
+    );
+    fx.write(
+        "apps/web/src/internal/helper.ts",
+        "export function compute(x: number): number {\n  return x + 300;\n}\n",
+    );
+    fx.write(
+        "apps/web/src/util.ts",
+        "\
+export function compute(x: number): number {
+  return x + 400;
+}
+export function join(a: string, b: string): string {
+  return a + b;
+}
+",
+    );
+    fx.write(
+        "apps/web/src/other_alias.ts",
+        "export function aliasedOp(x: number): number {\n  return x - 1;\n}\n",
+    );
+    fx.write(
+        "apps/web/src/app.ts",
+        "\
+import path from \"node:path\";
+import { compute, aliasedOp, DefaultOp } from \"@acme/core\";
+import * as coreNs from \"@acme/core\";
+
+export function runCore(): number {
+  const p = path.join(\"a\", \"b\");
+  return compute(1) + coreNs.compute(2) + aliasedOp(3) + DefaultOp(4) + p.length;
+}
+",
+    );
+    fx.write(
+        "apps/web/src/alias_caller.ts",
+        "\
+import { compute } from \"@acme/alias\";
+
+export function runAlias(): number {
+  return compute(10);
+}
+",
+    );
+    fx.write(
+        "apps/web/src/esm_caller.ts",
+        "\
+import { compute } from \"./util.js\";
+
+export function runEsm(): number {
+  return compute(20);
+}
+",
+    );
+    fx.write(
+        "apps/web/src/internal_caller.ts",
+        "\
+import { compute } from \"#internal/helper\";
+
+export function runInternal(): number {
+  return compute(30);
+}
+",
+    );
+    fx.write(
+        "apps/web/src/math_caller.ts",
+        "\
+import { compute } from \"@acme/core/math\";
+
+export function runMath(): number {
+  return compute(40);
+}
+",
+    );
+
+    let core_impl = fx.trace(&["packages/core/src/impl.ts#compute"]);
+    assert!(
+        !core_impl.contains("? ["),
+        "no `?` noise expected:\n{core_impl}"
+    );
+    assert!(core_impl.contains("apps/web/src/app.ts"), "{core_impl}");
+    assert!(core_impl.contains("compute(1)"), "{core_impl}");
+    assert!(!core_impl.contains("alias_caller.ts"), "{core_impl}");
+    assert!(!core_impl.contains("esm_caller.ts"), "{core_impl}");
+    assert!(!core_impl.contains("internal_caller.ts"), "{core_impl}");
+    assert!(!core_impl.contains("math_caller.ts"), "{core_impl}");
+
+    let alias_impl = fx.trace(&["packages/alias/src/index.ts#compute"]);
+    assert!(!alias_impl.contains("? ["), "{alias_impl}");
+    assert!(
+        alias_impl.contains("apps/web/src/alias_caller.ts"),
+        "{alias_impl}"
+    );
+    assert!(!alias_impl.contains("apps/web/src/app.ts"), "{alias_impl}");
+    assert!(!alias_impl.contains("esm_caller.ts"), "{alias_impl}");
+
+    let esm_impl = fx.trace(&["apps/web/src/util.ts#compute"]);
+    assert!(!esm_impl.contains("? ["), "{esm_impl}");
+    assert!(
+        esm_impl.contains("apps/web/src/esm_caller.ts"),
+        "{esm_impl}"
+    );
+    assert!(!esm_impl.contains("apps/web/src/app.ts"), "{esm_impl}");
+    assert!(!esm_impl.contains("internal_caller.ts"), "{esm_impl}");
+
+    let internal_impl = fx.trace(&["apps/web/src/internal/helper.ts#compute"]);
+    assert!(!internal_impl.contains("? ["), "{internal_impl}");
+    assert!(
+        internal_impl.contains("apps/web/src/internal_caller.ts"),
+        "{internal_impl}"
+    );
+    assert!(
+        !internal_impl.contains("apps/web/src/app.ts"),
+        "{internal_impl}"
+    );
+
+    let math_impl = fx.trace(&["packages/core/src/math.ts#compute"]);
+    assert!(!math_impl.contains("? ["), "{math_impl}");
+    assert!(
+        math_impl.contains("apps/web/src/math_caller.ts"),
+        "{math_impl}"
+    );
+    assert!(!math_impl.contains("apps/web/src/app.ts"), "{math_impl}");
+
+    let other_alias = fx.trace(&["apps/web/src/other_alias.ts#aliasedOp"]);
+    assert!(
+        !other_alias.contains("apps/web/src/app.ts"),
+        "barrel `export {{ orig as aliasedOp }}` must exclude app.ts from other_alias.ts:\n{other_alias}"
+    );
+
+    let util_join = fx.trace(&["apps/web/src/util.ts#join"]);
+    assert!(
+        !util_join.contains("path.join"),
+        "node:path external receiver must be excluded:\n{util_join}"
+    );
+
+    let callees = fx.trace(&["apps/web/src/app.ts#runCore", "-d", "callees"]);
+    assert!(
+        callees.contains("packages/core/src/impl.ts:1-3")
+            && !callees.contains("(? 5 candidates")
+            && !callees.contains("(? 2 candidates"),
+        "callees must resolve compute through unbuilt exports + 2-hop barrel without ambiguity:\n{callees}"
+    );
+    assert!(
+        callees.contains("packages/core/src/renamed.ts:1-3"),
+        "aliased barrel callee must resolve to renamed.ts#orig:\n{callees}"
+    );
+    assert!(
+        !callees.contains("apps/web/src/util.ts:4-6"),
+        "path.join must not link to workspace util.ts#join:\n{callees}"
+    );
+}
+
+#[test]
+fn t3_python_relative_absolute_type_checking_and_external_suppression() {
+    let fx = Fx::new("t3-python-imports");
+    fx.write(
+        "src/pkg/__init__.py",
+        "\
+def g():
+    return 10
+",
+    );
+    fx.write(
+        "src/pkg/util.py",
+        "\
+class Helper:
+    pass
+
+
+def f():
+    return 1
+
+
+def parse(raw):
+    return raw.strip()
+",
+    );
+    fx.write(
+        "src/pkg/other.py",
+        "\
+def f():
+    return 2
+
+
+def g():
+    return 20
+",
+    );
+    fx.write("src/pkg/sub/__init__.py", "");
+    fx.write(
+        "src/pkg/sub/rel_caller.py",
+        "\
+import json
+from typing import TYPE_CHECKING
+from .. import g
+from .. import util
+from ..util import f
+if TYPE_CHECKING:
+    from ..util import Helper
+
+
+def call_rel(h: \"Helper\"):
+    a = f()
+    b = util.f()
+    c = g()
+    d = json.parse(\"{}\")
+    return (a, b, c, d, h)
+",
+    );
+    fx.write(
+        "src/pkg/sib_caller.py",
+        "\
+from .util import f
+from .other import g
+
+
+def call_sib():
+    return f() + g()
+",
+    );
+    fx.write(
+        "tests/abs_caller.py",
+        "\
+import json
+import pkg.other as po
+from pkg.util import parse
+
+
+def call_abs():
+    x = po.f()
+    y = po.g()
+    z = parse(\" ok \")
+    ext = json.parse(\"ignored\")
+    return (x, y, z, ext)
+",
+    );
+
+    let util_f = fx.trace(&["src/pkg/util.py#f"]);
+    assert!(!util_f.contains("? ["), "{util_f}");
+    assert!(util_f.contains("a = f()"), "{util_f}");
+    assert!(util_f.contains("b = util.f()"), "{util_f}");
+    assert!(util_f.contains("return f() + g()"), "{util_f}");
+    assert!(
+        !util_f.contains("x = po.f()"),
+        "pkg.other alias call must be excluded from pkg.util#f:\n{util_f}"
+    );
+
+    let other_f = fx.trace(&["src/pkg/other.py#f"]);
+    assert!(!other_f.contains("? ["), "{other_f}");
+    assert!(other_f.contains("x = po.f()"), "{other_f}");
+    assert!(!other_f.contains("a = f()"), "{other_f}");
+    assert!(!other_f.contains("b = util.f()"), "{other_f}");
+
+    let init_g = fx.trace(&["src/pkg/__init__.py#g"]);
+    assert!(!init_g.contains("? ["), "{init_g}");
+    assert!(init_g.contains("c = g()"), "{init_g}");
+    assert!(
+        !init_g.contains("return f() + g()"),
+        "from .other import g must be excluded from pkg.__init__.g:\n{init_g}"
+    );
+    assert!(!init_g.contains("y = po.g()"), "{init_g}");
+
+    let parse_out = fx.trace(&["src/pkg/util.py#parse"]);
+    assert!(parse_out.contains("z = parse("), "{parse_out}");
+    assert!(
+        !parse_out.contains("json.parse"),
+        "external import json must suppress json.parse():\n{parse_out}"
+    );
+
+    let helper_refs = fx.trace(&["src/pkg/util.py#Helper", "-d", "refs"]);
+    assert!(
+        helper_refs.contains("src/pkg/sub/rel_caller.py"),
+        "TYPE_CHECKING import must be resolved:\n{helper_refs}"
+    );
+
+    let callees = fx.trace(&["tests/abs_caller.py#call_abs", "-d", "callees"]);
+    assert!(callees.contains("src/pkg/other.py"), "{callees}");
+    assert!(callees.contains("src/pkg/util.py"), "{callees}");
+    assert!(
+        callees.contains("json.parse"),
+        "json.parse must be reported as external callee:\n{callees}"
+    );
+}
+
+#[test]
+fn t3_go_mod_internal_packages_aliases_and_stdlib_suppression() {
+    let fx = Fx::new("t3-go-imports");
+    fx.write("go.mod", "module my/mod\n\ngo 1.22\n");
+    fx.write(
+        "pkg/do.go",
+        "\
+package pkg
+
+func Do() int {
+	return 1
+}
+
+func Marshal(v any) []byte {
+	return nil
+}
+",
+    );
+    fx.write(
+        "other/do.go",
+        "\
+package other
+
+func Do() int {
+	return 2
+}
+",
+    );
+    fx.write(
+        "a/util/run.go",
+        "\
+package util
+
+func Run() int {
+	return 10
+}
+",
+    );
+    fx.write(
+        "b/util/run.go",
+        "\
+package util
+
+func Run() int {
+	return 20
+}
+",
+    );
+    fx.write(
+        "cmd/main.go",
+        "\
+package main
+
+import (
+	\"encoding/json\"
+	\"fmt\"
+	p \"my/mod/pkg\"
+	\"my/mod/other\"
+	\"my/mod/a/util\"
+)
+
+type Logger struct{}
+
+func (Logger) Println(s string) {}
+
+func run(l Logger) int {
+	a := p.Do()
+	b := other.Do()
+	c := util.Run()
+	_, _ = json.Marshal(nil)
+	fmt.Println(\"stdlib\")
+	l.Println(\"workspace\")
+	return a + b + c
+}
+",
+    );
+    fx.write(
+        "cmd/dot.go",
+        "\
+package main
+
+import . \"my/mod/pkg\"
+
+func dotCall() int {
+	return Do()
+}
+",
+    );
+
+    let pkg_do = fx.trace(&["pkg/do.go#Do"]);
+    assert!(!pkg_do.contains("? ["), "{pkg_do}");
+    assert!(pkg_do.contains("a := p.Do()"), "{pkg_do}");
+    assert!(pkg_do.contains("return Do()"), "{pkg_do}");
+    assert!(!pkg_do.contains("b := other.Do()"), "{pkg_do}");
+
+    let a_util_run = fx.trace(&["a/util/run.go#Run"]);
+    assert!(!a_util_run.contains("? ["), "{a_util_run}");
+    assert!(a_util_run.contains("c := util.Run()"), "{a_util_run}");
+
+    let b_util_run = fx.trace(&["b/util/run.go#Run"]);
+    assert!(
+        !b_util_run.contains("c := util.Run()"),
+        "import my/mod/a/util must exclude b/util.Run despite identical package name:\n{b_util_run}"
+    );
+
+    let pkg_marshal = fx.trace(&["pkg/do.go#Marshal"]);
+    assert!(
+        !pkg_marshal.contains("json.Marshal"),
+        "encoding/json stdlib import must suppress json.Marshal:\n{pkg_marshal}"
+    );
+
+    let logger_println = fx.trace(&["cmd/main.go#Logger.Println"]);
+    assert!(!logger_println.contains("? ["), "{logger_println}");
+    assert!(
+        logger_println.contains("l.Println(\"workspace\")"),
+        "{logger_println}"
+    );
+    assert!(
+        !logger_println.contains("fmt.Println"),
+        "fmt stdlib import must suppress fmt.Println:\n{logger_println}"
+    );
+
+    let callees = fx.trace(&["cmd/main.go#run", "-d", "callees"]);
+    assert!(callees.contains("pkg/do.go:3-5"), "{callees}");
+    assert!(callees.contains("other/do.go:3-5"), "{callees}");
+    assert!(callees.contains("a/util/run.go:3-5"), "{callees}");
+    assert!(!callees.contains("b/util/run.go"), "{callees}");
+    assert!(callees.contains("json.Marshal"), "{callees}");
+    assert!(callees.contains("fmt.Println"), "{callees}");
+}
+
+#[test]
+fn t3_rust_use_trees_external_suppression_and_local_shadowing() {
+    let fx = Fx::new("t3-rust-imports");
+    fx.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde_json = \"1\"\n",
+    );
+    fx.write(
+        "src/lib.rs",
+        "pub mod store;\npub mod other;\npub mod parser;\npub mod sub;\npub mod callers;\n",
+    );
+    fx.write(
+        "src/store.rs",
+        "\
+pub struct Store;
+
+impl Store {
+    pub fn save(&self) -> u32 {
+        10
+    }
+}
+
+pub fn save() -> u32 {
+    1
+}
+",
+    );
+    fx.write(
+        "src/other.rs",
+        "\
+pub fn save() -> u32 {
+    2
+}
+
+pub fn baz() -> u32 {
+    99
+}
+",
+    );
+    fx.write(
+        "src/parser.rs",
+        "\
+pub fn from_str(s: &str) -> usize {
+    s.len()
+}
+",
+    );
+    fx.write(
+        "src/sub/mod.rs",
+        "\
+pub mod child;
+
+pub fn baz() -> u32 {
+    7
+}
+",
+    );
+    fx.write(
+        "src/sub/child.rs",
+        "\
+use super::baz;
+
+pub fn call_super() -> u32 {
+    baz()
+}
+",
+    );
+    fx.write(
+        "src/callers.rs",
+        "\
+use crate::store::{self, save, Store};
+use crate::other as other_mod;
+use serde_json as json;
+
+pub fn direct_store_save() -> u32 {
+    save() + store::save()
+}
+
+pub fn call_other_mod() -> u32 {
+    other_mod::save()
+}
+
+pub fn call_external(raw: &str) -> usize {
+    json::from_str(raw)
+}
+
+pub fn local_shadow_beats_external_import(json: &Store) -> u32 {
+    json.save()
+}
+
+pub fn local_shadow_beats_unqualified_import() -> u32 {
+    let save = || 42u32;
+    save()
+}
+",
+    );
+    fx.write(
+        "src/other_caller.rs",
+        "\
+use crate::other::save;
+
+pub fn direct_other_save() -> u32 {
+    save()
+}
+",
+    );
+
+    let store_save = fx.trace(&["src/store.rs:9"]);
+    assert!(
+        store_save.contains("save() + store::save()"),
+        "{store_save}"
+    );
+    assert!(
+        !store_save.contains("other_mod::save()"),
+        "other_mod::save() must be excluded from store::save:\n{store_save}"
+    );
+    assert!(
+        !store_save.contains("direct_other_save"),
+        "use crate::other::save must be excluded from store::save:\n{store_save}"
+    );
+    assert!(
+        store_save.contains("? [21-24] pub fn local_shadow_beats_unqualified_import"),
+        "local let save closure must shadow file import and not be promoted to Target:\n{store_save}"
+    );
+    assert!(
+        store_save.contains("  [5-7] pub fn direct_store_save"),
+        "unshadowed store::save must be Target without `?`:\n{store_save}"
+    );
+
+    let store_method = fx.trace(&["src/store.rs#Store.save"]);
+    assert!(
+        store_method.contains("  [17-19] pub fn local_shadow_beats_external_import")
+            && store_method.contains("json.save()"),
+        "local param `json: &Store` must shadow `use serde_json as json;`:\n{store_method}"
+    );
+
+    let parser_from_str = fx.trace(&["src/parser.rs#from_str"]);
+    assert!(
+        !parser_from_str.contains("json::from_str"),
+        "external `use serde_json as json;` must suppress json::from_str:\n{parser_from_str}"
+    );
+
+    let sub_baz = fx.trace(&["src/sub/mod.rs#baz"]);
+    assert!(!sub_baz.contains("? ["), "{sub_baz}");
+    assert!(sub_baz.contains("src/sub/child.rs"), "{sub_baz}");
+
+    let other_baz = fx.trace(&["src/other.rs#baz"]);
+    assert!(!other_baz.contains("src/sub/child.rs"), "{other_baz}");
+
+    let ext_callees = fx.trace(&["src/callers.rs#call_external", "-d", "callees"]);
+    assert!(
+        !ext_callees.contains("src/parser.rs"),
+        "json::from_str must not resolve to workspace parser::from_str:\n{ext_callees}"
+    );
+    assert!(ext_callees.contains("json.from_str"), "{ext_callees}");
+}
+
+#[test]
+fn t3_multi_worktree_shared_engine_isolation_and_invalidation() {
+    let wt_a = Fx::new("t3-wt-a");
+    let wt_b = Fx::new("t3-wt-b");
+
+    for (wt, mapped_pkg) in [(&wt_a, "alpha"), (&wt_b, "beta")] {
+        wt.write(
+            "tsconfig.json",
+            &format!(
+                r#"{{
+  "compilerOptions": {{
+    "baseUrl": ".",
+    "paths": {{
+      "@acme/core": ["./packages/{mapped_pkg}/src/index.ts"]
+    }}
+  }}
+}}
+"#
+            ),
+        );
+        wt.write(
+            "packages/alpha/src/index.ts",
+            "export function compute(x: number): number {\n  return x + 1;\n}\n",
+        );
+        wt.write(
+            "packages/beta/src/index.ts",
+            "export function compute(x: number): number {\n  return x + 2;\n}\n",
+        );
+        wt.write(
+            "src/app.ts",
+            "import { compute } from \"@acme/core\";\nexport function run(): number {\n  return compute(5);\n}\n",
+        );
+    }
+
+    let ws = Workspace::new(vec![wt_a.dir.clone(), wt_b.dir.clone()], false, false).unwrap();
+    let shared = Engine::new(ws, Config::default());
+
+    let run_trace = |base: &PathBuf, target: &str| {
+        let scoped = shared.scoped(Some(base.to_str().unwrap())).unwrap();
+        trace(
+            &scoped,
+            &TraceRequest {
+                target: target.to_string(),
+                direction: Direction::Callers,
+                depth: 1,
+                budget: None,
+            },
+        )
+    };
+
+    let a_alpha = run_trace(&wt_a.dir, "packages/alpha/src/index.ts#compute");
+    let a_beta = run_trace(&wt_a.dir, "packages/beta/src/index.ts#compute");
+    let b_alpha = run_trace(&wt_b.dir, "packages/alpha/src/index.ts#compute");
+    let b_beta = run_trace(&wt_b.dir, "packages/beta/src/index.ts#compute");
+
+    assert!(!a_alpha.contains("? ["), "{a_alpha}");
+    assert!(a_alpha.contains("src/app.ts"), "{a_alpha}");
+    assert!(!a_beta.contains("src/app.ts"), "{a_beta}");
+
+    assert!(!b_beta.contains("? ["), "{b_beta}");
+    assert!(b_beta.contains("src/app.ts"), "{b_beta}");
+    assert!(!b_alpha.contains("src/app.ts"), "{b_alpha}");
+
+    wt_a.write(
+        "tsconfig.json",
+        r#"{
+  // updated mapping to beta
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@acme/core": ["./packages/beta/src/index.ts"]
+    }
+  }
+}
+"#,
+    );
+
+    let a_alpha_after = run_trace(&wt_a.dir, "packages/alpha/src/index.ts#compute");
+    let a_beta_after = run_trace(&wt_a.dir, "packages/beta/src/index.ts#compute");
+    assert!(
+        !a_alpha_after.contains("src/app.ts"),
+        "edited tsconfig must invalidate cached manifest:\n{a_alpha_after}"
+    );
+    assert!(
+        !a_beta_after.contains("? [") && a_beta_after.contains("src/app.ts"),
+        "edited tsconfig must resolve @acme/core to beta:\n{a_beta_after}"
+    );
+}
+
+#[test]
+fn t3_bounded_cyclic_tsconfig_and_cyclic_barrels() {
+    let fx = Fx::new("t3-cycles");
+    fx.write("tsconfig.a.json", r#"{"extends": "./tsconfig.b.json"}"#);
+    fx.write("tsconfig.b.json", r#"{"extends": "./tsconfig.a.json"}"#);
+    fx.write("tsconfig.json", r#"{"extends": "./tsconfig.a.json"}"#);
+    fx.write("src/barrel_a.ts", "export * from \"./barrel_b\";\n");
+    fx.write("src/barrel_b.ts", "export * from \"./barrel_a\";\n");
+    fx.write(
+        "src/real.ts",
+        "export function targetFn(): number {\n  return 1;\n}\n",
+    );
+    fx.write(
+        "src/other.ts",
+        "export function targetFn(): number {\n  return 2;\n}\n",
+    );
+    fx.write(
+        "src/caller.ts",
+        "\
+import { targetFn } from \"./barrel_a\";
+
+export function useCycle(): number {
+  return targetFn();
+}
+",
+    );
+
+    let out = fx.trace(&["src/real.ts#targetFn"]);
+    assert!(out.contains("==> callers of targetFn"), "{out}");
+}
+
+#[test]
+fn t3_built_dist_monorepo_and_cjs_class_and_unresolved_alias_safety() {
+    let fx = Fx::new("t3-built-dist-cjs");
+    fx.write(
+        "package.json",
+        r#"{
+  "name": "built-root",
+  "private": true,
+  "workspaces": ["packages/*", "apps/*"]
+}
+"#,
+    );
+    fx.write(
+        "packages/core/package.json",
+        r#"{
+  "name": "@built/core",
+  "exports": {
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "import": "./dist/esm/index.js"
+    }
+  }
+}
+"#,
+    );
+    fx.write(
+        "packages/core/src/index.ts",
+        "export function compute(x: number): number {\n  return x + 1;\n}\n",
+    );
+    fx.write(
+        "packages/core/dist/esm/index.js",
+        "export function compute(x) {\n  return x + 1;\n}\n",
+    );
+    fx.write(
+        "packages/core/dist/types/index.d.ts",
+        "export declare function compute(x: number): number;\n",
+    );
+    fx.write(
+        "packages/other/src/index.ts",
+        "export function compute(x: number): number {\n  return x + 2;\n}\n",
+    );
+    fx.write(
+        "apps/web/src/util.ts",
+        "export function compute(x: number): number {\n  return x + 3;\n}\n",
+    );
+    fx.write(
+        "apps/web/src/util.js",
+        "export function compute(x) {\n  return x + 3;\n}\n",
+    );
+    fx.write(
+        "apps/web/src/store.js",
+        "\
+class Store {
+  static save() {
+    return 1;
+  }
+}
+module.exports = Store;
+",
+    );
+    fx.write(
+        "apps/web/src/other_store.js",
+        "\
+class Store {
+  static save() {
+    return 2;
+  }
+}
+module.exports = Store;
+",
+    );
+    fx.write(
+        "apps/web/src/barrel.ts",
+        "export { default } from \"./widget\";\n",
+    );
+    fx.write(
+        "apps/web/src/widget.ts",
+        "export default class Widget {\n  static render(): number {\n    return 1;\n  }\n}\n",
+    );
+    fx.write(
+        "apps/web/src/other_widget.ts",
+        "export default class Widget {\n  static render(): number {\n    return 2;\n  }\n}\n",
+    );
+    fx.write(
+        "apps/web/src/app.ts",
+        "\
+import { compute } from \"@built/core\";
+import { compute as esmCompute } from \"./util.js\";
+import Widget from \"./barrel\";
+
+export function run(): number {
+  return compute(1) + esmCompute(2) + Widget.render();
+}
+",
+    );
+    fx.write(
+        "apps/web/src/esm_direct.ts",
+        "\
+import { compute } from \"./util.js\";
+
+export function runEsm(): number {
+  return compute(5);
+}
+",
+    );
+    fx.write(
+        "apps/web/src/cjs_caller.js",
+        "\
+const Store = require(\"./store\");
+
+function persist() {
+  return Store.save();
+}
+",
+    );
+    fx.write(
+        "apps/web/src/unconfigured_alias.ts",
+        "\
+import { compute } from \"@/utils\";
+
+export function viaAlias(): number {
+  return compute(9);
+}
+",
+    );
+
+    let core_src = fx.trace(&["packages/core/src/index.ts#compute"]);
+    assert!(
+        core_src.contains("apps/web/src/app.ts")
+            && core_src.contains("  [5-7] export function run(): number"),
+        "built dist/esm/index.js on disk must still resolve to packages/core/src/index.ts:\n{core_src}"
+    );
+    assert!(
+        core_src.contains("apps/web/src/unconfigured_alias.ts"),
+        "unconfigured @/utils path alias must stay `?` (not dropped as External):\n{core_src}"
+    );
+
+    let util_ts = fx.trace(&["apps/web/src/util.ts#compute"]);
+    assert!(
+        util_ts.contains("apps/web/src/esm_direct.ts")
+            && util_ts.contains("  [3-5] export function runEsm(): number"),
+        "./util.js must prefer sibling util.ts over built util.js:\n{util_ts}"
+    );
+
+    let cjs_store = fx.trace(&["apps/web/src/store.js#Store.save"]);
+    assert!(!cjs_store.contains("? ["), "{cjs_store}");
+    assert!(
+        cjs_store.contains("apps/web/src/cjs_caller.js") && cjs_store.contains("Store.save()"),
+        "CJS `const Store = require(\"./store\"); Store.save()` must match Store.save:\n{cjs_store}"
+    );
+    let other_store = fx.trace(&["apps/web/src/other_store.js#Store.save"]);
+    assert!(!other_store.contains("cjs_caller.js"), "{other_store}");
+
+    let widget_render = fx.trace(&["apps/web/src/widget.ts#Widget.render"]);
+    assert!(!widget_render.contains("? ["), "{widget_render}");
+    assert!(widget_render.contains("Widget.render()"), "{widget_render}");
+    let other_widget = fx.trace(&["apps/web/src/other_widget.ts#Widget.render"]);
+    assert!(!other_widget.contains("Widget.render()"), "{other_widget}");
+}
+
+#[test]
+fn t3_workspace_boundary_blocks_out_of_workspace_relative_imports() {
+    let outside = Fx::new("t3-outside-secret");
+    outside.write(
+        "secret.ts",
+        "export function secret(): number {\n  return 999;\n}\n",
+    );
+    let fx = Fx::new("t3-ws-boundary");
+    let rel_escape = format!(
+        "../../{}/secret.ts",
+        outside.dir.file_name().unwrap().to_str().unwrap()
+    );
+    fx.write(
+        "src/local.ts",
+        "export function alias(): number {\n  return 1;\n}\n",
+    );
+    fx.write(
+        "src/app.ts",
+        &format!(
+            "import {{ secret as alias }} from \"{rel_escape}\";\nexport function run(): number {{\n  return alias();\n}}\n"
+        ),
+    );
+
+    let callees = fx.trace(&["src/app.ts#run", "-d", "callees"]);
+    assert!(
+        !callees.contains("secret.ts") && !callees.contains("export function secret"),
+        "out-of-workspace import must never read or resolve outside workspace:\n{callees}"
+    );
+}
+
+#[test]
+fn t3_rust_inline_mod_tests_super_self_and_unknown_crate_safety() {
+    let fx = Fx::new("t3-rust-inline-mod");
+    fx.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmy_ext_dep = \"1\"\n",
+    );
+    fx.write("src/lib.rs", "pub mod foo;\npub mod other;\n");
+    fx.write(
+        "src/foo.rs",
+        "\
+pub fn target_op() -> u32 {
+    1
+}
+
+mod helpers {
+    pub fn helper_op() -> u32 {
+        2
+    }
+}
+
+pub fn via_self() -> u32 {
+    self::target_op() + helpers::helper_op()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::target_op;
+    use super::helpers::helper_op;
+
+    #[test]
+    fn tests_super_target() {
+        let _ = target_op();
+        let _ = super::target_op();
+        let _ = helper_op();
+    }
+}
+",
+    );
+    fx.write(
+        "src/other.rs",
+        "\
+pub fn target_op() -> u32 {
+    9
+}
+
+pub fn helper_op() -> u32 {
+    9
+}
+
+pub fn dep_call() -> u32 {
+    my_ext_dep::target_op()
+}
+
+pub fn unknown_crate_call() -> u32 {
+    unlisted_sibling::target_op()
+}
+",
+    );
+
+    let foo_target = fx.trace(&["src/foo.rs#target_op"]);
+    assert!(
+        foo_target.contains("  [11-13] pub fn via_self() -> u32"),
+        "self::target_op() must resolve to src/foo.rs#target_op:\n{foo_target}"
+    );
+    assert!(
+        foo_target.contains("tests_super_target") && !foo_target.contains("? [20-25]"),
+        "mod tests `use super::target_op` must resolve to src/foo.rs#target_op without `?`:\n{foo_target}"
+    );
+    assert!(
+        !foo_target.contains("my_ext_dep::target_op()"),
+        "Cargo.toml [dependencies] crate must be suppressed as External:\n{foo_target}"
+    );
+
+    let other_target = fx.trace(&["src/other.rs#target_op"]);
+    assert!(
+        !other_target.contains("tests_super_target") && !other_target.contains("via_self"),
+        "src/foo.rs mod tests and self:: calls must be excluded from src/other.rs#target_op:\n{other_target}"
+    );
+    assert!(
+        other_target.contains("unknown_crate_call"),
+        "undeclared unknown crate must stay `?` (not dropped as External):\n{other_target}"
+    );
+
+    let helper_target = fx.trace(&["src/foo.rs#helpers.helper_op"]);
+    assert!(
+        helper_target.contains("via_self") && helper_target.contains("tests_super_target"),
+        "inline mod helpers::helper_op must resolve from both outer and mod tests:\n{helper_target}"
+    );
+}
+
+#[test]
+fn t3_python_reexported_class_dotted_module_wildcard_and_unknown_root() {
+    let fx = Fx::new("t3-py-reexport-wild");
+    fx.write("src/pkg/__init__.py", "from .client import Client\n");
+    fx.write(
+        "src/pkg/client.py",
+        "\
+class Client:
+    @staticmethod
+    def fetch():
+        return 1
+",
+    );
+    fx.write(
+        "src/pkg/other_client.py",
+        "\
+class Client:
+    @staticmethod
+    def fetch():
+        return 2
+",
+    );
+    fx.write("src/pkg/sub/__init__.py", "from .impl import compute\n");
+    fx.write("src/pkg/sub/impl.py", "def compute():\n    return 10\n");
+    fx.write(
+        "src/pkg/wild/__init__.py",
+        "from .hidden import compute\nfrom .more import *\n",
+    );
+    fx.write("src/pkg/wild/hidden.py", "def compute():\n    return 20\n");
+    fx.write("src/pkg/wild/more.py", "def extra():\n    return 30\n");
+    fx.write("src/pkg/wild/other_mod.py", "def extra():\n    return 40\n");
+    fx.write(
+        "src/app.py",
+        "\
+import pkg.sub
+from pkg import Client
+from pkg.wild import extra
+import backend.custom
+
+
+def run():
+    a = Client.fetch()
+    b = pkg.sub.compute()
+    c = extra()
+    d = backend.custom.extra()
+    return (a, b, c, d)
+",
+    );
+
+    let client_fetch = fx.trace(&["src/pkg/client.py#Client.fetch"]);
+    assert!(!client_fetch.contains("? ["), "{client_fetch}");
+    assert!(
+        client_fetch.contains("a = Client.fetch()"),
+        "{client_fetch}"
+    );
+    let other_fetch = fx.trace(&["src/pkg/other_client.py#Client.fetch"]);
+    assert!(!other_fetch.contains("a = Client.fetch()"), "{other_fetch}");
+
+    let sub_compute = fx.trace(&["src/pkg/sub/impl.py#compute"]);
+    assert!(!sub_compute.contains("? ["), "{sub_compute}");
+    assert!(
+        sub_compute.contains("b = pkg.sub.compute()"),
+        "{sub_compute}"
+    );
+    let wild_compute = fx.trace(&["src/pkg/wild/hidden.py#compute"]);
+    assert!(
+        !wild_compute.contains("b = pkg.sub.compute()"),
+        "{wild_compute}"
+    );
+
+    let wild_extra = fx.trace(&["src/pkg/wild/more.py#extra"]);
+    assert!(
+        wild_extra.contains("c = extra()"),
+        "wildcard `from .more import *` must not drop legitimate caller in more.py:\n{wild_extra}"
+    );
+    assert!(
+        wild_extra.contains("d = backend.custom.extra()"),
+        "unknown absolute package `backend.custom` must stay `?` (not dropped as External):\n{wild_extra}"
+    );
+}

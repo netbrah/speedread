@@ -6,6 +6,7 @@ pub mod context;
 pub mod descriptions;
 pub mod diff;
 pub mod engine;
+pub mod imports;
 pub mod json;
 pub mod lang;
 pub mod macos;

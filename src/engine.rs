@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
+use crate::imports::{MANIFEST_CACHE_BYTES, ManifestEntry, ManifestKey};
 use crate::lang::LangId;
 use crate::outline::{self, Outline};
 use crate::source::{BigFile, MAX_IN_MEMORY, MAX_PARSE, Source, Stamp};
@@ -194,6 +195,7 @@ struct Shared {
     big_snaps: Mutex<Lru<u64, BigSnap>>,
     files: Mutex<FileListCache>,
     sent_ranges: Mutex<SentRangeMap>,
+    manifests: Mutex<Lru<ManifestKey, Arc<ManifestEntry>>>,
 }
 
 /// A workspace view plus shared state. [`Engine::scoped`] makes a view with a
@@ -223,6 +225,7 @@ impl Engine {
             big_snaps: Mutex::new(Lru::new(1024)),
             files: Mutex::new(None),
             sent_ranges: Mutex::new(Lru::new(SENT_RANGE_CAP)),
+            manifests: Mutex::new(Lru::new(MANIFEST_CACHE_BYTES)),
         };
         Engine {
             ws,
@@ -524,6 +527,16 @@ impl Engine {
         guard
             .get(&key)
             .is_some_and(|ranges| range_covered(&ranges, start, end))
+    }
+
+    pub(crate) fn manifest_get(&self, key: &ManifestKey) -> Option<Arc<ManifestEntry>> {
+        self.shared.manifests.lock().get(key)
+    }
+
+    pub(crate) fn manifest_insert(&self, key: ManifestKey, entry: Arc<ManifestEntry>, cost: usize) {
+        if cost <= MANIFEST_CACHE_BYTES {
+            self.shared.manifests.lock().insert(key, entry, cost);
+        }
     }
 
     /// Relative paths of all files under the base (cached briefly), for
