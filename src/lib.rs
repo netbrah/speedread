@@ -13,6 +13,7 @@ pub mod map;
 pub mod outline;
 pub mod read;
 pub mod render;
+pub mod resolve_local;
 pub mod search;
 pub mod server;
 pub mod source;

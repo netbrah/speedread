@@ -613,3 +613,41 @@ def make_local():
     assert!(out.contains("JsonCodec"), "{out}");
     assert!(out.contains("LocalCodec"), "{out}");
 }
+
+#[test]
+fn js_ts_object_shorthand_destructuring_and_param_field_storage() {
+    let fx = Fx::new("js-ts-shorthand");
+    std::fs::write(
+        fx.dir.join("src/hooks.ts"),
+        "\
+export function onEvent() {}
+
+export function bundle() {
+  return { onEvent };
+}
+
+export function extract(bag: { onEvent: () => void }) {
+  const { onEvent } = bag;
+  return onEvent;
+}
+
+export class Holder {
+  onEvent: () => void;
+  constructor(onEvent: () => void) {
+    this.onEvent = onEvent;
+  }
+}
+",
+    )
+    .unwrap();
+
+    let out = fx.trace(&["src/hooks.ts#onEvent"]);
+    assert_eq!(
+        site(&out, 4),
+        Some("4\treturn { onEvent };  → assigned"),
+        "{out}"
+    );
+    assert_eq!(site(&out, 8), None, "{out}");
+    assert_eq!(site(&out, 9), None, "{out}");
+    assert_eq!(site(&out, 15), None, "{out}");
+}

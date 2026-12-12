@@ -1,13 +1,14 @@
 //! `trace`: how symbols connect — callers, callees, references and
 //! implementations.
 //!
-//! Resolution is syntactic. A word search finds candidate lines; tree-sitter
-//! classifies each occurrence (call, reference or import — comments and
-//! strings are dropped); outlines attribute it to its enclosing function.
-//! Definitions that share a name are told apart where syntax allows
-//! (`Type::f`, `self.f`, Go packages, the enclosing class, the defining file)
-//! and sites that stay ambiguous are marked `?`. There is no type inference:
-//! `x.f()` on an unknown receiver matches every `f`.
+//! Resolution is syntactic with on-demand single-file local receiver
+//! disambiguation. A word search finds candidate lines; tree-sitter classifies
+//! each occurrence (call, reference or import — comments and strings are
+//! dropped); outlines attribute it to its enclosing function. Definitions that
+//! share a name are told apart using syntax (`Type::f`, `self.f`, Go packages,
+//! the enclosing class, the defining file) plus local receiver types and
+//! `super` base classes inferred on the fly from the file's syntax tree; sites
+//! whose receiver remains unknown are marked `?`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ use tree_sitter::{Node, Tree};
 use crate::engine::Engine;
 use crate::lang::LangId;
 use crate::outline::{Kind, Outline, Symbol};
+use crate::resolve_local::{LocalResolver, ResolvedReceiver};
 use crate::source::Source;
 use crate::util::plural;
 use crate::walk;
@@ -270,9 +272,13 @@ fn load_outline(e: &Engine, p: &str) -> Result<(Arc<Source>, Arc<Outline>), Stri
         Err(PathError::NoBase(msg)) => return Err(format!("{p}: {msg}")),
     };
     let src = e.load_text(&path).map_err(|x| format!("{p}: {x}"))?;
-    let o = e
-        .outline(&src)
-        .ok_or_else(|| format!("{p}: no symbols (unsupported language)"))?;
+    let o = e.outline(&src).ok_or_else(|| {
+        if src.lang.is_some() && e.limits.stopped().is_some() {
+            format!("{p}: symbol outline interrupted by request limit")
+        } else {
+            format!("{p}: no symbols (unsupported language)")
+        }
+    })?;
     Ok((src, o))
 }
 
@@ -615,6 +621,20 @@ fn bound_locally(node: Node<'_>, data: &[u8], name: &[u8]) -> bool {
                 return true;
             }
         }
+        if matches!(n.kind(), "for_statement" | "for_in_statement")
+            && let Some(lhs) = n.child_by_field_name("left")
+            && lhs.id() != child.id()
+            && binds(lhs, data, name)
+        {
+            return true;
+        }
+        if n.kind() == "for_expression"
+            && let Some(pat) = n.child_by_field_name("pattern")
+            && pat.id() != child.id()
+            && binds(pat, data, name)
+        {
+            return true;
+        }
         // Statements before this one in the same block.
         let mut c = n.walk();
         for (seen, sib) in n.named_children(&mut c).enumerate() {
@@ -674,13 +694,30 @@ fn callee_text(call: Node<'_>, data: &[u8]) -> String {
 
 /// A non-call mention in a value position: argument, right-hand side, field
 /// value or returned expression.
-fn value_use(node: Node<'_>, data: &[u8], start: usize, end: usize) -> Option<ValueUse> {
-    // `Set<number>`, `x as never`, `T = never`: a type that shares the name.
+fn value_use(
+    node: Node<'_>,
+    data: &[u8],
+    start: usize,
+    end: usize,
+    lang: Option<LangId>,
+) -> Option<ValueUse> {
+    if node.kind() == "shorthand_property_identifier_pattern" {
+        return None;
+    }
     let mut cur = Some(node);
     for _ in 0..4 {
         let Some(n) = cur else { break };
         let k = n.kind();
-        if k.contains("type") {
+        if k.contains("type")
+            || matches!(
+                k,
+                "object_pattern"
+                    | "array_pattern"
+                    | "pair_pattern"
+                    | "tuple_pattern"
+                    | "struct_pattern"
+            )
+        {
             return None;
         }
         if k.contains("argument") || CALL_KINDS.contains(&k) {
@@ -688,8 +725,6 @@ fn value_use(node: Node<'_>, data: &[u8], start: usize, end: usize) -> Option<Va
         }
         cur = n.parent();
     }
-    // Climb through wrappers and paths that end with the name (`&f`, `m::f`,
-    // `self.f`).
     let mut v = node;
     for _ in 0..6 {
         let p = v.parent()?;
@@ -711,6 +746,9 @@ fn value_use(node: Node<'_>, data: &[u8], start: usize, end: usize) -> Option<Va
     }
     let p = v.parent()?;
     let k = p.kind();
+    if is_js_like(lang) && v.kind() == "shorthand_property_identifier" && k == "object" {
+        return Some(ValueUse::Assigned);
+    }
     if k.contains("argument") {
         let mut cur = Some(p);
         for _ in 0..3 {
@@ -849,8 +887,8 @@ fn classify(
         }
         cur = n.parent();
     }
-    let value =
-        value_use(node, data, start, end).filter(|_| !bound_locally(node, data, &data[start..end]));
+    let value = value_use(node, data, start, end, lang)
+        .filter(|_| !bound_locally(node, data, &data[start..end]));
     Some(class(OccKind::Ref, value))
 }
 
@@ -952,10 +990,16 @@ fn textual_call(line: &[u8], mut k: usize) -> bool {
 /// `ident->name` / Lua's `ident:name`.
 fn qualifier_before(line: &[u8], col: usize, lang: Option<LangId>) -> Option<String> {
     let lua = matches!(lang, Some(LangId::Lua | LangId::Luau));
+    let php = lang == Some(LangId::Php);
     let mut k = col;
-    if k >= 2 && matches!(&line[k - 2..k], b"::" | b"->" | b"?.") {
+    if php && k >= 3 && &line[k - 3..k] == b"?->" {
+        k -= 3;
+    } else if k >= 2 && matches!(&line[k - 2..k], b"::" | b"->" | b"?.") {
         k -= 2;
-    } else if k >= 1 && (line[k - 1] == b'.' || (lua && line[k - 1] == b':')) {
+    } else if k >= 1
+        && ((!php && line[k - 1] == b'.' && !(k >= 2 && line[k - 2] == b'.'))
+            || (lua && line[k - 1] == b':' && !(k >= 2 && line[k - 2] == b':')))
+    {
         k -= 1;
     } else {
         return None;
@@ -993,6 +1037,8 @@ struct Occ {
     line0: u32,
     kind: OccKind,
     qualifier: Option<String>,
+    resolved_owner: Option<String>,
+    super_bases: Vec<String>,
     /// The qualifier is a path segment (`m::name`), not a receiver.
     path: bool,
     in_closure: bool,
@@ -1025,19 +1071,19 @@ struct Scanned {
 /// Line predicate applied to textual matches before parsing.
 type LineFilter = dyn Fn(&[u8]) -> bool + Sync;
 
+struct ScanOpts<'a> {
+    max_files: usize,
+    keep_line: Option<&'a LineFilter>,
+    target_is_test: bool,
+    collect_heritage: bool,
+    resolve_locals: bool,
+}
+
 /// Occurrences of any of `names` (definitions, comments and strings
 /// excluded). Candidate files are ordered non-test first, then by closeness
 /// to `near`; only the first `max_files` are parsed and classified, so the
 /// cost follows the output budget rather than the repository size.
-fn scan_names(
-    e: &Engine,
-    names: &[String],
-    near: &Path,
-    max_files: usize,
-    keep_line: Option<&LineFilter>,
-    target_is_test: bool,
-    collect_heritage: bool,
-) -> Scanned {
+fn scan_names(e: &Engine, names: &[String], near: &Path, opts: &ScanOpts<'_>) -> Scanned {
     let Some(matcher) = word_matcher(names) else {
         return Scanned {
             files: Vec::new(),
@@ -1047,8 +1093,6 @@ fn scan_names(
         };
     };
     let root = e.ws.lookup_root(near);
-    // The definition lookup for these names has usually walked the tree
-    // already; its complete list of files stands in for a second walk.
     let known = e
         .limits
         .mentions(&root, &crate::search::word_pattern(names))
@@ -1056,14 +1100,12 @@ fn scan_names(
     let key = |p: &Path| {
         let disp = e.ws.display(p);
         (
-            !target_is_test && is_test_path(&disp),
+            !opts.target_is_test && is_test_path(&disp),
             std::cmp::Reverse(proximity(p, near)),
         )
     };
     let sc = match known {
         Some(m) => {
-            // Nearest first, so a scan that reaches its line limit has kept
-            // the files the answer would have shown anyway.
             let mut files: Vec<&PathBuf> = m.files.iter().collect();
             files.sort_by_cached_key(|p| (key(p), p.as_path()));
             let files: Vec<PathBuf> = files.into_iter().cloned().collect();
@@ -1072,7 +1114,7 @@ fn scan_names(
         None => crate::search::scan(e, &[root], &[], &matcher, 0, MAX_SITES),
     };
     let mut hits = sc.files;
-    if let Some(keep) = keep_line {
+    if let Some(keep) = opts.keep_line {
         hits.retain(|f| f.hits.iter().any(|h| h.is_match && keep(&h.text)));
     }
     hits.sort_by(|a, b| {
@@ -1080,10 +1122,10 @@ fn scan_names(
             .cmp(&key(&b.path))
             .then_with(|| a.path.cmp(&b.path))
     });
-    let n = hits.len().min(max_files.max(1));
+    let n = hits.len().min(opts.max_files.max(1));
     let files: Vec<FileScan> = hits[..n]
         .par_iter()
-        .filter_map(|f| classify_file(e, f, names, collect_heritage))
+        .filter_map(|f| classify_file(e, f, names, opts.collect_heritage, opts.resolve_locals))
         .collect();
     Scanned {
         files,
@@ -1093,11 +1135,53 @@ fn scan_names(
     }
 }
 
+fn qualifier_is_chained(line: &[u8], col: usize, lang: Option<LangId>) -> bool {
+    let lua = matches!(lang, Some(LangId::Lua | LangId::Luau));
+    let php = lang == Some(LangId::Php);
+    let mut k = col;
+    if php && k >= 3 && &line[k - 3..k] == b"?->" {
+        k -= 3;
+    } else if k >= 2 && matches!(&line[k - 2..k], b"::" | b"->" | b"?.") {
+        k -= 2;
+    } else if k >= 1
+        && ((!php && line[k - 1] == b'.' && !(k >= 2 && line[k - 2] == b'.'))
+            || (lua && line[k - 1] == b':' && !(k >= 2 && line[k - 2] == b':')))
+    {
+        k -= 1;
+    } else {
+        return false;
+    }
+    if k > 0 && line[k - 1] == b'>' {
+        let mut depth = 0i32;
+        while k > 0 {
+            k -= 1;
+            match line[k] {
+                b'>' => depth += 1,
+                b'<' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    while k > 0 && (is_word(line[k - 1]) || line[k - 1] == b'$') {
+        k -= 1;
+    }
+    while k > 0 && matches!(line[k - 1], b' ' | b'\t') {
+        k -= 1;
+    }
+    k > 0 && matches!(line[k - 1], b'.' | b':' | b'>')
+}
+
 fn classify_file(
     e: &Engine,
     f: &crate::search::FileHits,
     names: &[String],
     collect_heritage: bool,
+    resolve_locals: bool,
 ) -> Option<FileScan> {
     if e.limits.expired() {
         return None;
@@ -1113,6 +1197,7 @@ fn classify_file(
     let mut occs = Vec::new();
     let mut heritage = Vec::new();
     let mut seen_heritage: HashSet<u32> = HashSet::new();
+    let mut local_resolver: Option<LocalResolver<'_>> = None;
     for h in f.hits.iter().filter(|h| h.is_match) {
         let line0 = h.line.saturating_sub(1);
         let text = src.line(line0 as usize);
@@ -1174,12 +1259,46 @@ fn classify_file(
                         heritage.push(def);
                     }
                 }
+                let qualifier = qualifier_before(text, col, src.lang);
+                let is_path = col >= 2 && &text[col - 2..col] == b"::";
+                let mut resolved_owner = None;
+                let mut super_bases = Vec::new();
+                let needs_local_recv = resolve_locals
+                    && class.kind != OccKind::Import
+                    && qualifier.as_deref().is_some_and(|q| {
+                        !matches!(q, "self" | "this" | "Self" | "cls" | "static" | "$this")
+                    });
+                if needs_local_recv && let (Some(t), Some(lang)) = (&tree, src.lang) {
+                    let res = local_resolver
+                        .get_or_insert_with(|| LocalResolver::new(lang, t, &src.data));
+                    match res.resolve_receiver(start, end) {
+                        ResolvedReceiver::Owner(ow) => resolved_owner = Some(ow),
+                        ResolvedReceiver::Super(bases) => super_bases = bases,
+                        ResolvedReceiver::UnresolvedMember => {}
+                        ResolvedReceiver::NoMemberAst => {
+                            if (lang != LangId::Ruby && qualifier.as_deref() == Some("super"))
+                                || (lang == LangId::CSharp && qualifier.as_deref() == Some("base"))
+                                || (lang == LangId::Php && qualifier.as_deref() == Some("parent"))
+                            {
+                                super_bases = res.super_bases(start);
+                            } else if !is_path
+                                && let Some(q) = qualifier.as_deref()
+                                && !q.is_empty()
+                                && !qualifier_is_chained(text, col, src.lang)
+                            {
+                                resolved_owner = res.resolve_ident_owner(q, start);
+                            }
+                        }
+                    }
+                }
                 occs.push(Occ {
                     name: ni,
                     line0,
                     kind: class.kind,
-                    qualifier: qualifier_before(text, col, src.lang),
-                    path: col >= 2 && &text[col - 2..col] == b"::",
+                    qualifier,
+                    resolved_owner,
+                    super_bases,
+                    path: is_path,
                     in_closure: class.in_closure,
                     value: class.value,
                 });
@@ -1343,6 +1462,33 @@ fn attribute_raw(occ: &Occ, f: &FileScan, t: &Info, others: &[Info]) -> Attr {
         }
     };
     let file_dir = f.src.path.parent().unwrap_or(Path::new(""));
+    if let Some(owner) = occ.resolved_owner.as_deref() {
+        if t.owner.as_deref() == Some(owner) {
+            return own(owner);
+        }
+        if others.iter().any(|o| o.owner.as_deref() == Some(owner)) {
+            return Attr::Other;
+        }
+        if go && !t.is_method() {
+            return Attr::Other;
+        }
+        return Attr::Unknown;
+    }
+    if !occ.super_bases.is_empty() {
+        if let Some(w) = t.owner.as_deref()
+            && occ.super_bases.iter().any(|b| b == w)
+        {
+            return own(w);
+        }
+        if others.iter().any(|o| {
+            o.owner
+                .as_deref()
+                .is_some_and(|w| occ.super_bases.iter().any(|b| b == w))
+        }) {
+            return Attr::Other;
+        }
+        return Attr::Unknown;
+    }
     match occ.qualifier.as_deref() {
         Some("self" | "this" | "Self" | "cls" | "static" | "$this") => owner_is(&here),
         Some("super") => Attr::Unknown,
@@ -1497,11 +1643,25 @@ impl Group {
     }
 }
 
+#[derive(Default)]
 struct SiteStats {
     excluded: usize,
     stopped: bool,
     rest_files: usize,
     rest_lines: usize,
+    refs_seen: usize,
+    imports_seen: usize,
+    assigned_seen: usize,
+    expand_truncated: usize,
+    expand_caps: Vec<(usize, usize)>,
+}
+
+struct SiteQuery<'a> {
+    refs: bool,
+    near: &'a Path,
+    max_files: usize,
+    target_is_test: bool,
+    track_diag: bool,
 }
 
 /// Group sites of each target (callers or all references) by enclosing
@@ -1509,10 +1669,7 @@ struct SiteStats {
 fn sites_for(
     e: &Engine,
     targets: &[(Info, Vec<Info>)],
-    refs: bool,
-    near: &Path,
-    max_files: usize,
-    target_is_test: bool,
+    query: &SiteQuery<'_>,
     stats: &mut SiteStats,
 ) -> Vec<Vec<Group>> {
     let names: Vec<String> = {
@@ -1521,7 +1678,15 @@ fn sites_for(
         v.dedup();
         v
     };
-    let sc = scan_names(e, &names, near, max_files, None, target_is_test, false);
+    let resolve_locals = targets.iter().any(|(_, others)| !others.is_empty());
+    let scan_opts = ScanOpts {
+        max_files: query.max_files,
+        keep_line: None,
+        target_is_test: query.target_is_test,
+        collect_heritage: false,
+        resolve_locals,
+    };
+    let sc = scan_names(e, &names, query.near, &scan_opts);
     stats.stopped |= sc.stopped;
     stats.rest_files += sc.rest_files;
     stats.rest_lines += sc.rest_lines;
@@ -1535,19 +1700,29 @@ fn sites_for(
                 .lang
                 .is_some_and(|l| !l.is_structured_data() && l.grammar().is_some());
             for occ in f.occs.iter().filter(|o| names[o.name] == t.name) {
-                // A callable's name passed, stored or returned: it can run
-                // later.
                 let raw = attribute_raw(occ, f, t, others);
                 let value = occ.value.clone().filter(|_| names_callable(occ, raw, f, t));
-                if !refs && !(code && (occ.kind == OccKind::Call || value.is_some())) {
-                    continue;
-                }
-                // Nothing else has the name: an unknown receiver is the target's.
                 let attr = if others.is_empty() && raw == Attr::Unknown {
                     Attr::Target
                 } else {
                     raw
                 };
+                if query.track_diag && !query.refs && attr != Attr::Other {
+                    match occ.kind {
+                        OccKind::Import => stats.imports_seen += 1,
+                        OccKind::Ref => {
+                            if value == Some(ValueUse::Assigned) {
+                                stats.assigned_seen += 1;
+                            } else if value.is_none() {
+                                stats.refs_seen += 1;
+                            }
+                        }
+                        OccKind::Call => {}
+                    }
+                }
+                if !query.refs && !(code && (occ.kind == OccKind::Call || value.is_some())) {
+                    continue;
+                }
                 if attr == Attr::Other {
                     stats.excluded += 1;
                     continue;
@@ -1558,7 +1733,6 @@ fn sites_for(
                     f.o.as_deref()
                         .and_then(|o| enclosing_callable(o, occ.line0))
                 };
-                // A symbol's own body is not a caller of itself unless it recurses.
                 let site = Site {
                     line0: occ.line0,
                     kind: occ.kind,
@@ -1581,8 +1755,7 @@ fn sites_for(
                     }),
                 }
             }
-            if !refs {
-                // Calls first, then value uses (stable: by line within each).
+            if !query.refs {
                 for g in &mut by_sym {
                     g.sites.sort_by_key(|s| s.kind != OccKind::Call);
                 }
@@ -1594,8 +1767,8 @@ fn sites_for(
         groups.sort_by(|a, b| {
             let k = |g: &Group| {
                 (
-                    !target_is_test && group_is_test(e, g),
-                    std::cmp::Reverse(proximity(&g.src.path, near)),
+                    !query.target_is_test && group_is_test(e, g),
+                    std::cmp::Reverse(proximity(&g.src.path, query.near)),
                     g.src.path.clone(),
                     g.uncertain(),
                     g.key().1,
@@ -1628,33 +1801,39 @@ fn caller_tree(
 ) -> Vec<Group> {
     let near = root.src.path.clone();
     let target_is_test = is_test_site(&e.ws.display(&root.src.path), Some(&root.o), Some(root.i));
-    let mut top = sites_for(
-        e,
-        &[(root.info(), root_others)],
+    let root_query = SiteQuery {
         refs,
-        &near,
+        near: &near,
         max_files,
         target_is_test,
-        stats,
-    )
-    .pop()
-    .unwrap_or_default();
+        track_diag: true,
+    };
+    let mut top = sites_for(e, &[(root.info(), root_others)], &root_query, stats)
+        .pop()
+        .unwrap_or_default();
     let mut visited: HashSet<(PathBuf, u32)> = HashSet::new();
     visited.insert(root.key());
-    // Level by level: paths into the tree of groups to expand next.
     let mut frontier: Vec<Vec<usize>> = (0..top.len()).map(|i| vec![i]).collect();
-    for _level in 1..depth.max(1) {
+    for level in 1..depth.max(1) {
         let mut defs: Vec<(Vec<usize>, Def)> = Vec::new();
+        let mut seen_level: HashSet<(PathBuf, u32)> = HashSet::new();
+        let mut eligible = 0usize;
         for path in &frontier {
             let g = group_at(&top, path);
-            if let Some(d) = g.def()
-                && visited.insert(d.key())
-            {
-                defs.push((path.clone(), d));
+            if let Some(d) = g.def() {
+                let key = d.key();
+                if !visited.contains(&key) && seen_level.insert(key.clone()) {
+                    eligible += 1;
+                    if defs.len() < MAX_EXPAND {
+                        visited.insert(key);
+                        defs.push((path.clone(), d));
+                    }
+                }
             }
-            if defs.len() >= MAX_EXPAND {
-                break;
-            }
+        }
+        if eligible > MAX_EXPAND {
+            stats.expand_truncated += eligible - MAX_EXPAND;
+            stats.expand_caps.push((eligible, level + 1));
         }
         if defs.is_empty() {
             break;
@@ -1663,10 +1842,16 @@ fn caller_tree(
         let all = defs_named(e, &near, &names);
         let targets: Vec<(Info, Vec<Info>)> =
             defs.iter().map(|(_, d)| with_others(d, &all)).collect();
-        let results = sites_for(e, &targets, false, &near, max_files, target_is_test, stats);
+        let expand_query = SiteQuery {
+            refs: false,
+            near: &near,
+            max_files,
+            target_is_test,
+            track_diag: false,
+        };
+        let results = sites_for(e, &targets, &expand_query, stats);
         let mut next = Vec::new();
         for ((path, d), mut kids) in defs.into_iter().zip(results) {
-            // Recursion shows up as the symbol calling itself; drop it.
             kids.retain(|g| g.def().is_none_or(|k| k.key() != d.key()));
             let g = group_at_mut(&mut top, &path);
             for (j, _) in kids.iter().enumerate() {
@@ -1704,17 +1889,248 @@ struct Callee {
     line0: u32,
     name: String,
     qualifier: Option<String>,
+    resolved_owner: Option<String>,
+    super_bases: Vec<String>,
+    call_byte: usize,
+    call_end: usize,
+    from_macro: bool,
     count: usize,
 }
 
+fn push_callee(out: &mut Vec<Callee>, s: &Symbol, callee: Callee) {
+    let is_def_name = callee.line0 == s.def && callee.name == s.name;
+    if callee.name.is_empty() || is_def_name {
+        return;
+    }
+    out.push(callee);
+}
+
+fn is_rust_ident_token(n: Node<'_>, data: &[u8]) -> bool {
+    if n.kind() == "identifier" {
+        return true;
+    }
+    if n.is_named() && !matches!(n.kind(), "self" | "crate" | "super") {
+        return false;
+    }
+    let Some(t) = data
+        .get(n.start_byte()..n.end_byte())
+        .and_then(|b| std::str::from_utf8(b).ok())
+    else {
+        return false;
+    };
+    let mut chars = t.chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && chars.all(|c| c.is_alphanumeric() || c == '_')
+}
+
+fn is_rust_control_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "else"
+            | "while"
+            | "for"
+            | "match"
+            | "loop"
+            | "return"
+            | "break"
+            | "continue"
+            | "let"
+            | "mut"
+            | "ref"
+            | "in"
+            | "as"
+            | "where"
+            | "fn"
+            | "pub"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "type"
+            | "const"
+            | "static"
+            | "mod"
+            | "use"
+            | "move"
+            | "async"
+            | "await"
+            | "unsafe"
+            | "extern"
+            | "dyn"
+            | "true"
+            | "false"
+    )
+}
+
+fn skip_rust_token_turbofish(toks: &[Node<'_>], mut j: usize) -> usize {
+    if j + 1 < toks.len() && toks[j].kind() == "::" && toks[j + 1].kind() == "<" {
+        let mut depth = 0i32;
+        let limit = (j + 36).min(toks.len());
+        let mut k = j + 1;
+        while k < limit {
+            match toks[k].kind() {
+                "<" => depth += 1,
+                ">" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        j = k + 1;
+                        break;
+                    }
+                }
+                ">>" => {
+                    depth -= 2;
+                    if depth <= 0 {
+                        j = k + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+    j
+}
+
+const MAX_MACRO_TREES: usize = 1024;
+
+fn scan_rust_macro_callees(root_tt: Node<'_>, src: &Source, s: &Symbol, out: &mut Vec<Callee>) {
+    let is_paren =
+        |n: Node<'_>| n.kind() == "token_tree" && n.child(0).is_some_and(|c| c.kind() == "(");
+    let tok_text = |n: Node<'_>| -> String {
+        String::from_utf8_lossy(&src.data[n.start_byte()..n.end_byte()]).into_owned()
+    };
+    let mut work = vec![root_tt];
+    let mut visited = 0usize;
+    while let Some(tt) = work.pop() {
+        visited += 1;
+        if visited > MAX_MACRO_TREES {
+            break;
+        }
+        let mut c = tt.walk();
+        let toks: Vec<Node<'_>> = tt.children(&mut c).collect();
+        let mut nested: Vec<Node<'_>> = Vec::new();
+        let mut i = 0;
+        while i < toks.len() {
+            let t = toks[i];
+            if t.kind() == "token_tree" {
+                nested.push(t);
+                i += 1;
+                continue;
+            }
+            let starts_chain = is_rust_ident_token(t, &src.data)
+                && !(i > 0 && matches!(toks[i - 1].kind(), "." | "::" | "$" | "'"));
+            if !starts_chain || toks.get(i + 1).is_some_and(|n| n.kind() == "!") {
+                i += 1;
+                continue;
+            }
+            let mut segs: Vec<Node<'_>> = vec![t];
+            let mut j = i + 1;
+            loop {
+                let next_j = skip_rust_token_turbofish(&toks, j);
+                if next_j != j {
+                    j = next_j;
+                }
+                if j + 1 < toks.len()
+                    && toks[j].kind() == "::"
+                    && is_rust_ident_token(toks[j + 1], &src.data)
+                {
+                    segs.push(toks[j + 1]);
+                    j += 2;
+                } else {
+                    break;
+                }
+            }
+            let last = *segs.last().unwrap_or(&t);
+            let mut is_path = true;
+            let path_qual = (segs.len() >= 2).then(|| tok_text(segs[segs.len() - 2]));
+            let mut prev_recv = Some(tok_text(last));
+            loop {
+                j = skip_rust_token_turbofish(&toks, j);
+                if j < toks.len() && is_paren(toks[j]) {
+                    if is_path {
+                        let name = tok_text(last);
+                        if !is_rust_control_keyword(&name) {
+                            push_callee(
+                                out,
+                                s,
+                                Callee {
+                                    line0: last.start_position().row as u32,
+                                    name,
+                                    qualifier: path_qual.clone(),
+                                    resolved_owner: None,
+                                    super_bases: Vec::new(),
+                                    call_byte: last.start_byte(),
+                                    call_end: last.end_byte(),
+                                    from_macro: true,
+                                    count: 1,
+                                },
+                            );
+                        }
+                        is_path = false;
+                    }
+                    nested.push(toks[j]);
+                    prev_recv = Some(String::new());
+                    j += 1;
+                } else if j + 1 < toks.len()
+                    && toks[j].kind() == "."
+                    && is_rust_ident_token(toks[j + 1], &src.data)
+                {
+                    let member = toks[j + 1];
+                    let mname = tok_text(member);
+                    is_path = false;
+                    if mname == "await" {
+                        j += 2;
+                        continue;
+                    }
+                    let after = skip_rust_token_turbofish(&toks, j + 2);
+                    if after < toks.len() && is_paren(toks[after]) {
+                        if !is_rust_control_keyword(&mname) {
+                            push_callee(
+                                out,
+                                s,
+                                Callee {
+                                    line0: member.start_position().row as u32,
+                                    name: mname,
+                                    qualifier: prev_recv.clone(),
+                                    resolved_owner: None,
+                                    super_bases: Vec::new(),
+                                    call_byte: member.start_byte(),
+                                    call_end: member.end_byte(),
+                                    from_macro: true,
+                                    count: 1,
+                                },
+                            );
+                        }
+                        nested.push(toks[after]);
+                        prev_recv = Some(String::new());
+                        j = after + 1;
+                    } else {
+                        prev_recv = Some(String::new());
+                        j += 2;
+                    }
+                } else if j < toks.len() && toks[j].kind() == "?" {
+                    is_path = false;
+                    prev_recv = Some(String::new());
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            i = j.max(i + 1);
+        }
+        work.extend(nested.into_iter().rev());
+    }
+}
+
 /// Calls made inside a definition's body, in order of first appearance.
-fn calls_in(d: &Def) -> Vec<Callee> {
+fn calls_in(d: &Def) -> (Vec<Callee>, Option<Tree>) {
     let src = &d.src;
     let Some(lang) = src.lang else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let Some(tree) = crate::outline::parse_tree(lang, &src.data) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let s = d.sym();
     let (a, b) = (
@@ -1727,6 +2143,7 @@ fn calls_in(d: &Def) -> Vec<Callee> {
         if n.end_byte() <= a || n.start_byte() >= b {
             continue;
         }
+        let is_rust_macro = lang == LangId::Rust && n.kind() == "macro_invocation";
         if CALL_KINDS.contains(&n.kind())
             && n.start_byte() >= a
             && let Some((cs, ce)) = callee_ident(n, &src.data)
@@ -1739,25 +2156,37 @@ fn calls_in(d: &Def) -> Vec<Callee> {
             } else {
                 None
             };
-            let is_def_name = line0 == s.def && name == s.name;
-            if !name.is_empty() && !is_def_name {
-                match out.iter_mut().find(|c| c.name == name && c.qualifier == q) {
-                    Some(c) => c.count += 1,
-                    None => out.push(Callee {
-                        line0,
-                        name,
-                        qualifier: q,
-                        count: 1,
-                    }),
+            push_callee(
+                &mut out,
+                s,
+                Callee {
+                    line0,
+                    name,
+                    qualifier: q,
+                    resolved_owner: None,
+                    super_bases: Vec::new(),
+                    call_byte: cs,
+                    call_end: ce,
+                    from_macro: false,
+                    count: 1,
+                },
+            );
+        }
+        if is_rust_macro && n.start_byte() >= a {
+            let mut cursor = n.walk();
+            for ch in n.children(&mut cursor) {
+                if ch.kind() == "token_tree" {
+                    scan_rust_macro_callees(ch, src, s, &mut out);
                 }
             }
+            continue;
         }
         let mut cursor = n.walk();
         let kids: Vec<Node<'_>> = n.children(&mut cursor).collect();
         stack.extend(kids.into_iter().rev());
     }
     out.sort_by_key(|c| c.line0);
-    out
+    (out, Some(tree))
 }
 
 /// Pick the definitions a call most likely refers to.
@@ -1784,27 +2213,41 @@ fn resolve_callee<'a>(c: &Callee, caller: &Def, cands: &'a [Def]) -> Vec<&'a Def
     let score = |d: &Def| -> i32 {
         let info = d.info();
         let mut s = 0;
-        match c.qualifier.as_deref() {
-            Some("self" | "this" | "Self" | "cls" | "$this") => {
-                if info.owner.is_some() && info.owner == me.owner {
-                    s += 8;
-                }
+        if let Some(owner) = c.resolved_owner.as_deref() {
+            if info.owner.as_deref() == Some(owner) {
+                s += 10;
             }
-            Some(q) if !q.is_empty() => {
-                if info.owner.as_deref() == Some(q) || info.package.as_deref() == Some(q) {
-                    s += 8;
-                }
+        } else if !c.super_bases.is_empty() {
+            if info
+                .owner
+                .as_deref()
+                .is_some_and(|w| c.super_bases.iter().any(|b| b == w))
+            {
+                s += 10;
             }
-            Some(_) => {}
-            None => {
-                if !info.is_method() {
-                    s += 2;
+        } else {
+            match c.qualifier.as_deref() {
+                Some("self" | "this" | "Self" | "cls" | "$this") => {
+                    if info.owner.is_some() && info.owner == me.owner {
+                        s += 8;
+                    }
                 }
-                if (implicit_self(me.lang) || info.owner_is_module)
-                    && info.owner.is_some()
-                    && info.owner == me.owner
-                {
-                    s += 6;
+                Some(q) if !q.is_empty() => {
+                    if info.owner.as_deref() == Some(q) || info.package.as_deref() == Some(q) {
+                        s += 8;
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    if !info.is_method() {
+                        s += 2;
+                    }
+                    if (implicit_self(me.lang) || info.owner_is_module)
+                        && info.owner.is_some()
+                        && info.owner == me.owner
+                    {
+                        s += 6;
+                    }
                 }
             }
         }
@@ -1831,30 +2274,103 @@ struct CalleeNode {
     children: Vec<CalleeNode>,
 }
 
-fn callee_tree(e: &Engine, root: &Def, depth: usize) -> (Vec<CalleeNode>, Vec<String>) {
+struct LevelCalls {
+    path: Vec<usize>,
+    caller: Def,
+    callees: Vec<Callee>,
+    tree: Option<Tree>,
+}
+
+fn callee_tree(
+    e: &Engine,
+    root: &Def,
+    depth: usize,
+) -> (Vec<CalleeNode>, Vec<String>, Vec<(usize, usize)>) {
     let mut visited: HashSet<(PathBuf, u32)> = HashSet::new();
     visited.insert(root.key());
     let mut external: Vec<String> = Vec::new();
+    let mut expand_caps: Vec<(usize, usize)> = Vec::new();
     let mut level: Vec<(Vec<usize>, Def)> = vec![(Vec::new(), root.clone())];
     let mut top: Vec<CalleeNode> = Vec::new();
     for lvl in 0..depth.max(1) {
-        let calls: Vec<(Vec<usize>, Def, Vec<Callee>)> = level
+        let calls: Vec<LevelCalls> = level
             .iter()
-            .map(|(p, d)| (p.clone(), d.clone(), calls_in(d)))
+            .map(|(p, d)| {
+                let (callees, tree) = calls_in(d);
+                LevelCalls {
+                    path: p.clone(),
+                    caller: d.clone(),
+                    callees,
+                    tree,
+                }
+            })
             .collect();
         let mut names: Vec<String> = calls
             .iter()
-            .flat_map(|(_, _, cs)| cs.iter().map(|c| c.name.clone()))
+            .flat_map(|lc| lc.callees.iter().map(|c| c.name.clone()))
             .collect();
         names.sort();
         names.dedup();
         let all = defs_named(e, &root.src.path, &names);
         let mut next = Vec::new();
-        for (path, caller, cs) in calls {
-            let mut nodes = Vec::new();
-            for c in cs {
-                let defs: Vec<Def> = all
-                    .get(&c.name)
+        let mut seen_next: HashSet<(PathBuf, u32)> = HashSet::new();
+        let mut eligible_next = 0usize;
+        for LevelCalls {
+            path,
+            caller,
+            callees: cs,
+            tree,
+        } in calls
+        {
+            let mut local_resolver: Option<LocalResolver<'_>> = None;
+            let mut nodes: Vec<CalleeNode> = Vec::new();
+            for mut c in cs {
+                let cands = all.get(&c.name);
+                let multi_callable = cands.is_some_and(|v| {
+                    v.iter()
+                        .filter(|d| {
+                            let k = d.sym().kind;
+                            is_callable(k)
+                                || k.is_type_like()
+                                || k == Kind::Property
+                                || k == Kind::Const
+                        })
+                        .count()
+                        > 1
+                });
+                if multi_callable
+                    && let (Some(t), Some(lang)) = (&tree, caller.src.lang)
+                    && c.qualifier.as_deref().is_some_and(|q| {
+                        !matches!(q, "self" | "this" | "Self" | "cls" | "static" | "$this")
+                    })
+                {
+                    let res = local_resolver
+                        .get_or_insert_with(|| LocalResolver::new(lang, t, &caller.src.data));
+                    if c.from_macro {
+                        if let Some(q) = c.qualifier.as_deref()
+                            && !q.is_empty()
+                        {
+                            c.resolved_owner = res.resolve_ident_owner(q, c.call_byte);
+                        }
+                    } else {
+                        match res.resolve_receiver(c.call_byte, c.call_end) {
+                            ResolvedReceiver::Owner(ow) => c.resolved_owner = Some(ow),
+                            ResolvedReceiver::Super(bases) => c.super_bases = bases,
+                            ResolvedReceiver::UnresolvedMember => {}
+                            ResolvedReceiver::NoMemberAst => {
+                                if (lang != LangId::Ruby && c.qualifier.as_deref() == Some("super"))
+                                    || (lang == LangId::CSharp
+                                        && c.qualifier.as_deref() == Some("base"))
+                                    || (lang == LangId::Php
+                                        && c.qualifier.as_deref() == Some("parent"))
+                                {
+                                    c.super_bases = res.super_bases(c.call_byte);
+                                }
+                            }
+                        }
+                    }
+                }
+                let defs: Vec<Def> = cands
                     .map(|v| {
                         resolve_callee(&c, &caller, v)
                             .into_iter()
@@ -1875,21 +2391,38 @@ fn callee_tree(e: &Engine, root: &Def, depth: usize) -> (Vec<CalleeNode>, Vec<St
                 if defs.is_empty() {
                     continue;
                 }
-                nodes.push(CalleeNode {
-                    callee: c,
-                    defs,
-                    children: Vec::new(),
-                });
+                let def_keys: Vec<(PathBuf, u32)> = defs.iter().map(Def::key).collect();
+                if let Some(existing) = nodes.iter_mut().find(|n| {
+                    n.callee.name == c.name
+                        && n.callee.qualifier == c.qualifier
+                        && n.callee.resolved_owner == c.resolved_owner
+                        && n.callee.super_bases == c.super_bases
+                        && n.defs.len() == def_keys.len()
+                        && n.defs.iter().map(Def::key).eq(def_keys.iter().cloned())
+                }) {
+                    existing.callee.count += 1;
+                } else {
+                    nodes.push(CalleeNode {
+                        callee: c,
+                        defs,
+                        children: Vec::new(),
+                    });
+                }
             }
-            for (j, n) in nodes.iter().enumerate() {
-                if n.defs.len() == 1
-                    && is_callable(n.defs[0].sym().kind)
-                    && visited.insert(n.defs[0].key())
-                    && next.len() < MAX_EXPAND
-                {
-                    let mut p = path.clone();
-                    p.push(j);
-                    next.push((p, n.defs[0].clone()));
+            if lvl + 1 < depth.max(1) {
+                for (j, n) in nodes.iter().enumerate() {
+                    if n.defs.len() == 1 && is_callable(n.defs[0].sym().kind) {
+                        let key = n.defs[0].key();
+                        if !visited.contains(&key) && seen_next.insert(key.clone()) {
+                            eligible_next += 1;
+                            if next.len() < MAX_EXPAND {
+                                visited.insert(key);
+                                let mut p = path.clone();
+                                p.push(j);
+                                next.push((p, n.defs[0].clone()));
+                            }
+                        }
+                    }
                 }
             }
             if path.is_empty() {
@@ -1902,12 +2435,15 @@ fn callee_tree(e: &Engine, root: &Def, depth: usize) -> (Vec<CalleeNode>, Vec<St
                 cur.children = nodes;
             }
         }
+        if eligible_next > MAX_EXPAND {
+            expand_caps.push((eligible_next, lvl + 2));
+        }
         level = next;
         if level.is_empty() {
             break;
         }
     }
-    (top, external)
+    (top, external, expand_caps)
 }
 
 // ---------------------------------------------------------------------------
@@ -2104,15 +2640,14 @@ fn impl_candidates(
             .iter()
             .any(|w| !word_positions(line, w).is_empty())
     };
-    let sc = scan_names(
-        e,
-        &names,
-        &exclude.0,
+    let scan_opts = ScanOpts {
         max_files,
-        Some(&keep),
+        keep_line: Some(&keep),
         target_is_test,
-        true,
-    );
+        collect_heritage: true,
+        resolve_locals: false,
+    };
+    let sc = scan_names(e, &names, &exclude.0, &scan_opts);
     *rest += sc.rest_files;
     let mut out = Vec::new();
     let mut seen: HashSet<(PathBuf, u32)> = HashSet::new();
@@ -2219,14 +2754,20 @@ fn method_in(e: &Engine, ty: &Def, name: &str) -> Option<Def> {
     None
 }
 
+#[derive(Default)]
+struct ImplStats {
+    rest: usize,
+    expand_truncated: usize,
+    expand_caps: Vec<(usize, usize)>,
+}
+
 fn impl_tree(
     e: &Engine,
     target: &Def,
     depth: usize,
     max_files: usize,
-    rest: &mut usize,
+    stats: &mut ImplStats,
 ) -> (Def, Vec<ImplHit>) {
-    // Tracing `Iface.method` means implementations of Iface, then the method.
     let (base, method) = if is_callable(target.sym().kind) {
         match target.sym().parent {
             Some(p) => (
@@ -2277,15 +2818,29 @@ fn impl_tree(
         });
         hits
     };
-    let mut top = find(&base, &mut visited, rest);
+    let mut top = find(&base, &mut visited, &mut stats.rest);
     if depth > 1 {
+        if top.len() > MAX_EXPAND {
+            stats.expand_truncated += top.len() - MAX_EXPAND;
+            stats.expand_caps.push((top.len(), 2));
+        }
+        let mut depth3_total = 0usize;
+        let mut depth3_expanded = 0usize;
         for h in top.iter_mut().take(MAX_EXPAND) {
-            h.children = find(&h.ty, &mut visited, rest);
+            h.children = find(&h.ty, &mut visited, &mut stats.rest);
             if depth > 2 {
+                depth3_total += h.children.len();
                 for c in h.children.iter_mut() {
-                    c.children = find(&c.ty, &mut visited, rest);
+                    if depth3_expanded < MAX_EXPAND {
+                        depth3_expanded += 1;
+                        c.children = find(&c.ty, &mut visited, &mut stats.rest);
+                    }
                 }
             }
+        }
+        if depth > 2 && depth3_total > MAX_EXPAND {
+            stats.expand_truncated += depth3_total - MAX_EXPAND;
+            stats.expand_caps.push((depth3_total, 3));
         }
     }
     (base, top)
@@ -2297,15 +2852,77 @@ fn impl_tree(
 struct Out<'a> {
     e: &'a Engine,
     text: String,
+    counter: crate::tokens::Counter,
+    counted_bytes: usize,
     max: usize,
+    budget: usize,
+    token_cap: usize,
     omitted: usize,
     omitted_tests: usize,
     omitted_files: Vec<String>,
 }
 
-impl Out<'_> {
-    fn full(&self) -> bool {
-        self.text.len() >= self.max
+impl<'a> Out<'a> {
+    fn new(e: &'a Engine, max: usize, budget: usize) -> Self {
+        let reserve = (budget / 5).clamp(24, 72);
+        Self {
+            e,
+            text: String::new(),
+            counter: crate::tokens::Counter::default(),
+            counted_bytes: 0,
+            max,
+            budget,
+            token_cap: budget.saturating_sub(reserve).max(budget / 2),
+            omitted: 0,
+            omitted_tests: 0,
+            omitted_files: Vec::new(),
+        }
+    }
+
+    fn sync_counter(&mut self) {
+        if self.counted_bytes < self.text.len() {
+            self.counter
+                .feed(&self.text.as_bytes()[self.counted_bytes..]);
+            self.counted_bytes = self.text.len();
+        }
+    }
+
+    fn push_str(&mut self, s: &str) {
+        self.sync_counter();
+        self.text.push_str(s);
+        self.counter.feed(s.as_bytes());
+        self.counted_bytes = self.text.len();
+    }
+
+    fn tokens_used(&mut self) -> usize {
+        self.sync_counter();
+        (self.counter.tokens() * self.e.token_scale()).ceil() as usize
+    }
+
+    fn tokens_with(&mut self, extra: &str) -> usize {
+        self.sync_counter();
+        let mut c = self.counter.clone();
+        c.feed(extra.as_bytes());
+        (c.tokens() * self.e.token_scale()).ceil() as usize
+    }
+
+    fn full(&mut self) -> bool {
+        self.text.len() >= self.max || self.tokens_used() >= self.token_cap
+    }
+
+    fn near_limit(&mut self) -> bool {
+        self.text.len() * 5 >= self.max * 4 || self.tokens_used() * 5 >= self.token_cap * 4
+    }
+
+    fn half_full(&mut self) -> bool {
+        self.text.len() * 2 >= self.max || self.tokens_used() * 2 >= self.token_cap
+    }
+
+    fn would_fit(&mut self, extra: &str) -> bool {
+        if self.text.is_empty() {
+            return true;
+        }
+        self.text.len() + extra.len() <= self.max && self.tokens_with(extra) <= self.token_cap
     }
 
     fn omit(&mut self, path: &Path, is_test: bool) {
@@ -2320,11 +2937,11 @@ impl Out<'_> {
     }
 
     fn push_block(&mut self, block: &str, path: &Path, is_test: bool) -> bool {
-        if self.text.len() + block.len() > self.max && !self.text.is_empty() {
+        if !self.would_fit(block) {
             self.omit(path, is_test);
             return false;
         }
-        self.text.push_str(block);
+        self.push_str(block);
         true
     }
 }
@@ -2367,7 +2984,159 @@ fn trim_ascii_start(b: &[u8]) -> &[u8] {
     &b[k..]
 }
 
-fn render_group(out: &mut Out<'_>, g: &Group, depth: usize, parent: Option<&Path>) {
+const MAX_FOLDED_TEST_FILES: usize = 12;
+
+fn sym_short_name(g: &Group) -> String {
+    let base = match (g.sym, &g.o) {
+        (Some(i), Some(o)) => o.qualified_name(i),
+        _ if g.sites.iter().all(|s| s.kind == OccKind::Import) => "(imports)".to_string(),
+        _ => "(top level)".to_string(),
+    };
+    if g.uncertain() {
+        format!("?{base}")
+    } else {
+        base
+    }
+}
+
+fn format_compact_file_line(
+    e: &Engine,
+    path: &Path,
+    groups: &[&Group],
+    max_names: usize,
+) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for g in groups {
+        let name = sym_short_name(g);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let disp = e.ws.display(path);
+    if names.len() <= max_names {
+        format!("{disp}: {}\n", names.join(", "))
+    } else {
+        let shown = names[..max_names].join(", ");
+        format!("{disp}: {shown} (+{})\n", names.len() - max_names)
+    }
+}
+
+fn group_by_file<'a>(groups: &'a [Group]) -> Vec<(&'a Path, Vec<&'a Group>)> {
+    let mut by_file: Vec<(&'a Path, Vec<&'a Group>)> = Vec::new();
+    let mut idx_by_path: HashMap<&'a Path, usize> = HashMap::new();
+    for g in groups {
+        let path = g.src.path.as_path();
+        if let Some(&idx) = idx_by_path.get(path) {
+            by_file[idx].1.push(g);
+        } else {
+            idx_by_path.insert(path, by_file.len());
+            by_file.push((path, vec![g]));
+        }
+    }
+    by_file
+}
+
+fn count_nodes(groups: &[Group]) -> usize {
+    groups.iter().map(|g| 1 + count_nodes(&g.children)).sum()
+}
+
+fn render_compact_tail(out: &mut Out<'_>, groups: &[Group], max_names: usize) {
+    for (path, fgroups) in group_by_file(groups) {
+        let line = format_compact_file_line(out.e, path, &fgroups, max_names);
+        if out.would_fit(&line) {
+            out.push_str(&line);
+        } else {
+            for g in fgroups {
+                out.omit(&g.src.path, group_is_test(out.e, g));
+            }
+        }
+    }
+}
+
+fn render_compact_children(out: &mut Out<'_>, children: &[Group], depth: usize) {
+    let pad = "  ".repeat(depth * 2 + 1);
+    for (path, fgroups) in group_by_file(children) {
+        let mut names: Vec<String> = Vec::new();
+        for g in &fgroups {
+            let name = sym_short_name(g);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        let disp = out.e.ws.display(path);
+        let line = if names.len() <= 5 {
+            format!("{pad}← {disp}: {}\n", names.join(", "))
+        } else {
+            format!(
+                "{pad}← {disp}: {} (+{})\n",
+                names[..5].join(", "),
+                names.len() - 5
+            )
+        };
+        if out.would_fit(&line) {
+            out.push_str(&line);
+        } else {
+            for g in fgroups {
+                out.omit(&g.src.path, group_is_test(out.e, g));
+            }
+        }
+    }
+}
+
+fn render_folded_tests(out: &mut Out<'_>, test_groups: &[Group], refs: bool) {
+    let by_file = group_by_file(test_groups);
+    let noun = if refs {
+        "test reference"
+    } else {
+        "test caller"
+    };
+    let total_groups = test_groups.len();
+    let total_files = by_file.len();
+    let mut emitted_files = 0usize;
+    let mut emitted_groups = 0usize;
+    if !out.full() {
+        let head = format!(
+            "⋯ {} across {} (folded):\n",
+            plural(total_groups, noun),
+            plural(total_files, "file")
+        );
+        for (path, fgroups) in by_file.iter().take(MAX_FOLDED_TEST_FILES) {
+            let line = format_compact_file_line(out.e, path, fgroups, 4);
+            let combined = if emitted_files == 0 {
+                format!("{head}{line}")
+            } else {
+                line.clone()
+            };
+            if out.would_fit(&combined) {
+                out.push_str(&combined);
+                emitted_files += 1;
+                emitted_groups += fgroups.len();
+            } else {
+                break;
+            }
+        }
+    }
+    if emitted_files < total_files {
+        let rem_groups = total_groups - emitted_groups;
+        let rem_files = total_files - emitted_files;
+        let summary = format!(
+            "⋯ +{} across {}\n",
+            plural(rem_groups, noun),
+            plural(rem_files, "file")
+        );
+        if out.would_fit(&summary) {
+            out.push_str(&summary);
+        } else {
+            for (_, fgroups) in &by_file[emitted_files..] {
+                for g in fgroups {
+                    out.omit(&g.src.path, true);
+                }
+            }
+        }
+    }
+}
+
+fn format_group_block(out: &Out<'_>, g: &Group, depth: usize, parent: Option<&Path>) -> String {
     let pad = "  ".repeat(depth * 2 + 1);
     let mut block = String::new();
     block.push_str(&pad);
@@ -2394,31 +3163,120 @@ fn render_group(out: &mut Out<'_>, g: &Group, depth: usize, parent: Option<&Path
     if g.sites.len() > 6 {
         block.push_str(&format!("{site_pad}… {} more\n", g.sites.len() - 6));
     }
+    block
+}
+
+fn render_group(out: &mut Out<'_>, g: &Group, depth: usize, parent: Option<&Path>) {
+    let block = format_group_block(out, g, depth, parent);
     if !out.push_block(&block, &g.src.path, group_is_test(out.e, g)) {
         return;
     }
-    for c in &g.children {
+    for (ci, c) in g.children.iter().enumerate() {
+        if ci > 0 && out.near_limit() {
+            render_compact_children(out, &g.children[ci..], depth + 1);
+            break;
+        }
         render_group(out, c, depth + 1, Some(&g.src.path));
     }
 }
 
-fn render_groups(out: &mut Out<'_>, groups: &[Group]) {
+#[derive(Clone, Copy)]
+struct RenderOpts {
+    fold_tests: bool,
+    refs: bool,
+    depth: usize,
+}
+
+fn render_group_list(out: &mut Out<'_>, groups: &[Group], depth: usize) {
     let mut last: Option<&Path> = None;
-    for g in groups {
+    for (idx, g) in groups.iter().enumerate() {
         let is_test = group_is_test(out.e, g);
         if out.full() {
             out.omit(&g.src.path, is_test);
             continue;
         }
-        if last != Some(g.src.path.as_path()) {
-            let head = format!("{}\n", out.e.ws.display(&g.src.path));
-            if !out.push_block(&head, &g.src.path, is_test) {
-                continue;
-            }
+        let wide_depth = depth >= 2 && out.half_full() && count_nodes(&groups[idx..]) > 16;
+        if idx > 0 && (out.near_limit() || wide_depth) {
+            render_compact_tail(out, &groups[idx..], 6);
+            break;
+        }
+        let need_head = last != Some(g.src.path.as_path());
+        let head = if need_head {
+            format!("{}\n", out.e.ws.display(&g.src.path))
+        } else {
+            String::new()
+        };
+        let block = format_group_block(out, g, 0, None);
+        let combined = format!("{head}{block}");
+        if !out.would_fit(&combined) {
+            render_compact_tail(out, &groups[idx..], 6);
+            break;
+        }
+        if need_head {
             last = Some(g.src.path.as_path());
         }
-        render_group(out, g, 0, None);
+        out.push_str(&combined);
+        for (ci, c) in g.children.iter().enumerate() {
+            if ci > 0 && out.near_limit() {
+                render_compact_children(out, &g.children[ci..], 1);
+                break;
+            }
+            render_group(out, c, 1, Some(&g.src.path));
+        }
     }
+}
+
+fn render_groups(out: &mut Out<'_>, groups: &[Group], opts: RenderOpts) {
+    if opts.fold_tests {
+        let split = groups
+            .iter()
+            .position(|g| group_is_test(out.e, g))
+            .unwrap_or(groups.len());
+        if groups.len() - split > 4 {
+            render_group_list(out, &groups[..split], opts.depth);
+            render_folded_tests(out, &groups[split..], opts.refs);
+            return;
+        }
+    }
+    render_group_list(out, groups, opts.depth);
+}
+
+fn dispatch_attr(sym: &Symbol) -> Option<String> {
+    const DISPATCH_ATTRS: &[&str] = &[
+        "property",
+        "cached_property",
+        "fixture",
+        "pytest.fixture",
+        "route",
+        "receiver",
+        "overload",
+        "singledispatch",
+        "no_mangle",
+        "export_name",
+        "extern",
+    ];
+    for attr in &sym.attrs {
+        let t = attr.trim();
+        let inner = t
+            .strip_prefix("unsafe(")
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(t)
+            .trim();
+        let head = inner.split(['(', '=']).next().unwrap_or(inner).trim();
+        let tail = last_segment(head);
+        if DISPATCH_ATTRS.contains(&head) || DISPATCH_ATTRS.contains(&tail) {
+            return Some(head.to_string());
+        }
+    }
+    let prefix = sym.label.split('(').next().unwrap_or(&sym.label);
+    if sym.name != "extern"
+        && prefix
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|w| w == "extern")
+    {
+        return Some("extern".to_string());
+    }
+    None
 }
 
 /// The sites `count_groups` counts: those of the target itself (first
@@ -2507,27 +3365,37 @@ fn render_impl(out: &mut Out<'_>, h: &ImplHit, depth: usize, parent: Option<&Pat
 
 fn finish(out: &mut Out<'_>, hint: &str) {
     if out.omitted > 0 {
-        let files = out
-            .omitted_files
-            .iter()
-            .take(8)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
         let tests = if out.omitted_tests > 0 {
             format!(", {} in tests", out.omitted_tests)
         } else {
             String::new()
         };
-        out.text.push_str(&format!(
-            "… {} more{tests} in: {files}{}. {hint}\n",
-            out.omitted,
-            if out.omitted_files.len() > 8 {
-                ", …"
-            } else {
-                ""
+        let limit = out.budget + out.budget / 20;
+        let max_show = out.omitted_files.len().min(8);
+        let mut chosen = String::new();
+        for take in (1..=max_show).rev() {
+            let files = out
+                .omitted_files
+                .iter()
+                .take(take)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let line = format!(
+                "… {} more{tests} in: {files}{}. {hint}\n",
+                out.omitted,
+                if out.omitted_files.len() > take {
+                    ", …"
+                } else {
+                    ""
+                }
+            );
+            if take == 1 || out.tokens_with(&line) <= limit {
+                chosen = line;
+                break;
             }
-        ));
+        }
+        out.push_str(&chosen);
     }
 }
 
@@ -2924,14 +3792,7 @@ fn trace_markdown(
         Some(i) => (target.o.symbols[i].start, target.o.symbols[i].end),
         None => (0, target.src.line_count().saturating_sub(1) as u32),
     };
-    let mut out = Out {
-        e,
-        text: String::new(),
-        max,
-        omitted: 0,
-        omitted_tests: 0,
-        omitted_files: Vec::new(),
-    };
+    let mut out = Out::new(e, max, e.tokens(max));
     match target.heading {
         Some(i) => {
             let s = &target.o.symbols[i];
@@ -3021,7 +3882,15 @@ fn trace_markdown(
                 );
                 return out.text;
             }
-            render_groups(&mut out, &groups);
+            render_groups(
+                &mut out,
+                &groups,
+                RenderOpts {
+                    fold_tests: false,
+                    refs: true,
+                    depth,
+                },
+            );
             finish(&mut out, "Raise budget or trace a narrower target.");
         }
         Direction::Impls => {
@@ -3078,14 +3947,7 @@ fn trace_request(e: &Engine, req: &TraceRequest) -> String {
         .filter(|d| category(d.sym().kind) == category(target.sym().kind))
         .collect();
     let s = target.sym();
-    let mut out = Out {
-        e,
-        text: String::new(),
-        max,
-        omitted: 0,
-        omitted_tests: 0,
-        omitted_files: Vec::new(),
-    };
+    let mut out = Out::new(e, max, budget);
     out.text.push_str(&format!(
         "==> {} of {} ({}:{}-{})\n{}\n",
         req.direction.noun(),
@@ -3129,12 +3991,12 @@ fn trace_request(e: &Engine, req: &TraceRequest) -> String {
             let refs = req.direction == Direction::Refs;
             let all = defs_named(e, &target.src.path, std::slice::from_ref(&s.name));
             let (_, others) = with_others(&target, &all);
-            let mut stats = SiteStats {
-                excluded: 0,
-                stopped: false,
-                rest_files: 0,
-                rest_lines: 0,
-            };
+            let mut stats = SiteStats::default();
+            let target_is_test = is_test_site(
+                &e.ws.display(&target.src.path),
+                Some(&target.o),
+                Some(target.i),
+            );
             let groups = caller_tree(
                 e,
                 &target,
@@ -3145,6 +4007,10 @@ fn trace_request(e: &Engine, req: &TraceRequest) -> String {
                 &mut stats,
             );
             let (sites, n) = count_groups(&groups);
+            let value_sites = all_sites(&groups)
+                .filter(|x| x.value.is_some() && x.kind != OccKind::Call)
+                .count();
+            let direct_calls = sites.saturating_sub(value_sites);
             let what = if refs {
                 let imports = groups
                     .iter()
@@ -3165,12 +4031,9 @@ fn trace_request(e: &Engine, req: &TraceRequest) -> String {
                     plural(n, "scope")
                 )
             } else {
-                let values = all_sites(&groups)
-                    .filter(|x| x.value.is_some() && x.kind != OccKind::Call)
-                    .count();
-                let mut t = plural(sites - values, "call site");
-                if values > 0 {
-                    t.push_str(&format!(" + {values} passed as value"));
+                let mut t = plural(direct_calls, "call site");
+                if value_sites > 0 {
+                    t.push_str(&format!(" + {value_sites} passed as value"));
                 }
                 t.push_str(&format!(" in {}", plural(n, "function")));
                 t
@@ -3213,6 +4076,13 @@ fn trace_request(e: &Engine, req: &TraceRequest) -> String {
                 }
                 out.text.push_str("; ? = receiver unknown");
             }
+            if stats.expand_truncated > 0 {
+                for &(total, d) in &stats.expand_caps {
+                    out.text.push_str(&format!(
+                        "; expanded first {MAX_EXPAND} of {total} callers at depth {d}"
+                    ));
+                }
+            }
             if stats.rest_files > 0 {
                 out.text.push_str(&format!(
                     "; +{} textual matches in {} farther away not examined (raise budget)",
@@ -3226,28 +4096,90 @@ fn trace_request(e: &Engine, req: &TraceRequest) -> String {
             }
             out.text.push('\n');
             out.text.push_str(&alt_note(&alts));
+            let attr_note = (!refs).then(|| dispatch_attr(s)).flatten();
+            let diag_detail = || -> String {
+                let mut parts = Vec::new();
+                if stats.refs_seen > 0 {
+                    parts.push(plural(stats.refs_seen, "ref"));
+                }
+                if stats.imports_seen > 0 {
+                    parts.push(plural(stats.imports_seen, "import"));
+                }
+                if groups.is_empty() && stats.excluded > 0 {
+                    parts.push(format!(
+                        "{} attributed to other definitions",
+                        plural(stats.excluded, "site")
+                    ));
+                }
+                let mut detail = parts.join(", ");
+                if stats.assigned_seen > 0 {
+                    if !detail.is_empty() {
+                        detail.push_str("; ");
+                    }
+                    detail.push_str("assigned to alias, calls through alias are not followed");
+                }
+                detail
+            };
             if groups.is_empty() {
-                out.text.push_str(if matches!(
+                if matches!(
                     e.limits.stopped(),
                     Some(walk::Stop::Deadline | walk::Stop::Cancelled)
                 ) {
-                    // Not evidence of absence: the trace ran out of time.
-                    "None found in the files examined before the trace stopped.\n"
+                    out.text
+                        .push_str("None found in the files examined before the trace stopped.\n");
                 } else if refs {
-                    "No references found outside the definition.\n"
+                    out.text
+                        .push_str("No references found outside the definition.\n");
                 } else {
-                    "No call sites found (it may be unused, an entry point, or called dynamically/via an interface; try direction=refs).\n"
-                });
+                    let detail = diag_detail();
+                    if !detail.is_empty() || attr_note.is_some() {
+                        if !detail.is_empty() {
+                            out.text.push_str(&format!(
+                                "0 direct call sites ({detail}; try direction=refs).\n"
+                            ));
+                        } else {
+                            out.text
+                                .push_str("0 direct call sites (try direction=refs).\n");
+                        }
+                        if let Some(attr) = attr_note {
+                            out.text.push_str(&format!(
+                                "decorated with {attr} (may be invoked via framework/attribute dispatch)\n"
+                            ));
+                        }
+                    } else {
+                        out.text.push_str("No call sites found (it may be unused, an entry point, or called dynamically/via an interface; try direction=refs).\n");
+                    }
+                }
                 return out.text;
             }
-            render_groups(&mut out, &groups);
+            if !refs && direct_calls == 0 {
+                if stats.assigned_seen > 0 {
+                    let detail = diag_detail();
+                    out.text
+                        .push_str(&format!("0 direct call sites ({detail})\n"));
+                }
+                if let Some(attr) = attr_note {
+                    out.text.push_str(&format!(
+                        "decorated with {attr} (may be invoked via framework/attribute dispatch)\n"
+                    ));
+                }
+            }
+            render_groups(
+                &mut out,
+                &groups,
+                RenderOpts {
+                    fold_tests: !target_is_test,
+                    refs,
+                    depth: if refs { 1 } else { depth },
+                },
+            );
             finish(&mut out, "Raise budget or trace a narrower target.");
         }
         Direction::Callees => {
-            let (nodes, external) = callee_tree(e, &target, depth);
+            let (nodes, external, expand_caps) = callee_tree(e, &target, depth);
             let resolved = nodes.len();
             out.text.push_str(&format!(
-                "{} resolved in the workspace{} · syntactic: best match by receiver, file and package\n",
+                "{} resolved in the workspace{} · syntactic: best match by receiver, file and package",
                 plural(resolved, "call"),
                 if external.is_empty() {
                     String::new()
@@ -3255,6 +4187,12 @@ fn trace_request(e: &Engine, req: &TraceRequest) -> String {
                     format!(", {} not", external.len())
                 }
             ));
+            for &(total, d) in &expand_caps {
+                out.text.push_str(&format!(
+                    "; expanded first {MAX_EXPAND} of {total} callees at depth {d}"
+                ));
+            }
+            out.text.push('\n');
             out.text.push_str(&alt_note(&alts));
             for n in &nodes {
                 if out.full() {
@@ -3283,11 +4221,11 @@ fn trace_request(e: &Engine, req: &TraceRequest) -> String {
             finish(&mut out, "Raise budget or lower depth.");
         }
         Direction::Impls => {
-            let mut rest = 0;
-            let (base, hits) = impl_tree(e, &target, depth, max_files, &mut rest);
+            let mut impl_stats = ImplStats::default();
+            let (base, hits) = impl_tree(e, &target, depth, max_files, &mut impl_stats);
             let go_iface = base.src.lang == Some(LangId::Go) && base.sym().kind == Kind::Interface;
             out.text.push_str(&format!(
-                "{} of {} · syntactic: {}\n",
+                "{} of {} · syntactic: {}",
                 plural(hits.len(), "implementation"),
                 base.o.qualified_name(base.i),
                 if go_iface {
@@ -3296,10 +4234,18 @@ fn trace_request(e: &Engine, req: &TraceRequest) -> String {
                     "inheritance, conformance and impl clauses"
                 }
             ));
-            if rest > 0 {
+            if impl_stats.expand_truncated > 0 {
+                for &(total, d) in &impl_stats.expand_caps {
+                    out.text.push_str(&format!(
+                        "; expanded first {MAX_EXPAND} of {total} types at depth {d}"
+                    ));
+                }
+            }
+            out.text.push('\n');
+            if impl_stats.rest > 0 {
                 out.text.push_str(&format!(
                     "(+{} more candidate files farther away not examined; raise budget)\n",
-                    rest
+                    impl_stats.rest
                 ));
             }
             out.text.push_str(&alt_note(&alts));
