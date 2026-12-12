@@ -340,6 +340,9 @@ impl Doc {
         if src.line_count() > 0 && src.data.len() / src.line_count() > 1000 {
             h.push_str(", minified");
         }
+        if is_generated_source(src) {
+            h.push_str(", generated");
+        }
         if src.crlf {
             h.push_str(", CRLF");
         }
@@ -540,9 +543,10 @@ impl Ctx<'_> {
         let has = d.outline.as_ref().is_some_and(|o| !o.is_empty());
         d.levels = whole_levels(self.mode, has, d.collapse_kind);
         if self.mode == Mode::Outline && !has {
+            let reason = outline_missing_note(self.e, &d.src, d.outline.is_none());
             d.note = Some(match d.note.take() {
-                Some(n) => format!("{n}; no outline for this file type"),
-                None => "no outline for this file type".to_string(),
+                Some(n) => format!("{n}; {reason}"),
+                None => reason.to_string(),
             });
         }
         Item {
@@ -658,6 +662,9 @@ impl Ctx<'_> {
             );
         };
         if src.data.len() > prev.data.len() && src.data.starts_with(&prev.data) {
+            if let Some(item) = cosmetic_append_item(e, &prev, &src, &disp, old, new) {
+                return vec![item];
+            }
             let first = if prev.ends_with_newline() {
                 prev.line_count()
             } else {
@@ -681,12 +688,20 @@ impl Ctx<'_> {
         }
         let diff = crate::diff::unified(&prev.data, &src.data, 2);
         let full_cost = numbered_bytes(&src, 0, n.saturating_sub(1), true);
-        let (old_o, new_o) = (e.outline(&prev), e.outline(&src));
+        let (old_o, old_t) = diff_outline_and_tree(e, &prev);
+        let (new_o, new_t) = diff_outline_and_tree(e, &src);
         let changes = match (&old_o, &new_o) {
-            (Some(a), Some(b)) => crate::diff::symbol_changes(a, b, &diff),
+            (Some(a), Some(b)) => {
+                let old_v = crate::diff::DiffVersion::new(&prev, a, old_t.as_ref());
+                let new_v = crate::diff::DiffVersion::new(&src, b, new_t.as_ref());
+                if crate::diff::is_cosmetic_only(&old_v, &new_v) {
+                    e.remember(&src);
+                    return vec![cosmetic_summary_item(&disp, new, old, &diff)];
+                }
+                crate::diff::symbol_changes(&old_v, &new_v, &diff)
+            }
             _ => Vec::new(),
         };
-        // mode=outline: which symbols changed and how, without the hunks.
         let summary_only = self.mode == Mode::Outline && !changes.is_empty();
         if summary_only || diff.len_estimate() * 10 < full_cost * 7 {
             e.remember(&src);
@@ -702,7 +717,13 @@ impl Ctx<'_> {
             if summary_only {
                 t.push_str("(hunks omitted for mode=outline; read path#Name for a body)\n");
             } else {
-                t.push_str(&diff.render(|g| hunk_label(g, old_o.as_deref(), new_o.as_deref())));
+                t.push_str(&diff.render(|g| {
+                    crate::diff::hunk_label(
+                        g,
+                        old_o.as_deref().map(|o| (o, prev.as_ref())),
+                        new_o.as_deref().map(|o| (o, src.as_ref())),
+                    )
+                }));
             }
             return vec![Item::text(t, 2)];
         }
@@ -748,12 +769,7 @@ impl Ctx<'_> {
             Sel::Around(l) => vec![self.around_item(src, disp, *l)],
             Sel::Symbol(name) => {
                 let Some(o) = self.e.outline(&src) else {
-                    return vec![Item::text(
-                        format!(
-                            "==> {disp}: no symbol index for this file type; use {disp}:A-B or search\n"
-                        ),
-                        2,
-                    )];
+                    return vec![Item::text(no_symbol_index_msg(self.e, &src, &disp), 2)];
                 };
                 let hits = o.find(name);
                 if hits.is_empty() {
@@ -946,22 +962,6 @@ impl Ctx<'_> {
             }
             Ok(Loaded::Big(big)) => self.big_items(big, disp, sel, since),
             Err(err) => vec![Item::text(format!("==> {disp}: {}\n", io_message(&err)), 2)],
-        }
-    }
-}
-
-/// Enclosing symbol of a hunk's first change (git-style function context).
-fn hunk_label(
-    g: &crate::diff::Group,
-    old: Option<&crate::outline::Outline>,
-    new: Option<&crate::outline::Outline>,
-) -> Option<String> {
-    match g.after.iter().find(|r| !r.is_empty()) {
-        Some(r) => new.and_then(|o| o.innermost_at(r.start).map(|i| o.qualified_name(i))),
-        None => {
-            let o = old?;
-            let l = g.before.first()?.start;
-            o.innermost_at(l).map(|i| o.qualified_name(i))
         }
     }
 }
@@ -3509,6 +3509,289 @@ fn collapse_json_compact(
     Some(out)
 }
 
+fn outline_missing_note(e: &Engine, src: &Source, outline_none: bool) -> &'static str {
+    if outline_none && src.lang.is_some() && e.limits.stopped().is_some() {
+        "symbol outline interrupted by request limit"
+    } else {
+        "no outline for this file type"
+    }
+}
+
+fn no_symbol_index_msg(e: &Engine, src: &Source, disp: &str) -> String {
+    let reason = if src.lang.is_some() && e.limits.stopped().is_some() {
+        "symbol outline interrupted by request limit"
+    } else {
+        "no symbol index for this file type"
+    };
+    format!("==> {disp}: {reason}; use {disp}:A-B or search\n")
+}
+
+fn diff_outline_and_tree(
+    e: &Engine,
+    src: &Source,
+) -> (Option<Arc<Outline>>, Option<tree_sitter::Tree>) {
+    if src.lang.is_some_and(|l| !l.is_structured_data()) {
+        match e.outline_with_tree(src) {
+            Some((o, t)) => (Some(o), t),
+            None => (None, None),
+        }
+    } else {
+        (e.outline(src), None)
+    }
+}
+
+fn cosmetic_summary_item(disp: &str, new: u64, old: u64, diff: &crate::diff::DiffText) -> Item {
+    Item::text(
+        format!(
+            "==> {disp} @{new:016x} (was @{old:016x}): formatting/comments only (+{} -{}, 0 semantic changes)\n",
+            diff.added, diff.removed
+        ),
+        2,
+    )
+}
+
+fn cosmetic_append_item(
+    e: &Engine,
+    prev: &Source,
+    src: &Arc<Source>,
+    disp: &str,
+    old: u64,
+    new: u64,
+) -> Option<Item> {
+    if src.lang.is_none_or(|l| l.is_structured_data()) || prev.lang != src.lang {
+        return None;
+    }
+    let (Some(old_o), Some(old_t)) = diff_outline_and_tree(e, prev) else {
+        return None;
+    };
+    let (Some(new_o), Some(new_t)) = diff_outline_and_tree(e, src) else {
+        return None;
+    };
+    let old_v = crate::diff::DiffVersion {
+        src: prev,
+        outline: &old_o,
+        tree: Some(&old_t),
+    };
+    let new_v = crate::diff::DiffVersion {
+        src,
+        outline: &new_o,
+        tree: Some(&new_t),
+    };
+    if !crate::diff::is_cosmetic_only(&old_v, &new_v) {
+        return None;
+    }
+    let diff = crate::diff::unified(&prev.data, &src.data, 0);
+    e.remember(src);
+    Some(cosmetic_summary_item(disp, new, old, &diff))
+}
+
+const GENERATED_HEADER_BYTES: usize = 8192;
+const GENERATED_HEADER_LINES: usize = 60;
+
+fn is_generated_source(src: &Source) -> bool {
+    is_generated_path(&src.path) || (!src.binary && has_generated_header(&src.data, src.lang))
+}
+
+fn is_generated_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.contains(".generated.")
+        || lower.contains(".gen.")
+        || lower.contains(".pb.")
+        || lower.contains("_generated.")
+        || lower.starts_with("zz_generated.")
+        || lower.ends_with(".generated")
+        || lower.ends_with(".g.dart")
+        || lower.ends_with(".freezed.dart")
+        || lower.ends_with(".designer.cs")
+        || lower.ends_with(".g.cs")
+        || lower.ends_with(".g.i.cs")
+        || lower.ends_with("_pb2.py")
+        || lower.ends_with("_pb2.pyi")
+        || lower.ends_with("_pb2_grpc.py")
+        || lower.ends_with("_pb2_grpc.pyi")
+        || lower.ends_with("_pb.js")
+        || lower.ends_with("_pb.ts")
+        || lower.ends_with("_pb.d.ts")
+        || lower.ends_with("_grpc_pb.js")
+        || lower.ends_with("_grpc_pb.d.ts")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderBlock {
+    SlashStar,
+    Html,
+}
+
+fn is_hash_comment_lang(lang: Option<LangId>) -> bool {
+    !matches!(
+        lang,
+        Some(
+            LangId::Rust
+                | LangId::C
+                | LangId::Cpp
+                | LangId::CSharp
+                | LangId::Java
+                | LangId::Go
+                | LangId::JavaScript
+                | LangId::TypeScript
+                | LangId::Tsx
+                | LangId::Swift
+                | LangId::Kotlin
+                | LangId::Scala
+                | LangId::ObjC
+                | LangId::Lua
+                | LangId::Luau
+                | LangId::Markdown
+                | LangId::Json
+        )
+    )
+}
+
+fn is_header_prologue(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("<?php")
+        || lower.starts_with("<?xml")
+        || lower.starts_with("<!doctype")
+        || trimmed == "'use strict';"
+        || trimmed == "\"use strict\";"
+        || trimmed == "'use strict'"
+        || trimmed == "\"use strict\""
+        || (lower.starts_with("package ") && !trimmed.contains(['=', '(', '"', '\'', '`', '{']))
+}
+
+fn has_unquoted_marker_ci(haystack: &str, needle_lower: &str, require_word_boundary: bool) -> bool {
+    let lower = haystack.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let nb = needle_lower.as_bytes();
+    let mut off = 0;
+    while let Some(rel) = lower[off..].find(needle_lower) {
+        let pos = off + rel;
+        let end = pos + nb.len();
+        let quoted_before = pos > 0 && matches!(bytes[pos - 1], b'`' | b'"' | b'\'');
+        let quoted_after = end < bytes.len() && matches!(bytes[end], b'`' | b'"' | b'\'');
+        if !quoted_before && !quoted_after {
+            if !require_word_boundary {
+                return true;
+            }
+            let before_ok =
+                pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+            let after_ok =
+                end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        off = pos + 1;
+    }
+    false
+}
+
+fn comment_text_has_generated_marker(text: &str) -> bool {
+    has_unquoted_marker_ci(text, "do not edit", true)
+        || has_unquoted_marker_ci(text, "@generated", true)
+        || has_unquoted_marker_ci(text, "<auto-generated", false)
+        || has_unquoted_marker_ci(text, "auto-generated", true)
+        || has_unquoted_marker_ci(text, "automatically generated", true)
+}
+
+fn has_generated_header(data: &[u8], lang: Option<LangId>) -> bool {
+    let head = &data[..data.len().min(GENERATED_HEADER_BYTES)];
+    let text = String::from_utf8_lossy(head);
+    let mut in_block: Option<HeaderBlock> = None;
+    let hash_comments = is_hash_comment_lang(lang);
+
+    for (line_idx, raw_line) in text.lines().take(GENERATED_HEADER_LINES).enumerate() {
+        let trimmed = raw_line.trim();
+        if let Some(kind) = in_block {
+            let closer = match kind {
+                HeaderBlock::SlashStar => "*/",
+                HeaderBlock::Html => "-->",
+            };
+            if let Some(end) = trimmed.find(closer) {
+                if comment_text_has_generated_marker(&trimmed[..end]) {
+                    return true;
+                }
+                in_block = None;
+                let after = trimmed[end + closer.len()..].trim();
+                if !after.is_empty() && !after.starts_with("//") && !after.starts_with("/*") {
+                    break;
+                }
+            } else if comment_text_has_generated_marker(trimmed) {
+                return true;
+            }
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            continue;
+        }
+        if line_idx == 0 && trimmed.starts_with("#!") {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/*") {
+            if let Some(end) = rest.find("*/") {
+                if comment_text_has_generated_marker(&rest[..end]) {
+                    return true;
+                }
+                let after = rest[end + 2..].trim();
+                if !after.is_empty() && !after.starts_with("//") && !after.starts_with("/*") {
+                    break;
+                }
+            } else {
+                if comment_text_has_generated_marker(rest) {
+                    return true;
+                }
+                in_block = Some(HeaderBlock::SlashStar);
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("<!--") {
+            if let Some(end) = rest.find("-->") {
+                if comment_text_has_generated_marker(&rest[..end]) {
+                    return true;
+                }
+                let after = rest[end + 3..].trim();
+                if !after.is_empty() && !after.starts_with("<!--") {
+                    break;
+                }
+            } else {
+                if comment_text_has_generated_marker(rest) {
+                    return true;
+                }
+                in_block = Some(HeaderBlock::Html);
+            }
+            continue;
+        }
+        let line_comment = if let Some(rest) = trimmed.strip_prefix("//") {
+            Some(rest)
+        } else if let Some(rest) = trimmed.strip_prefix("--") {
+            Some(rest)
+        } else if let Some(rest) = trimmed.strip_prefix(';') {
+            Some(rest)
+        } else if let Some(rest) = trimmed.strip_prefix('%') {
+            Some(rest)
+        } else if hash_comments && let Some(rest) = trimmed.strip_prefix('#') {
+            Some(rest)
+        } else {
+            None
+        };
+        if let Some(body) = line_comment {
+            if comment_text_has_generated_marker(body) {
+                return true;
+            }
+            continue;
+        }
+        if is_header_prologue(trimmed) {
+            continue;
+        }
+        break;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4029,5 +4312,323 @@ mod tests {
             sym_out.contains("explicit_line_001"),
             "tier=1 symbol was omitted ahead of tier=0 files:\n{sym_out}"
         );
+    }
+
+    fn etag_in(out: &str, name: &str) -> String {
+        let i = out
+            .find(name)
+            .unwrap_or_else(|| panic!("{name} not in:\n{out}"));
+        let at = out[i..].find('@').unwrap() + i + 1;
+        out[at..at + 16].to_string()
+    }
+
+    fn read_one(e: &Engine, target: &str, mode: Mode) -> String {
+        read_request(
+            e,
+            &ReadRequest {
+                targets: vec![target.to_string()],
+                mode,
+                budget: Some(8000),
+                numbers: true,
+            },
+        )
+    }
+
+    #[test]
+    fn etag_cosmetic_reformat_avoids_full_file_dump() {
+        let dir = TempDir::new();
+        let path = dir.path().join("lib.rs");
+        let mut ugly = String::new();
+        let mut formatted = String::new();
+        for i in 0..20 {
+            ugly.push_str(&format!(
+                "pub fn f{i}(a:i32,b:i32)->i32{{\nlet c=a+b+{i};\nc*2\n}}\n"
+            ));
+            formatted.push_str(&format!(
+                "/// Doc {i}.\npub fn f{i}(a: i32, b: i32) -> i32 {{\n    // step\n    let c = a + b + {i};\n    c * 2\n}}\n"
+            ));
+        }
+        std::fs::write(&path, &ugly).unwrap();
+        let e = test_engine(dir.path());
+        let first = read_one(&e, "lib.rs", Mode::Auto);
+        let tag = etag_in(&first, "lib.rs");
+
+        std::fs::write(&path, &formatted).unwrap();
+        let out = read_one(&e, &format!("lib.rs@{tag}"), Mode::Auto);
+        assert!(
+            out.contains(&format!("(was @{tag}): formatting/comments only (")),
+            "{out}"
+        );
+        assert!(out.contains("0 semantic changes)"), "{out}");
+        assert!(!out.contains("@@"), "{out}");
+        assert!(!out.contains("full file is smaller"), "{out}");
+        assert!(!out.contains("let c = a + b"), "{out}");
+
+        let tag2 = etag_in(&out, "lib.rs");
+        std::fs::write(&path, format!("{formatted}// trailing note\n")).unwrap();
+        let appended_comment = read_one(&e, &format!("lib.rs@{tag2}"), Mode::Auto);
+        assert!(
+            appended_comment.contains("formatting/comments only (+1 -0, 0 semantic changes)"),
+            "{appended_comment}"
+        );
+    }
+
+    #[test]
+    fn etag_python_indent_and_directive_comments_are_structural() {
+        let dir = TempDir::new();
+        let e = test_engine(dir.path());
+
+        let py = dir.path().join("app.py");
+        let mut py_src = String::from(
+            "def calc(x):\n    if x > 0:\n        y = x + 1\n        return y\n    return 0\n",
+        );
+        for i in 0..15 {
+            py_src.push_str(&format!("\ndef keep_{i}(v):\n    return v + {i}\n"));
+        }
+        std::fs::write(&py, &py_src).unwrap();
+        let tag_py = etag_in(&read_one(&e, "app.py", Mode::Auto), "app.py");
+        std::fs::write(&py, py_src.replace("        return y\n", "    return y\n")).unwrap();
+        let out_py = read_one(&e, &format!("app.py@{tag_py}"), Mode::Auto);
+        assert!(
+            out_py.contains("calc [1-5]: body changed, signature unchanged"),
+            "{out_py}"
+        );
+        assert!(!out_py.contains("formatting/comments only"), "{out_py}");
+
+        let tag_py2 = etag_in(&out_py, "app.py");
+        let cur_py = std::fs::read_to_string(&py).unwrap();
+        std::fs::write(
+            &py,
+            cur_py.replace("return 0\n", "return 0  # noqa: E501\n"),
+        )
+        .unwrap();
+        let out_noqa = read_one(&e, &format!("app.py@{tag_py2}"), Mode::Auto);
+        assert!(
+            out_noqa.contains("calc [1-5]: body changed, signature unchanged"),
+            "{out_noqa}"
+        );
+        assert!(!out_noqa.contains("formatting/comments only"), "{out_noqa}");
+
+        let ts = dir.path().join("mod.ts");
+        let mut ts_src =
+            String::from("export function parse(x: any): number {\n  return x.val;\n}\n");
+        for i in 0..15 {
+            ts_src.push_str(&format!(
+                "\nexport function helper{i}(n: number): number {{\n  return n + {i};\n}}\n"
+            ));
+        }
+        std::fs::write(&ts, &ts_src).unwrap();
+        let tag_ts = etag_in(&read_one(&e, "mod.ts", Mode::Auto), "mod.ts");
+        std::fs::write(
+            &ts,
+            ts_src.replace("  return x.val;\n", "  // @ts-ignore\n  return x.val;\n"),
+        )
+        .unwrap();
+        let out_ts = read_one(&e, &format!("mod.ts@{tag_ts}"), Mode::Auto);
+        assert!(
+            out_ts.contains("parse [1-4]: body changed, signature unchanged"),
+            "{out_ts}"
+        );
+        assert!(!out_ts.contains("formatting/comments only"), "{out_ts}");
+    }
+
+    #[test]
+    fn etag_mixed_cosmetic_rename_and_import_outline() {
+        let dir = TempDir::new();
+        let e = test_engine(dir.path());
+        let path = dir.path().join("lib.rs");
+        let mut src = String::from(
+            "use std::io;\n\npub fn alpha(x: i32) -> i32 {\n    x+1\n}\n\npub fn beta(x: i32) -> i32 {\n    x + 2\n}\n\npub fn old_exact(a: i32, b: i32) -> i32 {\n    let s = a + b;\n    s * 2\n}\n\npub fn old_fuzzy(a: i32, b: i32) -> i32 {\n    let sum = a + b;\n    let doubled = sum * 2;\n    let clamped = doubled.min(100);\n    clamped + 1\n}\n\npub fn parse_port(s: &str) -> Option<u16> {\n    s.trim().parse::<u16>().ok()\n}\n",
+        );
+        for i in 0..20 {
+            src.push_str(&format!("\npub fn pad_{i}() -> i32 {{\n    {i}\n}}\n"));
+        }
+        std::fs::write(&path, &src).unwrap();
+        let tag1 = etag_in(&read_one(&e, "lib.rs", Mode::Auto), "lib.rs");
+
+        let v2 = src
+            .replace("    x+1\n", "    // spaced\n    x + 1\n")
+            .replace("    x + 2\n", "    x * 2\n")
+            .replace("pub fn old_exact(", "pub fn new_exact(")
+            .replace("pub fn old_fuzzy(", "pub fn new_fuzzy(")
+            .replace("doubled.min(100)", "doubled.min(200)")
+            .replace(
+                "pub fn parse_port(s: &str) -> Option<u16> {\n    s.trim().parse::<u16>().ok()\n}",
+                "pub fn format_ms(ms: u64) -> String {\n    format!(\"{ms}ms\")\n}",
+            );
+        std::fs::write(&path, &v2).unwrap();
+        let out_mix = read_one(&e, &format!("lib.rs@{tag1}"), Mode::Auto);
+        assert!(
+            out_mix.contains("alpha [3-6]: formatting/comments only"),
+            "{out_mix}"
+        );
+        assert!(
+            out_mix.contains("beta [8-10]: body changed, signature unchanged"),
+            "{out_mix}"
+        );
+        assert!(
+            out_mix.contains("old_exact -> new_exact [12-15]: renamed\n"),
+            "{out_mix}"
+        );
+        assert!(
+            out_mix.contains("old_fuzzy -> new_fuzzy [17-22]: renamed + body changed\n"),
+            "{out_mix}"
+        );
+        assert!(out_mix.contains("format_ms [24-26]: added"), "{out_mix}");
+        assert!(out_mix.contains("parse_port: removed"), "{out_mix}");
+
+        let tag2 = etag_in(&out_mix, "lib.rs");
+        let v3 = format!("use std::collections::HashMap;\n{v2}");
+        std::fs::write(&path, &v3).unwrap();
+        let out_imp_outline = read_one(&e, &format!("lib.rs@{tag2}"), Mode::Outline);
+        assert!(
+            out_imp_outline.contains("imports [1-1]: changed"),
+            "{out_imp_outline}"
+        );
+        assert!(!out_imp_outline.contains("@@"), "{out_imp_outline}");
+        assert!(
+            out_imp_outline.contains("hunks omitted for mode=outline"),
+            "{out_imp_outline}"
+        );
+    }
+
+    #[test]
+    fn generated_file_badge_path_and_header_detection() {
+        let dir = TempDir::new();
+        let e = test_engine(dir.path());
+
+        std::fs::write(
+            dir.path().join("api.pb.go"),
+            "package api\n\ntype Msg struct {\n\tId int\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("banner.go"),
+            "// Code generated by protoc. DO NOT EDIT.\npackage banner\n\nfunc Foo() int { return 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("schema.ts"),
+            "/* eslint-disable */\n/**\n * @generated\n */\nexport interface Row { id: string; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("hand.rs"),
+            "//! Detects `@generated` and \"DO NOT EDIT\" markers.\npub fn normal() -> &'static str {\n    \"// Code generated by protoc. DO NOT EDIT.\"\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("raw_test.rs"),
+            "const FIXTURE: &str = r#\"\n// Code generated by protoc. DO NOT EDIT.\n\"#;\npub fn fixture() -> &'static str { FIXTURE }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("README.md"),
+            "# AUTO-GENERATED files\n\nFiles with DO NOT EDIT or @generated.\n",
+        )
+        .unwrap();
+
+        let pb_out = read_one(&e, "api.pb.go", Mode::Auto);
+        assert!(pb_out.contains(", generated)"), "{pb_out}");
+        let banner_out = read_one(&e, "banner.go", Mode::Auto);
+        assert!(banner_out.contains(", generated)"), "{banner_out}");
+        let schema_out = read_one(&e, "schema.ts", Mode::Auto);
+        assert!(schema_out.contains(", generated)"), "{schema_out}");
+
+        let hand_out = read_one(&e, "hand.rs", Mode::Auto);
+        assert!(!hand_out.contains(", generated"), "{hand_out}");
+        let raw_out = read_one(&e, "raw_test.rs", Mode::Auto);
+        assert!(!raw_out.contains(", generated"), "{raw_out}");
+        let md_out = read_one(&e, "README.md", Mode::Auto);
+        assert!(!md_out.contains(", generated"), "{md_out}");
+
+        assert!(is_generated_path(Path::new("types.generated.ts")));
+        assert!(is_generated_path(Path::new("client.gen.go")));
+        assert!(is_generated_path(Path::new("model.g.dart")));
+        assert!(is_generated_path(Path::new("Form1.Designer.cs")));
+        assert!(is_generated_path(Path::new("service_pb2.py")));
+        assert!(!is_generated_path(Path::new("code_gen.py")));
+        assert!(!is_generated_path(Path::new("global.d.ts")));
+
+        assert!(has_generated_header(
+            b"// <auto-generated>\nnamespace Foo {}\n",
+            Some(LangId::CSharp)
+        ));
+        assert!(has_generated_header(
+            b"# Generated by protoc. DO NOT EDIT!\nx = 1\n",
+            Some(LangId::Python)
+        ));
+        assert!(!has_generated_header(
+            b"# DO NOT EDIT\nlocal x = 1\n",
+            Some(LangId::Lua)
+        ));
+        assert!(!has_generated_header(
+            b"# DO NOT EDIT\nlocal x: number = 1\n",
+            Some(LangId::Luau)
+        ));
+        assert!(!has_generated_header(
+            format!("{}// DO NOT EDIT\n", "let x = 1;\n".repeat(65)).as_bytes(),
+            Some(LangId::Rust)
+        ));
+    }
+
+    #[test]
+    fn outline_interrupted_by_request_limit_message() {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("a.rs"), "pub fn work() -> i32 { 1 }\n").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "plain text\n").unwrap();
+        let e = test_engine(dir.path());
+        e.limits.cancel();
+
+        let sym_out = read_one(&e, "a.rs#work", Mode::Auto);
+        assert!(
+            sym_out.contains("symbol outline interrupted by request limit"),
+            "{sym_out}"
+        );
+        assert!(
+            !sym_out.contains("no symbol index for this file type"),
+            "{sym_out}"
+        );
+
+        let outline_out = read_one(&e, "a.rs", Mode::Outline);
+        assert!(
+            outline_out.contains("symbol outline interrupted by request limit"),
+            "{outline_out}"
+        );
+        assert!(
+            !outline_out.contains("no outline for this file type"),
+            "{outline_out}"
+        );
+
+        let txt_sym = read_one(&e, "notes.txt#work", Mode::Auto);
+        assert!(
+            txt_sym.contains("no symbol index for this file type"),
+            "{txt_sym}"
+        );
+        let txt_outline = read_one(&e, "notes.txt", Mode::Outline);
+        assert!(
+            txt_outline.contains("no outline for this file type"),
+            "{txt_outline}"
+        );
+    }
+
+    #[test]
+    fn etag_markdown_and_json_edits_never_marked_cosmetic_only() {
+        let dir = TempDir::new();
+        let e = test_engine(dir.path());
+
+        let md = dir.path().join("README.md");
+        std::fs::write(&md, "# Title\n\npara one\n\n## Next\n\npara two\n").unwrap();
+        let md_tag = etag_in(&read_one(&e, "README.md", Mode::Auto), "README.md");
+        std::fs::write(&md, "# Title\n\n\npara one\n\n## Next\n\npara two\n").unwrap();
+        let md_out = read_one(&e, &format!("README.md@{md_tag}"), Mode::Auto);
+        assert!(!md_out.contains("formatting/comments only"), "{md_out}");
+
+        let js = dir.path().join("cfg.json");
+        std::fs::write(&js, "{\n  \"a\": 1,\n  \"b\": 2\n}\n").unwrap();
+        let js_tag = etag_in(&read_one(&e, "cfg.json", Mode::Auto), "cfg.json");
+        std::fs::write(&js, "{\n    \"a\": 1,\n    \"b\": 2\n}\n").unwrap();
+        let js_out = read_one(&e, &format!("cfg.json@{js_tag}"), Mode::Auto);
+        assert!(!js_out.contains("formatting/comments only"), "{js_out}");
     }
 }
