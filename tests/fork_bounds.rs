@@ -665,3 +665,369 @@ fn a_definition_after_a_very_long_line_is_still_found() {
     );
     assert!(out.contains("crate::generated::after_long()"), "{out}");
 }
+
+fn run_with_walker(fx: &Fx, portable: bool, args: &[&str]) -> String {
+    let mut cmd = fx.cmd();
+    if portable {
+        cmd.env("SPEEDREAD_WALKER", "portable");
+    } else {
+        cmd.env_remove("SPEEDREAD_WALKER");
+    }
+    let out = cmd.args(args).output().expect("run speedread");
+    assert!(
+        out.status.success(),
+        "speedread (portable={portable}) {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn parse_map_json(stdout: &str) -> Vec<(String, bool)> {
+    let mut rows: Vec<(String, bool)> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let v: Value = serde_json::from_str(l).expect("valid map json line");
+            let path = v["path"].as_str().expect("path string").to_string();
+            let is_symlink = v.get("symlink").is_some();
+            (path, is_symlink)
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+fn parse_search_files_json(stdout: &str) -> Vec<(String, u64)> {
+    let mut rows: Vec<(String, u64)> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let v: Value = serde_json::from_str(l).expect("valid search json line");
+            let path = v["path"].as_str().expect("path string").to_string();
+            let matches = v["matches"].as_u64().expect("matches count");
+            (path, matches)
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn walker_native_and_portable_match_on_seeded_tree() {
+    let fx = Fx::new("walk-diff", 0);
+    let repo = fx.dir.join("repo");
+
+    std::fs::write(
+        repo.join(".gitignore"),
+        "*.log\n!important.log\nbuild/\nignored_dir/\n",
+    )
+    .unwrap();
+
+    let files = [
+        ("important.log", "walker_diff_token negated root log\n"),
+        ("drop.log", "walker_diff_token ignored root log\n"),
+        ("build/artifact.txt", "walker_diff_token ignored build\n"),
+        (
+            "ignored_dir/skipped.rs",
+            "fn skipped() { /* walker_diff_token */ }\n",
+        ),
+        (".hidden_root", "walker_diff_token hidden root\n"),
+        (
+            "crates/core/src/alpha.rs",
+            "pub fn alpha() -> &'static str { \"walker_diff_token\" }\n",
+        ),
+        (
+            "crates/core/src/beta.rs",
+            "pub fn beta() -> &'static str { \"walker_diff_token\" }\n",
+        ),
+        (
+            "crates/core/deep/nested/gamma.rs",
+            "pub fn gamma() -> &'static str { \"walker_diff_token\" }\n",
+        ),
+        ("crates/net/.gitignore", "*.tmp\n!keep.tmp\n"),
+        (
+            "crates/net/src/delta.rs",
+            "pub fn delta() -> &'static str { \"walker_diff_token\" }\n",
+        ),
+        (
+            "crates/net/keep.tmp",
+            "walker_diff_token negated nested tmp\n",
+        ),
+        (
+            "crates/net/discard.tmp",
+            "walker_diff_token ignored nested tmp\n",
+        ),
+        (
+            "crates/net/.hidden_nested",
+            "walker_diff_token hidden nested\n",
+        ),
+        (
+            "services/api/handler.ts",
+            "export const tag = 'walker_diff_token';\n",
+        ),
+        ("services/worker/job.py", "TAG = 'walker_diff_token'\n"),
+        ("docs/guide.md", "# Guide\nwalker_diff_token\n"),
+    ];
+    for (rel, body) in files {
+        let p = repo.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, body).unwrap();
+    }
+
+    std::fs::create_dir_all(repo.join("links")).unwrap();
+    std::os::unix::fs::symlink(
+        "../crates/core/src/alpha.rs",
+        repo.join("links/file_link.rs"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("../crates/core", repo.join("links/dir_link")).unwrap();
+
+    let native_map = parse_map_json(&run_with_walker(&fx, false, &["map", "--json"]));
+    let portable_map = parse_map_json(&run_with_walker(&fx, true, &["map", "--json"]));
+
+    let served = native_map.len();
+    assert!(served >= 10, "expected >= 10 walked entries, got {served}");
+    assert_eq!(native_map, portable_map);
+
+    for expected in [
+        ("important.log", false),
+        ("crates/net/keep.tmp", false),
+        (".hidden_root", false),
+        ("crates/net/.hidden_nested", false),
+        ("crates/core/deep/nested/gamma.rs", false),
+        ("links/file_link.rs", true),
+        ("links/dir_link", true),
+    ] {
+        assert!(
+            native_map.contains(&(expected.0.to_string(), expected.1)),
+            "missing expected entry {expected:?} in {native_map:?}"
+        );
+    }
+    for excluded in [
+        "drop.log",
+        "build/artifact.txt",
+        "ignored_dir/skipped.rs",
+        "crates/net/discard.tmp",
+        "links/dir_link/src/alpha.rs",
+    ] {
+        assert!(
+            !native_map.iter().any(|(p, _)| p == excluded),
+            "unexpected excluded entry {excluded} in {native_map:?}"
+        );
+    }
+
+    let native_search = parse_search_files_json(&run_with_walker(
+        &fx,
+        false,
+        &["search", "walker_diff_token", "--output", "files", "--json"],
+    ));
+    let portable_search = parse_search_files_json(&run_with_walker(
+        &fx,
+        true,
+        &["search", "walker_diff_token", "--output", "files", "--json"],
+    ));
+
+    let search_served = native_search.len();
+    assert!(
+        search_served >= 10,
+        "expected >= 10 searched files, got {search_served}"
+    );
+    assert_eq!(native_search, portable_search);
+    assert!(
+        !native_search.iter().any(|(p, _)| p.starts_with("links/")),
+        "symlinks must not be followed during search: {native_search:?}"
+    );
+}
+
+fn extract_etag_hex(header: &str) -> String {
+    let at = header
+        .find('@')
+        .unwrap_or_else(|| panic!("no @etag in header: {header:?}"));
+    header[at + 1..at + 17].to_string()
+}
+
+#[test]
+fn reader_source_and_bigfile_match_on_slices_and_etag_append() {
+    use speedread::engine::{Config, Engine};
+    use speedread::read::{Mode, ReadRequest, read};
+    use speedread::source::{BigFile, MAX_IN_MEMORY, Source};
+    use speedread::workspace::Workspace;
+    use std::fs::OpenOptions;
+
+    let fx = Fx::new("reader-diff", 0);
+    let repo = fx.dir.join("repo");
+
+    let direct_path = repo.join("direct.txt");
+    let mut direct_buf = Vec::new();
+    for i in 0..2_600usize {
+        if i % 97 == 0 {
+            direct_buf.push(b'\n');
+        } else {
+            writeln!(direct_buf, "row={i:05} payload=alpha_{:04}_omega", i * 7).unwrap();
+        }
+    }
+    std::fs::write(&direct_path, &direct_buf).unwrap();
+
+    let src = Source::load(&direct_path).unwrap();
+    let big = BigFile::scan(&direct_path).unwrap();
+    assert_eq!(src.etag(), big.etag());
+    assert_eq!(src.line_count() as u64, big.lines);
+    assert_eq!(src.ends_with_newline(), big.ends_nl);
+    assert_eq!(src.binary, big.binary);
+
+    let mut direct_served = 0usize;
+    for (a, b) in [
+        (0u64, 20u64),
+        (1020, 1032),
+        (2044, 2060),
+        (2580, 2599),
+        (0, 2599),
+    ] {
+        let got = big.read_lines(a, b, usize::MAX).unwrap();
+        let expected_len = (b - a + 1) as usize;
+        assert_eq!(got.len(), expected_len, "slice {a}..={b}");
+        for (offset, (line, cut)) in got.iter().enumerate() {
+            assert!(!cut);
+            assert_eq!(
+                line.as_slice(),
+                src.line(a as usize + offset),
+                "line mismatch at {}",
+                a as usize + offset
+            );
+            direct_served += 1;
+        }
+    }
+    assert!(
+        direct_served >= 2_600,
+        "expected >= 2600 compared lines, got {direct_served}"
+    );
+
+    let mut append_direct = Vec::new();
+    for j in 0..15usize {
+        writeln!(append_direct, "appended_direct={j:02} checksum={}", j * 31).unwrap();
+    }
+    {
+        let mut f = OpenOptions::new().append(true).open(&direct_path).unwrap();
+        f.write_all(&append_direct).unwrap();
+    }
+    let src_after = Source::load(&direct_path).unwrap();
+    let big_after = BigFile::scan(&direct_path).unwrap();
+    assert!(src_after.data.starts_with(&src.data));
+    assert!(big_after.prefix_hash_matches(big.len, big.etag()).unwrap());
+    let appended_rows = big_after
+        .read_lines(big.lines, big_after.lines - 1, usize::MAX)
+        .unwrap();
+    assert_eq!(appended_rows.len(), 15);
+    for (offset, (line, cut)) in appended_rows.iter().enumerate() {
+        assert!(!cut);
+        assert_eq!(line.as_slice(), src_after.line(src.line_count() + offset));
+    }
+
+    let mut mutated = src_after.data.clone();
+    mutated[0] = b'X';
+    std::fs::write(&direct_path, &mutated).unwrap();
+    let src_mut = Source::load(&direct_path).unwrap();
+    let big_mut = BigFile::scan(&direct_path).unwrap();
+    assert!(!src_mut.data.starts_with(&src.data));
+    assert!(!big_mut.prefix_hash_matches(big.len, big.etag()).unwrap());
+
+    let mut shared_prefix = Vec::new();
+    for i in 0..2_400usize {
+        writeln!(
+            shared_prefix,
+            "entry={i:04} module=core::batch_{:03} status=ok",
+            i % 128
+        )
+        .unwrap();
+    }
+
+    let small_path = repo.join("small.txt");
+    let big_path = repo.join("big.txt");
+    std::fs::write(&small_path, &shared_prefix).unwrap();
+    {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&big_path).unwrap());
+        f.write_all(&shared_prefix).unwrap();
+        let mut pad_line = Vec::with_capacity(61_440);
+        pad_line.extend_from_slice(b"pad=");
+        pad_line.extend(std::iter::repeat_n(b'p', 60_000));
+        pad_line.push(b'\n');
+        let needed = (MAX_IN_MEMORY as usize).saturating_sub(shared_prefix.len()) + 262_144;
+        let pad_count = needed.div_ceil(pad_line.len());
+        for _ in 0..pad_count {
+            f.write_all(&pad_line).unwrap();
+        }
+        f.flush().unwrap();
+    }
+    assert!(std::fs::metadata(&big_path).unwrap().len() > MAX_IN_MEMORY);
+
+    let ws = Workspace::new(vec![repo.clone()], false, false).unwrap();
+    let engine = Engine::new(ws, Config::default());
+
+    let read_target = |target: String| {
+        read(
+            &engine,
+            &ReadRequest {
+                targets: vec![target],
+                mode: Mode::Full,
+                budget: Some(8000),
+                numbers: true,
+            },
+        )
+    };
+
+    let mut read_served = 0usize;
+    let mut small_etag = String::new();
+    let mut big_etag = String::new();
+    for range in ["1-25", "1020-1035", "2045-2060", "2380-2400"] {
+        let small_out = read_target(format!("small.txt:{range}"));
+        let big_out = read_target(format!("big.txt:{range}"));
+        let (small_hdr, small_body) = small_out.split_once('\n').expect("small header");
+        let (big_hdr, big_body) = big_out.split_once('\n').expect("big header");
+        assert!(!small_hdr.contains(", streamed)"), "{small_hdr}");
+        assert!(big_hdr.contains(", streamed)"), "{big_hdr}");
+        assert!(!small_body.is_empty());
+        assert_eq!(small_body, big_body, "slice mismatch for {range}");
+        read_served += small_body.lines().count();
+        if small_etag.is_empty() {
+            small_etag = extract_etag_hex(small_hdr);
+            big_etag = extract_etag_hex(big_hdr);
+        }
+    }
+    assert!(
+        read_served >= 70,
+        "expected >= 70 compared read lines, got {read_served}"
+    );
+
+    let mut suffix = Vec::new();
+    for k in 0..12usize {
+        writeln!(suffix, "tail_event={k:02} token=delta_append_{k:02}").unwrap();
+    }
+    for path in [&small_path, &big_path] {
+        let mut f = OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(&suffix).unwrap();
+    }
+
+    let small_diff = read_target(format!("small.txt@{small_etag}"));
+    let big_diff = read_target(format!("big.txt@{big_etag}"));
+    let (small_dhdr, small_dbody) = small_diff.split_once('\n').expect("small diff header");
+    let (big_dhdr, big_dbody) = big_diff.split_once('\n').expect("big diff header");
+    assert!(small_dhdr.contains("+12 lines appended"), "{small_dhdr}");
+    assert!(big_dhdr.contains("+12 lines appended"), "{big_dhdr}");
+
+    fn payload_lines(body: &str) -> Vec<&str> {
+        body.lines()
+            .filter_map(|l| l.split_once('\t').map(|(_, rest)| rest))
+            .collect()
+    }
+    let small_appended = payload_lines(small_dbody);
+    let big_appended = payload_lines(big_dbody);
+    assert_eq!(small_appended.len(), 12, "{small_diff}");
+    assert_eq!(small_appended, big_appended);
+
+    let small_etag2 = extract_etag_hex(small_dhdr);
+    let big_etag2 = extract_etag_hex(big_dhdr);
+    let small_same = read_target(format!("small.txt@{small_etag2}"));
+    let big_same = read_target(format!("big.txt@{big_etag2}"));
+    assert!(small_same.contains("unchanged"), "{small_same}");
+    assert!(big_same.contains("unchanged"), "{big_same}");
+}
