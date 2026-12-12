@@ -128,6 +128,8 @@ pub fn line_number_tokens(digits: f32) -> f32 {
     digits * W_DIGITS + W_DIGIT_RUNS + W_WS_RUNS * 0.5
 }
 
+pub const FIT_TEXT_RESERVE: f32 = 40.0;
+
 /// Cut `out` at a line boundary so its estimate stays within `limit` tokens
 /// (`scale` converts estimates to the client's tokenizer). Returns whether
 /// anything was cut and the pre-marker kept byte length.
@@ -135,7 +137,6 @@ pub fn fit_text_kept(out: &mut String, limit: usize, scale: f32) -> (bool, usize
     if estimate(out.as_bytes()) * scale <= limit as f32 {
         return (false, out.len());
     }
-    let reserve = 40.0;
     let mut c = Counter::default();
     let mut cut = 0;
     let bytes = out.as_bytes();
@@ -143,7 +144,7 @@ pub fn fit_text_kept(out: &mut String, limit: usize, scale: f32) -> (bool, usize
     while start < bytes.len() {
         let end = memchr::memchr(b'\n', &bytes[start..]).map_or(bytes.len(), |i| start + i + 1);
         c.feed(&bytes[start..end]);
-        if c.tokens() * scale > limit as f32 - reserve {
+        if c.tokens() * scale > limit as f32 - FIT_TEXT_RESERVE {
             break;
         }
         cut = end;

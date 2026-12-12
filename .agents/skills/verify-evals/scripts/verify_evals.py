@@ -12,6 +12,7 @@ import random
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -1720,6 +1721,517 @@ def check_p5c(agy_eval, adoption, repo_root: Path, bench_dir: Path | None, stric
     )
 
 
+def _find_newest_speedread_binary(repo_root: Path) -> Path | None:
+    cands: list[Path] = []
+    for rel in ("target/release/speedread", "target/debug/speedread"):
+        cand = repo_root / rel
+        if cand.is_file() and os.access(cand, os.X_OK):
+            cands.append(cand)
+    if not cands:
+        return None
+    return max(cands, key=lambda p: p.stat().st_mtime)
+
+
+def check_p6a(agy_eval, adoption, repo_root: Path, bench_dir: Path | None, strict_live: bool) -> PropertyResult:
+    t0 = time.perf_counter()
+    findings: list[Finding] = []
+    checked = 0
+
+    flow_path = repo_root / "evals" / "agy_flow_tasks.json"
+    if not flow_path.is_file():
+        findings.append(Finding(
+            title="Missing evals/agy_flow_tasks.json",
+            plain_english="The expanded flow & call-hints task suite is missing.",
+            code_ref="evals/agy_flow_tasks.json",
+            witness=str(flow_path),
+        ))
+        return PropertyResult("P6a", "P6", "Flow suite & expanded corpora integrity", False, 1, time.perf_counter() - t0, "", findings)
+
+    flow_suite = json.loads(flow_path.read_text(encoding="utf-8"))
+    tasks = flow_suite.get("tasks", [])
+    roadmap_ids = {t["id"] for t in json.loads((repo_root / "evals" / "agy_roadmap_tasks.json").read_text(encoding="utf-8"))["tasks"]}
+    scoped_ids = {t["id"] for t in json.loads((repo_root / "evals" / "agy_scoped_tasks.json").read_text(encoding="utf-8"))["tasks"]}
+    forbidden_prompt_rx = re.compile(r"\b(speedread|mcp|skeleton|outline|trace|read_file|run_command)\b", re.I)
+
+    seen_ids: set[str] = set()
+    valid_phases = {"flow-search-overflow", "flow-read-hints", "flow-negative-control"}
+    for task in tasks:
+        checked += 1
+        tid = task["id"]
+        if tid in seen_ids or tid in roadmap_ids or tid in scoped_ids:
+            findings.append(Finding(
+                title=f"Duplicate or colliding task ID {tid}",
+                plain_english="Task IDs must be unique across agy_flow_tasks, agy_roadmap_tasks, and agy_scoped_tasks.",
+                code_ref=f"evals/agy_flow_tasks.json#{tid}",
+                witness=tid,
+            ))
+        seen_ids.add(tid)
+        if task.get("phase") not in valid_phases:
+            findings.append(Finding(
+                title=f"Unexpected phase in {tid}",
+                plain_english=f"Phase {task.get('phase')!r} is outside expected flow phases {sorted(valid_phases)}.",
+                code_ref=f"evals/agy_flow_tasks.json#{tid}",
+                witness=str(task.get("phase")),
+            ))
+        prompt_bad = adoption.prompt_violations(task["prompt"])
+        if prompt_bad or forbidden_prompt_rx.search(task["prompt"]):
+            findings.append(Finding(
+                title=f"Prompt hygiene violation in {tid}",
+                plain_english="Unprompted task prompt mentions forbidden tool or mode terminology.",
+                code_ref=f"evals/agy_flow_tasks.json#{tid}",
+                witness=f"violations={prompt_bad!r}, prompt={task['prompt']!r}",
+            ))
+        score, passed, hits = agy_eval.grade(task, task["reference"])
+        if not passed or score != 1.0:
+            findings.append(Finding(
+                title=f"Oracle reference fails grader in {tid}",
+                plain_english="Task reference answer does not achieve score=1.0 under agy_eval.grade.",
+                code_ref=f"evals/agy_flow_tasks.json#{tid}",
+                witness=f"score={score}, passed={passed}, hits={hits}, ref={task['reference']!r}",
+            ))
+
+    corpora = json.loads((repo_root / "evals" / "corpora.json").read_text(encoding="utf-8"))["repos"]
+    sha_rx = re.compile(r"^[0-9a-fA-F]{40}$")
+    for rname, spec in corpora.items():
+        checked += 1
+        if not sha_rx.match(spec.get("commit", "")):
+            findings.append(Finding(
+                title=f"Non-40-char SHA for {rname} in corpora.json",
+                plain_english="Every pinned repo commit in corpora.json must be a full 40-character SHA.",
+                code_ref=f"evals/corpora.json#{rname}",
+                witness=str(spec.get("commit")),
+            ))
+
+    expected_local = ("flask", "gin", "ripgrep", "zod", "Alamofire", "acorn", "gson", "jq", "fmt")
+    missing_repos: list[str] = []
+    if bench_dir is not None:
+        for rname in expected_local:
+            dest = bench_dir / rname
+            if not dest.is_dir():
+                missing_repos.append(rname)
+                continue
+            for sent in corpora[rname].get("sentinels", []):
+                checked += 1
+                fpath = dest / sent["path"]
+                if not fpath.is_file():
+                    findings.append(Finding(
+                        title=f"Missing sentinel file {rname}/{sent['path']}",
+                        plain_english="Pinned corpus file expected by corpora.json sentinel is missing.",
+                        code_ref=f"evals/corpora.json#{rname}",
+                        witness=str(fpath),
+                    ))
+                    continue
+                lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+                ln = sent["line"]
+                got = lines[ln - 1] if 1 <= ln <= len(lines) else "<EOF>"
+                if sent["contains"] not in got:
+                    findings.append(Finding(
+                        title=f"Sentinel mismatch in {rname}/{sent['path']}:{ln}",
+                        plain_english="Checked-out bench repo does not match its pinned sentinel line.",
+                        code_ref=f"evals/corpora.json#{rname}",
+                        witness=f"expected {sent['contains']!r} in {got!r}",
+                    ))
+    if strict_live and (bench_dir is None or missing_repos):
+        findings.append(Finding(
+            title="Expanded bench repos missing in --strict-live mode",
+            plain_english="All 9 external benchmark repos must be present under --bench in --strict-live mode.",
+            code_ref="evals/corpora.json",
+            witness=f"missing={missing_repos!r}",
+        ))
+
+    note = f"{len(tasks)} flow tasks across {len({t['repo'] for t in tasks})} repos; {len(corpora)} corpora pins verified"
+    return PropertyResult("P6a", "P6", "Flow suite & expanded corpora integrity", not findings, checked, time.perf_counter() - t0, note, findings)
+
+
+def check_p6b(agy_eval, adoption, repo_root: Path, bench_dir: Path | None, strict_live: bool) -> PropertyResult:
+    t0 = time.perf_counter()
+    findings: list[Finding] = []
+    suite = json.loads((repo_root / "evals" / "agy_flow_tasks.json").read_text(encoding="utf-8"))
+    by_id = {t["id"]: t for t in suite["tasks"]}
+
+    adversarial = [
+        ("flow-jq-block-bind-chain", "block_bind_subblock_inner (306) -> block_bind_subblock (352) -> block_bind_each (357) -> block_bind (367).", "reversed call order"),
+        ("flow-jq-compile-chain", "src/execute.c (1281, 1253), src/compile.c (1365, 1210), and compile.h.", "header prototype leakage"),
+        ("flow-acorn-parse-entry", "parse (82) and parseExpressionAt (90) delegate to acorn.d.ts and state.js.", "ambient .d.ts stub leakage"),
+        ("flow-alamofire-perform-chain", "performSetupOperations (1246) -> performUploadRequest -> perform -> performEagerlyIfNecessary (1157).", "reversed Swift chain order"),
+        ("hint-zod-safeparse-delegation", "parse calls safeParse; safeParse calls _parseSync, _parseAsync, handleResult, and toLowerCase.", "hallucinated stdlib & async hints"),
+        ("hint-gson-tojson-delegation", "toJson calls newJsonWriter (642) and getAdapter (999).", "wrong call line number"),
+        ("ctrl-flow-acorn-identifier-no-call", "Yes, they call each other and isInAstralSet.", "wrong yes/no answer"),
+        ("ctrl-flow-gin-abortwithstatus-no-chain", "Yes, AbortWithStatusJSON calls AbortWithStatus, Abort, and JSON.", "wrong yes/no answer"),
+        ("ctrl-flow-flask-url-for-direction", "Flask.url_for calls helpers.py url_for starting on line 244.", "reversed cross-file direction"),
+        ("ctrl-flow-jq-bind-direction", "block_bind calls block_bind_each; yes, block_bind_subblock_inner calls block_bind.", "false upward cycle"),
+    ]
+    for tid, wrong_answer, label in adversarial:
+        task = by_id[tid]
+        score, passed, hits = agy_eval.grade(task, wrong_answer)
+        if passed:
+            findings.append(Finding(
+                title=f"Adversarial wrong answer accepted by {tid} ({label})",
+                plain_english=f"Grader accepted a false answer ({label}) for {tid}.",
+                code_ref=f"evals/agy_flow_tasks.json#{tid}",
+                witness=f"answer={wrong_answer!r}, score={score}, hits={hits}",
+            ))
+
+    return PropertyResult(
+        "P6b",
+        "P6",
+        "Flow suite adversarial negative-witness rejection",
+        not findings,
+        len(adversarial),
+        time.perf_counter() - t0,
+        f"{len(adversarial)} adversarial wrong answers rejected",
+        findings,
+    )
+
+
+def check_p6c(agy_eval, adoption, repo_root: Path, bench_dir: Path | None, strict_live: bool) -> PropertyResult:
+    t0 = time.perf_counter()
+    findings: list[Finding] = []
+    checked = 0
+    skipped: list[str] = []
+    suite = json.loads((repo_root / "evals" / "agy_flow_tasks.json").read_text(encoding="utf-8"))
+    by_id = {t["id"]: t for t in suite["tasks"]}
+
+    search_rs = repo_root / "src" / "search.rs"
+    sr_lines = _find_matching_lines(search_rs, r"^pub fn search\(") + _find_matching_lines(search_rs, r"^fn load_and_analyze\(")
+    sr_task = by_id["hint-speedread-search-delegation"]
+    prompt_lines = [int(m) for m in re.findall(r"\bline (\d+)\b", sr_task["prompt"])]
+    checked += 1
+    if len(sr_lines) != 2 or sr_lines != prompt_lines:
+        findings.append(Finding(
+            title="Stale speedread line anchor in hint-speedread-search-delegation",
+            plain_english="src/search.rs search/load_and_analyze lines moved away from prompt anchor.",
+            code_ref="evals/agy_flow_tasks.json#hint-speedread-search-delegation",
+            witness=f"actual={sr_lines}, prompt={prompt_lines}",
+        ))
+
+    bench_anchors = [
+        ("flow-jq-compile-chain", "jq", [
+            ("src/execute.c", r"^int jq_compile\(", 1281),
+            ("src/execute.c", r"^int jq_compile_args\(", 1253),
+            ("src/compile.c", r"^int block_compile\(", 1365),
+            ("src/compile.c", r"^static int compile\(", 1210),
+        ]),
+        ("flow-jq-block-bind-chain", "jq", [
+            ("src/compile.c", r"^static block block_bind\(", 367),
+            ("src/compile.c", r"^static int block_bind_each\(", 357),
+            ("src/compile.c", r"^static int block_bind_subblock\(", 352),
+            ("src/compile.c", r"^static int block_bind_subblock_inner\(", 306),
+        ]),
+        ("flow-ripgrep-ignore-build-chain", "ripgrep", [
+            ("crates/ignore/src/dir.rs", r"^\s*pub\(crate\) fn build\(&self\) -> Ignore", 809),
+            ("crates/ignore/src/dir.rs", r"^\s*pub\(crate\) fn build_with_cwd\(", 817),
+            ("crates/ignore/src/gitignore.rs", r"^\s*pub fn build_global\(", 375),
+        ]),
+        ("flow-alamofire-perform-chain", "Alamofire", [
+            ("Source/Core/Session.swift", r"^\s*func performEagerlyIfNecessary\(", 1157),
+            ("Source/Core/Session.swift", r"^\s*func performSetupOperations\(", 1246),
+        ]),
+        ("flow-acorn-parse-entry", "acorn", [
+            ("acorn/src/index.js", r"^export function parse\(", 82),
+            ("acorn/src/index.js", r"^export function parseExpressionAt\(", 90),
+        ]),
+        ("hint-flask-full-dispatch-helpers", "flask", [
+            ("src/flask/app.py", r"rv = self\.dispatch_request\(ctx\)", 1019),
+        ]),
+        ("hint-gson-tojson-delegation", "gson", [
+            ("gson/src/main/java/com/google/gson/Gson.java", r"newJsonWriter\(Streams\.writerForAppendable", 642),
+            ("gson/src/main/java/com/google/gson/Gson.java", r"getAdapter\(TypeToken\.get\(typeOfSrc\)\)", 672),
+        ]),
+        ("hint-fmt-zmij-decimal-chain", "fmt", [
+            ("include/fmt/format-inl.h", r"^inline auto divide_exact\(", 1918),
+            ("include/fmt/format-inl.h", r"^template <typename T> auto to_decimal\(", 1923),
+            ("include/fmt/format-inl.h", r"zmij::to_decimal<double>", 1962),
+        ]),
+        ("hint-acorn-regexp-helpers", "acorn", [
+            ("acorn/src/regexp.js", r"^\s*eat\(ch, forceU = false\)", 117),
+            ("acorn/src/regexp.js", r"^function isUnicodePropertyValueCharacter\(", 957),
+        ]),
+        ("ctrl-flow-flask-url-for-direction", "flask", [
+            ("src/flask/helpers.py", r"return current_app\.url_for\(", 244),
+        ]),
+        ("flow-ripgrep-bash-utils-fanin", "ripgrep", [
+            ("ci/utils.sh", r"^architecture\(\)", 30),
+            ("ci/utils.sh", r"^builder\(\)", 100),
+        ]),
+    ]
+
+    for tid, repo_name, specs in bench_anchors:
+        if bench_dir is None or not (bench_dir / repo_name).is_dir():
+            skipped.append(f"{tid}({repo_name})")
+            continue
+        for rel_file, pat, expected_line in specs:
+            checked += 1
+            matched = _find_matching_lines(bench_dir / repo_name / rel_file, pat)
+            if expected_line not in matched:
+                findings.append(Finding(
+                    title=f"Line anchor mismatch in {tid} ({repo_name}/{rel_file})",
+                    plain_english=f"Expected pattern {pat!r} at line {expected_line}, got {matched}.",
+                    code_ref=f"evals/agy_flow_tasks.json#{tid}",
+                    witness=f"expected={expected_line}, actual={matched}",
+                ))
+        task = by_id[tid]
+        grader_ints = _extract_grader_ints(task["graders"])
+        for rel_file, _, expected_line in specs:
+            checked += 1
+            if expected_line not in grader_ints and str(expected_line) not in task["prompt"]:
+                findings.append(Finding(
+                    title=f"Unreferenced line anchor in {tid} ({repo_name}/{rel_file})",
+                    plain_english=f"Anchor line {expected_line} is absent from both graders and prompt for {tid}.",
+                    code_ref=f"evals/agy_flow_tasks.json#{tid}",
+                    witness=f"expected_line={expected_line}, grader_ints={grader_ints}",
+                ))
+
+    if strict_live and skipped:
+        findings.append(Finding(
+            title="Flow bench anchors skipped in --strict-live mode",
+            plain_english="Some flow task line anchors were skipped because bench repos were missing.",
+            code_ref="evals/agy_flow_tasks.json",
+            witness=f"skipped={skipped!r}",
+        ))
+
+    note = f"verified {checked} live anchors" + (f" ({len(skipped)} skipped)" if skipped else "; all 10 repos verified")
+    return PropertyResult("P6c", "P6", "Flow suite live source-anchor integrity", not findings, checked, time.perf_counter() - t0, note, findings)
+
+
+def check_p6d(agy_eval, adoption, repo_root: Path, bench_dir: Path | None, strict_live: bool) -> PropertyResult:
+    t0 = time.perf_counter()
+    findings: list[Finding] = []
+    checked = 0
+
+    bin_path = _find_newest_speedread_binary(repo_root)
+    if bin_path is None:
+        if strict_live:
+            findings.append(Finding(
+                title="Compiled speedread binary missing in --strict-live mode",
+                plain_english="Build target/debug/speedread or target/release/speedread before running P6d.",
+                code_ref="src/flow.rs",
+                witness="no binary under target/{release,debug}/speedread",
+            ))
+        return PropertyResult("P6d", "P6", "Live binary flow & call-hint invariants (F1-F6, R1-R5, S1)", not findings, 0, time.perf_counter() - t0, "skipped (binary not built)", findings)
+
+    src_dir = repo_root / "src"
+    if strict_live and src_dir.is_dir():
+        checked += 1
+        newest_src = max(
+            (p for p in src_dir.rglob("*.rs") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            default=None,
+        )
+        if newest_src is not None and newest_src.stat().st_mtime > bin_path.stat().st_mtime:
+            findings.append(Finding(
+                title="Compiled speedread binary is older than src/*.rs in --strict-live mode",
+                plain_english=f"Binary {bin_path.relative_to(repo_root)} is stale relative to {newest_src.relative_to(repo_root)}; rebuild before verifying.",
+                code_ref=str(newest_src.relative_to(repo_root)),
+                witness=f"bin_mtime={bin_path.stat().st_mtime:.2f} < src_mtime={newest_src.stat().st_mtime:.2f}",
+            ))
+
+    def _run(root: Path, *cli_args: str) -> str:
+        return subprocess.check_output([str(bin_path), "--root", str(root), *cli_args], text=True, timeout=15)
+
+    with tempfile.TemporaryDirectory(prefix="sr-p6d-") as td:
+        ws = Path(td)
+        (ws / "src").mkdir()
+        (ws / "src" / "rec.rs").write_text("pub fn solo_rec(n: u32) -> u32 {\n    if n == 0 { 0 } else { solo_rec(n - 1) }\n}\n", encoding="utf-8")
+        (ws / "src" / "a.rs").write_text("use crate::b::iso_b;\npub fn iso_a() -> &'static str {\n    // iso_b()\n    \"iso_b()\"\n}\n", encoding="utf-8")
+        (ws / "src" / "b.rs").write_text("pub fn iso_b() -> usize {\n    1\n}\n", encoding="utf-8")
+        (ws / "src" / "x.rs").write_text("pub fn xfam_a() -> usize { xfam_b() }\n", encoding="utf-8")
+        (ws / "src" / "x.py").write_text("def xfam_b():\n    return 1\n", encoding="utf-8")
+        (ws / "src" / "e.ts").write_text("export function jsts_a() { return jsts_b(); }\n", encoding="utf-8")
+        (ws / "src" / "h.js").write_text("export function jsts_b() { return 1; }\n", encoding="utf-8")
+        (ws / "src" / "ov00.rs").write_text("pub fn ov_start() -> usize {\n    ov_mid()\n}\n", encoding="utf-8")
+        for i in range(1, 13):
+            pad = "\n".join(f'pub fn pad_{i}_{j}() {{ let _ = "ov_pad_{i}_{j}"; }}' for j in range(18))
+            (ws / "src" / f"ov{i:02d}_pad.rs").write_text(pad + "\n", encoding="utf-8")
+        (ws / "src" / "ov13.rs").write_text("pub fn ov_mid() -> usize {\n    ov_end()\n}\n", encoding="utf-8")
+        (ws / "src" / "ov14.rs").write_text("pub fn ov_end() -> usize {\n    9\n}\n", encoding="utf-8")
+        (ws / "src" / "cyc.rs").write_text("pub fn cyc_1() -> usize { cyc_2() }\npub fn cyc_2() -> usize { cyc_3() }\npub fn cyc_3() -> usize { cyc_1() }\n", encoding="utf-8")
+        (ws / "src" / "hints.rs").write_text(
+            "pub fn run_all(x: i32) -> i32 {\n"
+            "    // h_comment()\n"
+            "    let a = h_alpha(x);\n"
+            "    let b = h_beta(a);\n"
+            "    a + b\n"
+            "}\n"
+            "pub fn leaf_only(x: i32) -> i32 {\n"
+            "    let a = x + 1;\n"
+            "    let b = a * 2;\n"
+            "    b + 3\n"
+            "}\n"
+            "fn h_alpha(x: i32) -> i32 { x + 1 }\n"
+            "fn h_beta(x: i32) -> i32 { x + 2 }\n"
+            "fn h_comment(x: i32) -> i32 { x }\n",
+            encoding="utf-8",
+        )
+
+        (ws / "src" / "ctx.go").write_text(
+            "package app\nimport \"net/http\"\ntype Context struct { Request *http.Request; Writer http.ResponseWriter }\n"
+            "func (c *Context) Query(k string) string { return k }\n"
+            "func (c *Context) initQueryCache() { _ = c.Request.URL.Query() }\n"
+            "func (c *Context) SetCookie(k string) { _ = k }\n"
+            "func (c *Context) SetCookieData(ck *http.Cookie) { http.SetCookie(c.Writer, ck) }\n",
+            encoding="utf-8",
+        )
+        (ws / "src" / "json_box.ts").write_text(
+            "class Box {\n  parse(x: string) { return x; }\n  get shape() { return {}; }\n  readShape(d: any) { return d.shape(); }\n}\n"
+            "function loadCfg(raw: string) { return JSON.parse(raw); }\n",
+            encoding="utf-8",
+        )
+        (ws / "src" / "enum.swift").write_text(
+            "final class Sess {\n  func req(id: Int) -> Int { return id }\n"
+            "  func download(x: Int) -> Int { return makeDL(kind: .req(x)) }\n}\n",
+            encoding="utf-8",
+        )
+        (ws / "src" / "svc.php").write_text(
+            "<?php\nclass Svc {\n  public static function php_step() { return 1; }\n"
+            "  public static function php_run() { return self::php_step(); }\n"
+            "  public static function php_alt() { return static::php_step(); }\n}\n",
+            encoding="utf-8",
+        )
+        (ws / "src" / "dag_a.rs").write_text("pub fn run_cli() { search_request(); }\n", encoding="utf-8")
+        (ws / "src" / "dag_b.rs").write_text("pub fn handle_mcp() { search_request(); }\n", encoding="utf-8")
+        (ws / "src" / "dag_c.rs").write_text(
+            "pub fn search_request() { enforce_budget(); }\npub fn enforce_budget() {}\n",
+            encoding="utf-8",
+        )
+        (ws / "src" / "diamond.rs").write_text(
+            "pub fn d_root() { d_left(); d_right(); }\n"
+            "pub fn d_left() { d_join(); }\n"
+            "pub fn d_right() { d_join(); }\n"
+            "pub fn d_join() {}\n",
+            encoding="utf-8",
+        )
+        (ws / "web").mkdir()
+        (ws / "web" / "api.ts").write_text(
+            "export function fetchUsers() { return apiFetch(); }\nexport function apiFetch() { return []; }\n",
+            encoding="utf-8",
+        )
+        (ws / "srv").mkdir()
+        (ws / "srv" / "users.go").write_text(
+            "package srv\nfunc handleListUsers() { queryUsers() }\nfunc queryUsers() {}\n",
+            encoding="utf-8",
+        )
+        (ws / "scripts").mkdir()
+        (ws / "scripts" / "deploy.sh").write_text(
+            "#!/usr/bin/env bash\n"
+            "build-step() { echo ok; }\n"
+            "sha256_of() { echo abc; }\n"
+            "deploy-app() {\n  ENV=prod build-step\n  got=\"$(sha256_of pkg)\"\n}\n"
+            "fake_path() {\n  ./build-step\n  /usr/bin/sha256_of\n  echo build-step\n}\n"
+            "db:connect() { echo ok; }\n"
+            "db:migrate() { db:connect; }\n",
+            encoding="utf-8",
+        )
+        (ws / "src" / "val.rb").write_text(
+            "class Validator\n  def run(x)\n    return unless valid?\n    save!(x)\n  end\n"
+            "  def valid?(x = 1)\n    x > 0\n  end\n  def save!(x)\n    x\n  end\nend\n",
+            encoding="utf-8",
+        )
+        (ws / "src" / "nullsafe.php").write_text(
+            "<?php\nclass NullSafe {\n  public function get() { return 1; }\n"
+            "  public function fetch() { return $this?->get(); }\n}\n",
+            encoding="utf-8",
+        )
+        (ws / "routes" / "{id}").mkdir(parents=True)
+        (ws / "routes" / "list").mkdir(parents=True)
+        (ws / "routes" / "{id}" / "handler.ts").write_text("export function routeHandle() { return 1; }\n", encoding="utf-8")
+        (ws / "routes" / "list" / "handler.ts").write_text("export function routeHandle() { return 2; }\n", encoding="utf-8")
+        (ws / "routes" / "{id}" / "entry.ts").write_text("export function dispatchRoute() { return routeHandle(); }\n", encoding="utf-8")
+        (ws / "tight").mkdir()
+        (ws / "tight" / "a.rs").write_text("pub fn rust_entry_handler_fn() { rust_step_fn(); }\npub fn rust_step_fn() {}\n", encoding="utf-8")
+        (ws / "tight" / "b.py").write_text("def python_entry_handler_fn():\n    return python_step_fn()\ndef python_step_fn():\n    return 1\n", encoding="utf-8")
+        r4_lines = [f"def helper_target_{i}():\n    return {i}\n" for i in range(6)]
+        r4_lines.append("class Alpha:\n")
+        for j in range(4):
+            r4_lines.append(
+                f"    def method_{j}(self):\n"
+                f"        return helper_target_0() + helper_target_1() + helper_target_2() + helper_target_3()\n"
+            )
+        (ws / "src" / "r4.py").write_text("\n".join(r4_lines), encoding="utf-8")
+
+        flow_eval_spec = importlib.util.spec_from_file_location("flow_hints_eval", repo_root / "evals" / "flow_hints_eval.py")
+        assert flow_eval_spec and flow_eval_spec.loader
+        flow_eval_mod = importlib.util.module_from_spec(flow_eval_spec)
+        flow_eval_spec.loader.exec_module(flow_eval_mod)
+
+        def _flow_edges_of(cli_out: str) -> set[tuple[str, str]]:
+            fl = flow_eval_mod.flow_line_of(cli_out)
+            if fl is None:
+                return set()
+            return set(flow_eval_mod.parse_flow_line_edges(fl))
+
+        checks = [
+            ("F1-rec", _run(ws, "search", "solo_rec"), lambda o: "flow: " not in o, "single recursive def must stay silent"),
+            ("F1-noncode", _run(ws, "search", "iso_"), lambda o: "flow: " not in o, "comment/string/import mentions must stay silent"),
+            ("F1-files", _run(ws, "search", "ov_", "--output", "files"), lambda o: "flow: " not in o, "--output files must stay silent"),
+            ("F2-cross", _run(ws, "search", "xfam_"), lambda o: "flow: " not in o, "Rust must never connect to Python"),
+            ("F2-samefam", _run(ws, "search", "jsts_"), lambda o: "flow: jsts_a -> jsts_b\n" in o, "TS -> JS same-family edge required"),
+            ("F3-go-recv", _run(ws, "search", "Query|SetCookie", "src/ctx.go"), lambda o: "flow: " not in o, "Go http.SetCookie and c.Request.URL.Query() must not emit false edges"),
+            ("F3-js-stdlib", _run(ws, "search", "parse|loadCfg|shape", "src/json_box.ts"), lambda o: "flow: " not in o, "TS JSON.parse and getter property must not emit false edges"),
+            ("F3-swift-enum", _run(ws, "read", "src/enum.swift", "--mode", "outline"), lambda o: "⋯ -> req" not in o, "Swift leading-dot .req(x) must not emit false call hint"),
+            ("F3-php-static", _run(ws, "search", "php_", "src/svc.php"), lambda o: "flow: {php_run, php_alt} -> php_step\n" in o and _flow_edges_of(o) == {("php_run", "php_step"), ("php_alt", "php_step")}, "PHP self:: and static:: must resolve to same-class static methods as fan-in"),
+            ("F3-bash-flow", _run(ws, "search", "build-step|sha256_of|deploy-app|fake_path", "scripts/deploy.sh"), lambda o: "flow: deploy-app -> build-step, sha256_of\n" in o and _flow_edges_of(o) == {("deploy-app", "build-step"), ("deploy-app", "sha256_of")}, "Bash hyphenated commands and $(...) must resolve while rejecting ./path and /bin/path"),
+            ("F3-bash-colon", _run(ws, "search", "db:", "scripts/deploy.sh"), lambda o: "flow: db:migrate -> db:connect\n" in o and _flow_edges_of(o) == {("db:migrate", "db:connect")}, "Bash colon-namespaced functions must tag [def] and emit flow:"),
+            ("F3-ruby-pred-bang", _run(ws, "search", "run|valid\\?|save!", "src/val.rb"), lambda o: _flow_edges_of(o) == {("run", "valid?"), ("run", "save!")}, "Ruby ? and ! methods (including bare predicate calls) must resolve"),
+            ("F3-php-nullsafe", _run(ws, "search", "get|fetch", "src/nullsafe.php"), lambda o: "flow: fetch -> get\n" in o and _flow_edges_of(o) == {("fetch", "get")}, "PHP nullsafe $this?->get() must resolve to same-class method"),
+            ("F6-delim-paths", _run(ws, "search", "dispatchRoute|routeHandle", "routes"), lambda o: len(_flow_edges_of(o)) == 1 and "{" not in (flow_eval_mod.flow_line_of(o) or ""), "Route path braces must sanitize so round-trip flat 1-level parse succeeds"),
+            ("F6-tight-multilang", _run(ws, "search", "entry_handler_fn|step_fn", "tight", "--budget", "205"), lambda o: (fl := flow_eval_mod.flow_line_of(o)) is not None and not ("rust_entry_handler_fn" in fl and "python_entry_handler_fn" in fl and " (rs)" not in fl), "Tight-budget multi-family fallback must never mix 2 untagged families"),
+            ("F5-overflow", _run(ws, "search", "ov_", "--budget", "200"), lambda o: len(o.splitlines()) >= 2 and o.splitlines()[1] == "flow: ov_start -> ov_mid -> ov_end", "flow must survive budget=200 overflow on line 2"),
+            ("F6-cycle", _run(ws, "search", "cyc_"), lambda o: "flow: cyc_1 -> cyc_2 -> cyc_3 -> cyc_1\n" in o and _flow_edges_of(o) == {("cyc_1", "cyc_2"), ("cyc_2", "cyc_3"), ("cyc_3", "cyc_1")}, "3-cycle must close cleanly"),
+            ("F6-fanin", _run(ws, "search", "run_cli|handle_mcp|search_request|enforce_budget"), lambda o: "flow: {run_cli, handle_mcp} -> search_request -> enforce_budget\n" in o and _flow_edges_of(o) == {("run_cli", "search_request"), ("handle_mcp", "search_request"), ("search_request", "enforce_budget")}, "fan-in hub must converge on shared downstream chain without repeating tail"),
+            ("F6-diamond", _run(ws, "search", "d_", "src/diamond.rs"), lambda o: "flow: d_root -> {d_left, d_right} -> d_join\n" in o and _flow_edges_of(o) == {("d_root", "d_left"), ("d_root", "d_right"), ("d_left", "d_join"), ("d_right", "d_join")}, "1-level diamond must parse cleanly with zero nested braces and exact edges"),
+            ("F6-multilang-tags", _run(ws, "search", "fetchUsers|apiFetch|handleListUsers|queryUsers"), lambda o: "flow: handleListUsers -> queryUsers (go); fetchUsers -> apiFetch (ts)\n" in o and _flow_edges_of(o) == {("handleListUsers", "queryUsers"), ("fetchUsers", "apiFetch")}, "multi-family result must emit short family tags"),
+            ("F6-singlelang-notags", _run(ws, "search", "fetchUsers|apiFetch", "web/api.ts"), lambda o: "flow: fetchUsers -> apiFetch\n" in o, "single-language query must emit zero family tags"),
+            ("R1-full", _run(ws, "read", "src/hints.rs", "--mode", "full"), lambda o: "⋯" not in o and "-> h_alpha" not in o, "Mode::Full must emit zero call hints"),
+            ("R2-skeleton", _run(ws, "read", "src/hints.rs", "--mode", "skeleton"), lambda o: "⋯ -> h_alpha, h_beta\n" in o and "h_comment\n" not in o and "-> h_comment" not in o, "skeleton hints must include real calls and skip comments"),
+            ("R4-outline-nondisp", _run(ws, "read", "src/r4.py", "--mode", "outline", "--budget", "250"), lambda o: all(f"def method_{j}(self)" in o for j in range(4)) and "⋯ truncated" not in o, "call hints must drop before displacing nested outline methods"),
+            ("R5-outline", _run(ws, "read", "src/hints.rs", "--mode", "outline"), lambda o: "pub fn run_all(x: i32) -> i32 ⋯ -> h_alpha, h_beta\n" in o and "leaf_only(x: i32) -> i32\n" in o, "outline hints must use non-colliding separator and stay silent on leaf"),
+        ]
+        for label, out, pred, desc in checks:
+            checked += 1
+            try:
+                ok = pred(out)
+            except Exception as exc:
+                ok = False
+                desc = f"{desc} (raised {exc})"
+            if not ok:
+                findings.append(Finding(
+                    title=f"Binary invariant {label} failed",
+                    plain_english=desc,
+                    code_ref="src/flow.rs",
+                    witness=out[:400],
+                ))
+
+        checked += 1
+        def _body_bytes(cli_out: str) -> int:
+            lines = cli_out.splitlines()[1:]
+            body = [ln for ln in lines if not ln.startswith(("[skeleton]:", "[outline]:", "[collapsed]:", "Output cut"))]
+            return sum(len(ln.encode("utf-8")) + 1 for ln in body)
+
+        full_body_b = _body_bytes(_run(ws, "read", "src/hints.rs", "--mode", "full"))
+        sk_body_b = _body_bytes(_run(ws, "read", "src/hints.rs", "--mode", "skeleton"))
+        if sk_body_b > full_body_b:
+            findings.append(Finding(
+                title="R3 skeleton monotonicity violated",
+                plain_english=f"Skeleton body ({sk_body_b} bytes) exceeded full body ({full_body_b} bytes).",
+                code_ref="src/render.rs",
+                witness=f"sk_body_bytes={sk_body_b} > full_body_bytes={full_body_b}",
+            ))
+
+        checked += 1
+        schema = flow_eval_mod.verify_mcp_schema_lock(bin_path)
+        if not schema["passed"]:
+            findings.append(Finding(
+                title="S1 MCP tools/list schema lock failed",
+                plain_english="Shipped MCP tool descriptions, instructions, or schema properties drifted from baseline.",
+                code_ref="src/server.rs",
+                witness=json.dumps(schema),
+            ))
+
+    note = f"{checked - len(findings)}/{checked} live binary checks passed ({bin_path.relative_to(repo_root)})"
+    return PropertyResult("P6d", "P6", "Live binary flow & call-hint invariants (F1-F6, R1-R5, S1)", not findings, checked, time.perf_counter() - t0, note, findings)
+
+
 REGISTRY = [
     ("P1a", "P1", check_p1a),
     ("P1b", "P1", check_p1b),
@@ -1739,6 +2251,10 @@ REGISTRY = [
     ("P5a", "P5", check_p5a),
     ("P5b", "P5", check_p5b),
     ("P5c", "P5", check_p5c),
+    ("P6a", "P6", check_p6a),
+    ("P6b", "P6", check_p6b),
+    ("P6c", "P6", check_p6c),
+    ("P6d", "P6", check_p6d),
 ]
 
 
@@ -2054,7 +2570,7 @@ def run_self_test(
 def build_parser() -> argparse.ArgumentParser:
     default_repo = Path(__file__).resolve().parents[4]
     ap = argparse.ArgumentParser(description="Formal verifier for speedread evals/.")
-    ap.add_argument("--property", action="append", default=None, help="Filter by property group (P1..P5) or ID (P1a..P5c).")
+    ap.add_argument("--property", action="append", default=None, help="Filter by property group (P1..P6) or ID (P1a..P6d).")
     ap.add_argument("--bench", default=None, help="Path to benchmark corpora directory (e.g. <bench-dir>).")
     ap.add_argument("--repo", default=str(default_repo), help="Path to speedread repository root.")
     ap.add_argument("--strict-live", action="store_true", help="Fail if bench repos are missing or host ~/.gemini/config/plugins has unshadowed global plugins.")

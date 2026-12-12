@@ -14,6 +14,15 @@ use crate::source::Source;
 const MAX_SKELETON_RANGE_LINKS: usize = 4;
 const MAX_OUTLINE_HEADING_LINKS: usize = 3;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnnotationStyle {
+    /// Markdown file/heading links: ` → target1, target2`.
+    Links,
+    /// Same-file code call hints: ` -> helper1, helper2` on skeleton markers
+    /// and ` ⋯ -> helper1, helper2` on outline lines.
+    Calls,
+}
+
 /// Lines longer than this are cut (minified/generated content).
 pub const MAX_LINE: usize = 2000;
 pub const MAX_LINE_FULL: usize = 8000;
@@ -111,7 +120,7 @@ pub fn push_lines(
 
 fn leading_ws(b: &[u8]) -> &[u8] {
     let n = b.iter().take_while(|&&c| c == b' ' || c == b'\t').count();
-    &b[..n]
+    &b[..n.min(MAX_LINE)]
 }
 
 /// Collapse ranges that fall inside `a..=b`, outermost only.
@@ -152,8 +161,24 @@ pub fn skeleton_with_links(
     numbers: bool,
     links: &[(u32, String)],
 ) -> String {
+    skeleton_with_annotations(src, outline, a, b, numbers, links, AnnotationStyle::Links)
+}
+
+pub fn skeleton_with_annotations(
+    src: &Source,
+    outline: &Outline,
+    a: usize,
+    b: usize,
+    numbers: bool,
+    annotations: &[(u32, String)],
+    style: AnnotationStyle,
+) -> String {
     let ranges = collapse_ranges(outline, a, b);
-    render_elided(src, a, b, numbers, &ranges, links)
+    let ann = Annotations {
+        items: annotations,
+        style,
+    };
+    render_elided(src, a, b, numbers, &ranges, ann, None)
 }
 
 const SINGLE_LINE_COMMENT_MIN_SAVINGS: usize = 8;
@@ -361,6 +386,18 @@ pub fn compact_skeleton_with_links(
     numbers: bool,
     links: &[(u32, String)],
 ) -> String {
+    compact_skeleton_with_annotations(src, outline, a, b, numbers, links, AnnotationStyle::Links)
+}
+
+pub fn compact_skeleton_with_annotations(
+    src: &Source,
+    outline: &Outline,
+    a: usize,
+    b: usize,
+    numbers: bool,
+    annotations: &[(u32, String)],
+    style: AnnotationStyle,
+) -> String {
     if src.lines.is_empty() || a > b {
         return String::new();
     }
@@ -369,8 +406,12 @@ pub fn compact_skeleton_with_links(
         return String::new();
     }
     let bodies = collapse_ranges(outline, a, last);
+    let ann = Annotations {
+        items: annotations,
+        style,
+    };
     if !is_code_lang(src.lang) {
-        return render_elided(src, a, last, numbers, &bodies, links);
+        return render_elided(src, a, last, numbers, &bodies, ann, None);
     }
     let mut imports: Vec<(usize, usize)> = Vec::new();
     let mut i = a;
@@ -408,7 +449,7 @@ pub fn compact_skeleton_with_links(
         }
         i += 1;
     }
-    let mut base = bodies;
+    let mut base = bodies.clone();
     base.extend(imports);
     merge_adjacent_ranges(&mut base);
 
@@ -437,45 +478,152 @@ pub fn compact_skeleton_with_links(
         }
     }
     merge_adjacent_ranges(&mut ranges);
-    render_elided(src, a, last, numbers, &ranges, links)
+    render_elided(src, a, last, numbers, &ranges, ann, Some(&bodies))
 }
 
-fn push_link_annotation(out: &mut String, targets: &[&str], cap: usize) {
+fn annotation_prefix(style: AnnotationStyle, is_outline: bool) -> &'static str {
+    match (style, is_outline) {
+        (AnnotationStyle::Links, _) => " → ",
+        (AnnotationStyle::Calls, false) => " -> ",
+        (AnnotationStyle::Calls, true) => " ⋯ -> ",
+    }
+}
+
+fn push_annotation_exact(
+    out: &mut String,
+    targets: &[&str],
+    more: usize,
+    style: AnnotationStyle,
+    is_outline: bool,
+) {
     if targets.is_empty() {
         return;
     }
-    out.push_str(" → ");
-    let shown = targets.len().min(cap);
-    for (i, t) in targets[..shown].iter().enumerate() {
+    out.push_str(annotation_prefix(style, is_outline));
+    for (i, t) in targets.iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
         out.push_str(t);
     }
-    let more = targets.len() - shown;
     if more > 0 {
         out.push_str(", +");
         push_num(out, more);
     }
 }
 
-fn link_annotation_bytes(targets: &[&str], cap: usize) -> usize {
+fn annotation_bytes_exact(
+    targets: &[&str],
+    more: usize,
+    style: AnnotationStyle,
+    is_outline: bool,
+) -> usize {
     if targets.is_empty() {
         return 0;
     }
-    let shown = targets.len().min(cap);
-    let mut bytes = " → ".len();
-    for (i, t) in targets[..shown].iter().enumerate() {
+    let mut bytes = annotation_prefix(style, is_outline).len();
+    for (i, t) in targets.iter().enumerate() {
         if i > 0 {
             bytes += 2;
         }
         bytes += t.len();
     }
-    let more = targets.len() - shown;
     if more > 0 {
         bytes += 3 + digits(more);
     }
     bytes
+}
+
+fn push_annotation(
+    out: &mut String,
+    targets: &[&str],
+    cap: usize,
+    style: AnnotationStyle,
+    is_outline: bool,
+) {
+    let shown = targets.len().min(cap);
+    push_annotation_exact(
+        out,
+        &targets[..shown],
+        targets.len() - shown,
+        style,
+        is_outline,
+    );
+}
+
+fn annotation_bytes(
+    targets: &[&str],
+    cap: usize,
+    style: AnnotationStyle,
+    is_outline: bool,
+) -> usize {
+    let shown = targets.len().min(cap);
+    annotation_bytes_exact(&targets[..shown], targets.len() - shown, style, is_outline)
+}
+
+fn range_call_targets(annotations: &[(u32, String)], x: usize, y: usize) -> Vec<&str> {
+    let mut targets: Vec<&str> = Vec::new();
+    for (line, target) in annotations {
+        let row = *line as usize;
+        if row < x || row > y {
+            continue;
+        }
+        let t = target.as_str();
+        if !targets.contains(&t) {
+            targets.push(t);
+        }
+    }
+    targets
+}
+
+fn compact_skeleton_byte_ceiling(
+    src: &Source,
+    x: usize,
+    y: usize,
+    raw: usize,
+    numbers: bool,
+    annotations: &[(u32, String)],
+    skel_bodies: Option<&[(usize, usize)]>,
+) -> usize {
+    let Some(bodies) = skel_bodies else {
+        return usize::MAX;
+    };
+    let mut total = raw;
+    for &(bx, by) in bodies {
+        if bx > y {
+            break;
+        }
+        if bx < x || by > y {
+            continue;
+        }
+        let b_raw = rendered_lines_bytes(src, bx, by, numbers);
+        let b_base = marker_bytes(src, bx, by, numbers);
+        if b_base < b_raw {
+            let b_targets = range_call_targets(annotations, bx, by);
+            let b_hint = best_call_hint_fit(&b_targets, b_base, b_raw, usize::MAX)
+                .map_or(0, |(_, bytes)| bytes);
+            total = total.saturating_sub(b_raw.saturating_sub(b_base + b_hint));
+        }
+    }
+    total
+}
+
+fn best_call_hint_fit(
+    targets: &[&str],
+    base: usize,
+    raw: usize,
+    ceiling: usize,
+) -> Option<(usize, usize)> {
+    let max_show = targets.len().min(MAX_SKELETON_RANGE_LINKS);
+    for show in (1..=max_show).rev() {
+        let more = targets.len() - show;
+        let hint_bytes =
+            annotation_bytes_exact(&targets[..show], more, AnnotationStyle::Calls, false);
+        if base + hint_bytes < raw && base + hint_bytes <= ceiling {
+            return Some((show, hint_bytes));
+        }
+    }
+    None
 }
 
 fn render_elided(
@@ -484,8 +632,11 @@ fn render_elided(
     b: usize,
     numbers: bool,
     ranges: &[(usize, usize)],
-    links: &[(u32, String)],
+    ann: Annotations<'_>,
+    skel_bodies: Option<&[(usize, usize)]>,
 ) -> String {
+    let annotations = ann.items;
+    let style = ann.style;
     if src.lines.is_empty() || a > b {
         return String::new();
     }
@@ -511,18 +662,19 @@ fn render_elided(
         }
         i += 1;
     }
-    let visible_targets: HashSet<&str> = if links.is_empty() {
-        HashSet::new()
-    } else {
-        let mut vis = HashSet::new();
-        for (line, target) in links {
-            let row = *line as usize;
-            if row >= a && row <= last && !range_overlaps(&active, row, row) {
-                vis.insert(target.as_str());
+    let visible_targets: HashSet<&str> =
+        if annotations.is_empty() || style == AnnotationStyle::Calls {
+            HashSet::new()
+        } else {
+            let mut vis = HashSet::new();
+            for (line, target) in annotations {
+                let row = *line as usize;
+                if row >= a && row <= last && !range_overlaps(&active, row, row) {
+                    vis.insert(target.as_str());
+                }
             }
-        }
-        vis
-    };
+            vis
+        };
     let mut out = String::with_capacity(src.span_bytes(a, last) / 3 + 64);
     let mut i = a;
     for &(x, y) in &active {
@@ -538,9 +690,9 @@ fn render_elided(
         }
         out.push_str(&String::from_utf8_lossy(leading_ws(src.line(x))));
         out.push('⋯');
-        if !links.is_empty() {
+        if !annotations.is_empty() {
             let mut targets: Vec<&str> = Vec::new();
-            for (line, target) in links {
+            for (line, target) in annotations {
                 let row = *line as usize;
                 if row < x || row > y {
                     continue;
@@ -550,7 +702,34 @@ fn render_elided(
                     targets.push(t);
                 }
             }
-            push_link_annotation(&mut out, &targets, MAX_SKELETON_RANGE_LINKS);
+            match style {
+                AnnotationStyle::Links => {
+                    push_annotation(&mut out, &targets, MAX_SKELETON_RANGE_LINKS, style, false);
+                }
+                AnnotationStyle::Calls if !targets.is_empty() => {
+                    let base = marker_bytes(src, x, y, numbers);
+                    let raw = rendered_lines_bytes(src, x, y, numbers);
+                    let ceiling = compact_skeleton_byte_ceiling(
+                        src,
+                        x,
+                        y,
+                        raw,
+                        numbers,
+                        annotations,
+                        skel_bodies,
+                    );
+                    if let Some((show, _)) = best_call_hint_fit(&targets, base, raw, ceiling) {
+                        push_annotation_exact(
+                            &mut out,
+                            &targets[..show],
+                            targets.len() - show,
+                            style,
+                            false,
+                        );
+                    }
+                }
+                AnnotationStyle::Calls => {}
+            }
         }
         out.push('\n');
         i = y + 1;
@@ -562,18 +741,19 @@ fn render_elided(
     out
 }
 
-fn assign_shown_links<'a>(
+fn assign_shown_annotations<'a>(
     outline: &Outline,
     a: usize,
     b: usize,
     shown: &[bool],
-    links: &'a [(u32, String)],
+    annotations: &'a [(u32, String)],
+    style: AnnotationStyle,
 ) -> Vec<Vec<&'a str>> {
-    let mut sym_links: Vec<Vec<&'a str>> = vec![Vec::new(); outline.symbols.len()];
-    if links.is_empty() {
-        return sym_links;
+    let mut sym_ann: Vec<Vec<&'a str>> = vec![Vec::new(); outline.symbols.len()];
+    if annotations.is_empty() {
+        return sym_ann;
     }
-    for (line, target) in links {
+    for (line, target) in annotations {
         let row = *line as usize;
         if row < a || row > b {
             continue;
@@ -581,7 +761,10 @@ fn assign_shown_links<'a>(
         let mut cur = outline.innermost_at(*line);
         while let Some(ci) = cur {
             if shown[ci] {
-                let list = &mut sym_links[ci];
+                if style == AnnotationStyle::Calls && outline.symbols[ci].name == *target {
+                    break;
+                }
+                let list = &mut sym_ann[ci];
                 if !list.contains(&target.as_str()) {
                     list.push(target.as_str());
                 }
@@ -590,7 +773,13 @@ fn assign_shown_links<'a>(
             cur = outline.symbols[ci].parent.map(|p| p as usize);
         }
     }
-    sym_links
+    sym_ann
+}
+
+#[derive(Clone, Copy)]
+struct Annotations<'a> {
+    items: &'a [(u32, String)],
+    style: AnnotationStyle,
 }
 
 fn render_outline_shown(
@@ -600,7 +789,7 @@ fn render_outline_shown(
     b: usize,
     base: u16,
     shown: &[bool],
-    links: &[(u32, String)],
+    ann: Annotations<'_>,
 ) -> String {
     let mut hidden = vec![0usize; outline.symbols.len()];
     for &i in idx {
@@ -616,7 +805,7 @@ fn render_outline_shown(
             p = outline.symbols[pi as usize].parent;
         }
     }
-    let sym_links = assign_shown_links(outline, a, b, shown, links);
+    let sym_ann = assign_shown_annotations(outline, a, b, shown, ann.items, ann.style);
     let mut out = String::with_capacity(idx.len() * 48);
     for &i in idx {
         if !shown[i] {
@@ -640,7 +829,13 @@ fn render_outline_shown(
                 " members)"
             });
         }
-        push_link_annotation(&mut out, &sym_links[i], MAX_OUTLINE_HEADING_LINKS);
+        push_annotation(
+            &mut out,
+            &sym_ann[i],
+            MAX_OUTLINE_HEADING_LINKS,
+            ann.style,
+            true,
+        );
         out.push('\n');
     }
     out
@@ -660,6 +855,17 @@ pub fn outline_text_with_links(
     max_depth: Option<u16>,
     links: &[(u32, String)],
 ) -> String {
+    outline_text_with_annotations(outline, a, b, max_depth, links, AnnotationStyle::Links)
+}
+
+pub fn outline_text_with_annotations(
+    outline: &Outline,
+    a: usize,
+    b: usize,
+    max_depth: Option<u16>,
+    annotations: &[(u32, String)],
+    style: AnnotationStyle,
+) -> String {
     let idx: Vec<usize> = (0..outline.symbols.len())
         .filter(|&i| {
             let s = &outline.symbols[i];
@@ -678,7 +884,18 @@ pub fn outline_text_with_links(
             shown[i] = true;
         }
     }
-    render_outline_shown(outline, &idx, a, b, base, &shown, links)
+    render_outline_shown(
+        outline,
+        &idx,
+        a,
+        b,
+        base,
+        &shown,
+        Annotations {
+            items: annotations,
+            style,
+        },
+    )
 }
 
 /// Outline fitted to `max_bytes`: every top-level symbol, then nested
@@ -694,6 +911,17 @@ pub fn outline_fit_with_links(
     b: usize,
     max_bytes: usize,
     links: &[(u32, String)],
+) -> String {
+    outline_fit_with_annotations(outline, a, b, max_bytes, links, AnnotationStyle::Links)
+}
+
+pub fn outline_fit_with_annotations(
+    outline: &Outline,
+    a: usize,
+    b: usize,
+    max_bytes: usize,
+    annotations: &[(u32, String)],
+    style: AnnotationStyle,
 ) -> String {
     let idx: Vec<usize> = (0..outline.symbols.len())
         .filter(|&i| {
@@ -711,17 +939,23 @@ pub fn outline_fit_with_links(
         .map(|&i| outline.symbols[i].depth)
         .max()
         .unwrap_or(0);
-    let mut all_in_idx = vec![false; outline.symbols.len()];
-    for &i in &idx {
-        all_in_idx[i] = true;
-    }
-    let direct_links = assign_shown_links(outline, a, b, &all_in_idx, links);
+    let direct_ann = if style == AnnotationStyle::Calls || annotations.is_empty() {
+        Vec::new()
+    } else {
+        let mut all_in_idx = vec![false; outline.symbols.len()];
+        for &i in &idx {
+            all_in_idx[i] = true;
+        }
+        assign_shown_annotations(outline, a, b, &all_in_idx, annotations, style)
+    };
     let line_cost = |i: usize| {
         let s = &outline.symbols[i];
-        s.label.len()
-            + 16
-            + 2 * (s.depth - base) as usize
-            + link_annotation_bytes(&direct_links[i], MAX_OUTLINE_HEADING_LINKS)
+        let ann_cost = if direct_ann.is_empty() {
+            0
+        } else {
+            annotation_bytes(&direct_ann[i], MAX_OUTLINE_HEADING_LINKS, style, true)
+        };
+        s.label.len() + 16 + 2 * (s.depth - base) as usize + ann_cost
     };
     let mut shown = vec![false; outline.symbols.len()];
     let mut used = 0usize;
@@ -739,8 +973,16 @@ pub fn outline_fit_with_links(
             used += c;
         }
     }
-    let mut out = render_outline_shown(outline, &idx, a, b, base, &shown, links);
-    if !links.is_empty() {
+    let mut active_ann = Annotations {
+        items: annotations,
+        style,
+    };
+    let mut out = render_outline_shown(outline, &idx, a, b, base, &shown, active_ann);
+    if !annotations.is_empty() && out.len() > max_bytes {
+        if style == AnnotationStyle::Calls {
+            active_ann.items = &[];
+            out = render_outline_shown(outline, &idx, a, b, base, &shown, active_ann);
+        }
         while out.len() > max_bytes {
             let Some(deepest) = idx
                 .iter()
@@ -756,7 +998,7 @@ pub fn outline_fit_with_links(
                     shown[i] = false;
                 }
             }
-            out = render_outline_shown(outline, &idx, a, b, base, &shown, links);
+            out = render_outline_shown(outline, &idx, a, b, base, &shown, active_ann);
         }
     }
     out

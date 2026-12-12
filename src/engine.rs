@@ -175,6 +175,10 @@ pub const DEDUP_MIN_LINES: u32 = 8;
 const SENT_RANGE_CAP: usize = 256;
 const MAX_RANGES_PER_FILE: usize = 64;
 
+pub fn budget_limit(budget: usize) -> usize {
+    budget + budget / 20
+}
+
 /// Whether session-level range deduplication is enabled via `SPEEDREAD_DEDUP=1`.
 pub fn dedup_enabled() -> bool {
     std::env::var_os("SPEEDREAD_DEDUP").is_some_and(|v| v == "1")
@@ -331,7 +335,7 @@ impl Engine {
     /// Trim a finished response so its estimate fits `budget` (+5%), returning
     /// `(truncated, kept_bytes)` where `kept_bytes` excludes any appended notice.
     pub fn enforce_budget_kept(&self, out: &mut String, budget: usize) -> (bool, usize) {
-        crate::tokens::fit_text_kept(out, budget + budget / 20, self.token_scale())
+        crate::tokens::fit_text_kept(out, budget_limit(budget), self.token_scale())
     }
 
     /// Calibrate budgets to a tokenizer family. Ignored once pinned (e.g. by

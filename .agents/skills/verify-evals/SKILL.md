@@ -58,7 +58,10 @@ Check `git diff 1be33d5..HEAD -- evals/ src/search.rs src/read.rs src/json.rs sr
 | `evals/adoption.py` | `NATIVE_READ` (68–72), `_RUNNER` (90–94), `speedread_leaf` (109–123), `_unwrap_tool_wrapper` (142–164), `split_segments` (180–226), `_command_words` (232–270), `_segment_is_reader` (280–289), `classify_shell` (292–298), `classify_call` (301–310), `summarize_calls` (313–350) | `P3a`, `P3b`, `P3c` |
 | `evals/agy_roadmap_tasks.json` | All 26 tasks (`graders`, `forbidden`, `reference`, `fixtures`) | `P5a`, `P5b`, `P5c` |
 | `evals/agy_scoped_tasks.json` | All 3 tasks (`graders`, `reference`) | `P5a`, `P5c` |
-| `src/search.rs`, `src/read.rs`, `src/json.rs`, `src/structural.rs` | Anchored line numbers for `choose_auto`, `AUTO_MAX_SYMBOLS`, `AUTO_BUDGET_PERCENT`, `MAX_GROUP_BYTES`, `MAX_HITS_PER_FILE`, `MIN_ITEM` | `P5c` |
+| `evals/agy_flow_tasks.json` | All 17 flow/call-hint tasks across 10 repos (`graders`, `forbidden`, `reference`) | `P6a`, `P6b`, `P6c` |
+| `evals/corpora.json` | All 12 pinned repos (full 40-char SHAs + live sentinels across 9 external bench repos) | `P6a` |
+| `src/flow.rs`, `src/render.rs`, `src/read.rs`, `src/search.rs`, `src/server.rs` | Live binary `F1`–`F6`, `R1`–`R5`, `S1` MCP schema lock | `P6d` |
+| `src/search.rs`, `src/read.rs`, `src/json.rs`, `src/structural.rs` | Anchored line numbers for `choose_auto`, `AUTO_MAX_SYMBOLS`, `AUTO_BUDGET_PERCENT`, `MAX_GROUP_BYTES`, `MAX_HITS_PER_FILE`, `MIN_ITEM`, `search`, `load_and_analyze` | `P5c`, `P6c` |
 | `plugins/speedread-netbrah/` | `mcp_config.json`, `mcp.json`, `.mcp.json`, `rules/`, `scripts/`, `skills/` | `P2a`, `P2b`, `P2c` |
 
 ## Properties & harm
@@ -96,9 +99,16 @@ Check `git diff 1be33d5..HEAD -- evals/ src/search.rs src/read.rs src/json.rs sr
 - **P5b (Adversarial negative-witness rejection):** Concrete wrong answers (omitting `Scaffold`, swapping `7`/`48`, lowercase `f`/`d`/`u`, saying `"no error"`, echoing `"IP-address"`, answering `.gitignore`, or including excluded `context.go`/`*_test.go` files) must fail `grade()`. **Harm:** Loose positive-only case-insensitive regexes award 100% pass rates to wrong or hallucinated answers.
 - **P5c (Pinned repo line-anchor integrity):** Every numeric line anchor in `agy_roadmap_tasks.json` and `agy_scoped_tasks.json` must match the real 1-based line number in `src/` (and `--bench` repos when provided). **Harm:** Drifted line numbers penalize agents that read the actual code and reward stale memorized numbers.
 
+### P6 — Expanded flow/call-hints suite, corpus sentinels & live binary invariants
+
+- **P6a (Flow suite & expanded corpora integrity):** All 17 tasks in `evals/agy_flow_tasks.json` must have unique non-colliding IDs, valid phases, clean unprompted prompts, valid regexes, and `score == 1.0` on oracle `reference`; every repo in `evals/corpora.json` must pin a 40-char SHA and satisfy its live sentinel lines under `--bench`.
+- **P6b (Flow suite adversarial negative-witness rejection):** 10 concrete wrong answers (reversed call order, header prototype leakage, `.d.ts` stub leakage, hallucinated stdlib hints, reversed cross-file direction, false upward cycles, wrong yes/no answers) must fail `grade()`.
+- **P6c (Flow suite live source-anchor integrity):** Every line anchor cited in `evals/agy_flow_tasks.json` must match the live source in `src/` and `--bench` across all 10 repos.
+- **P6d (Live binary invariants `F1`–`F6`, `R1`–`R5`, `S1`):** Directly executes the compiled `speedread` binary on adversarial fixtures to verify `search` `flow:` silence (`F1`), language-family isolation (`F2`), overflow survival at `budget=200` (`F5`), cycle termination (`F6`), `read` `Mode::Full` cleanliness (`R1`), skeleton/outline call hints (`R2`, `R5`), body monotonicity (`R3`), and `+0` MCP `tools/list` schema lock (`S1`).
+
 ## Status
 
-**18/18 properties pass** (`P1a`–`P5c`, 0 failed) under `--bench <bench-dir> --strict-live`. Findings stay findings: do not weaken properties to make them pass.
+**22/22 properties pass** (`P1a`–`P6d`, 0 failed) under `--bench <bench-dir> --strict-live`. Findings stay findings: do not weaken properties to make them pass.
 
 ## Bounds & assumptions
 

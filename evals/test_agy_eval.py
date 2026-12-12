@@ -588,7 +588,7 @@ class TasksAndGradingTests(unittest.TestCase):
         self.assertIn("choose_auto(", search_text)
         self.assertIn("fn choose_auto_boundary_is_the_closed_inequality()", search_text)
         lib_mods = re.findall(r"^pub mod \w+;", (REPO / "src" / "lib.rs").read_text(), re.M)
-        self.assertEqual(len(lib_mods), 25)
+        self.assertEqual(len(lib_mods), 26)
         self.assertIn("mimalloc::MiMalloc", (REPO / "src" / "main.rs").read_text())
         self.assertIn(
             "memory_a_request_freed_is_returned_to_the_system",
