@@ -2340,6 +2340,26 @@ fn push_file_elision_marker(
     }
 }
 
+struct RenderedFile {
+    text: String,
+    hit_budget: bool,
+    complete_syms: usize,
+    windowed_or_cut: bool,
+    sent_ranges: Vec<(u32, u32)>,
+}
+
+fn push_dedup_ref(out: &mut String, disp: &str, src: &Source, o: &Outline, i: usize) {
+    let s = &o.symbols[i];
+    out.push_str(&format!(
+        "Already sent in this session (@{:016x}): {}:{}-{} ({})\n",
+        src.etag(),
+        disp,
+        s.start + 1,
+        s.end + 1,
+        o.qualified_name(i),
+    ));
+}
+
 fn render_file_checked(
     e: &Engine,
     v: &FileView<'_>,
@@ -2347,7 +2367,7 @@ fn render_file_checked(
     matcher: &RegexMatcher,
     numbers_budget: usize,
     tokens_budget: usize,
-) -> (String, bool) {
+) -> RenderedFile {
     let f = v.file;
     let src = v.src;
     let o = v.outline;
@@ -2356,7 +2376,13 @@ fn render_file_checked(
     let mut out = String::new();
     push_file_header(&mut out, e, f, src, o, output == Output::Files);
     if output == Output::Files {
-        return (out, false);
+        return RenderedFile {
+            text: out,
+            hit_budget: false,
+            complete_syms: 0,
+            windowed_or_cut: false,
+            sent_ranges: Vec::new(),
+        };
     }
     let mut tok_counter = crate::tokens::Counter::default();
     let track_tokens = tokens_budget < usize::MAX;
@@ -2367,6 +2393,10 @@ fn render_file_checked(
     let mut cur: Option<Option<usize>> = None;
     let mut shown_matches = 0usize;
     let mut hit_budget = false;
+    let mut complete_syms = 0usize;
+    let mut windowed_or_cut = false;
+    let mut sent_ranges: Vec<(u32, u32)> = Vec::new();
+    let dedup = output == Output::Symbols && crate::engine::dedup_enabled();
     let mut printed: std::collections::HashSet<u32> = ranked.iter().map(|(h, _)| h.line).collect();
     for (idx, (h, meta)) in ranked.iter().enumerate() {
         let before_hit = out.len();
@@ -2396,17 +2426,25 @@ fn render_file_checked(
                     break;
                 }
                 shown_syms.push(i);
-                let has_def = ranked.iter().any(|(_, m)| m.sym == Some(i) && m.is_def);
-                symbol_header(&mut out, o, i, has_def);
-                render::push_lines(
-                    &mut out,
-                    src,
-                    s.start as usize,
-                    s.end as usize,
-                    true,
-                    render::MAX_LINE,
-                    usize::MAX,
-                );
+                if dedup && e.range_was_sent(src, s.start, s.end) {
+                    push_dedup_ref(&mut out, &e.ws.display(&f.path), src, o, i);
+                } else {
+                    let has_def = ranked.iter().any(|(_, m)| m.sym == Some(i) && m.is_def);
+                    symbol_header(&mut out, o, i, has_def);
+                    render::push_lines(
+                        &mut out,
+                        src,
+                        s.start as usize,
+                        s.end as usize,
+                        true,
+                        render::MAX_LINE,
+                        usize::MAX,
+                    );
+                    complete_syms += 1;
+                    if dedup {
+                        sent_ranges.push((s.start, s.end));
+                    }
+                }
                 if track_tokens {
                     tok_counter.feed(&out.as_bytes()[before_hit..]);
                 }
@@ -2416,6 +2454,8 @@ fn render_file_checked(
                     .count();
                 cur = Some(Some(i));
                 continue;
+            } else {
+                windowed_or_cut = true;
             }
         }
         if cur != Some(sym) {
@@ -2434,15 +2474,7 @@ fn render_file_checked(
             let (rows, dropped) = context::cap(rows);
             for (k, r) in rows.iter().enumerate() {
                 printed.insert(r + 1);
-                render::push_lines(
-                    &mut out,
-                    src,
-                    *r as usize,
-                    *r as usize,
-                    true,
-                    300,
-                    usize::MAX,
-                );
+                context::push_scope_line(&mut out, index, src, *r, true, 300);
                 if k == 0 && dropped > 0 {
                     out.push_str(&format!("⋯ {} more\n", plural(dropped, "level")));
                 }
@@ -2479,12 +2511,24 @@ fn render_file_checked(
         && f.matches > shown_matches
         && !out.contains("more in this file")
     {
+        if output == Output::Symbols {
+            windowed_or_cut = true;
+        }
         out.push_str(&format!(
             "⋯ {} more matches in this file\n",
             f.matches - shown_matches
         ));
     }
-    (out, hit_budget)
+    if output == Output::Symbols && hit_budget {
+        windowed_or_cut = true;
+    }
+    RenderedFile {
+        text: out,
+        hit_budget,
+        complete_syms,
+        windowed_or_cut,
+        sent_ranges,
+    }
 }
 
 fn line_slice_fits(
@@ -2506,7 +2550,7 @@ fn render_symbols_windowed(
     matcher: &RegexMatcher,
     max_bytes: usize,
     max_tokens: usize,
-) -> String {
+) -> RenderedFile {
     let f = v.file;
     let src = v.src;
     let o = v.outline;
@@ -2518,6 +2562,10 @@ fn render_symbols_windowed(
     let mut shown_lines: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut shown_matches = 0usize;
     let mut emitted_elision = false;
+    let mut complete_syms = 0usize;
+    let mut windowed_or_cut = false;
+    let mut sent_ranges: Vec<(u32, u32)> = Vec::new();
+    let dedup = crate::engine::dedup_enabled();
     let multi_match = f.matches > 1;
     let (elision_byte_pad, elision_tok_pad) = if multi_match { (72, 40) } else { (12, 8) };
     for (idx, (h, meta)) in ranked.iter().enumerate() {
@@ -2548,11 +2596,43 @@ fn render_symbols_windowed(
             }
             let before_sym = out.len();
             let s = &o.symbols[i];
-            let has_def = ranked.iter().any(|(_, m)| m.sym == Some(i) && m.is_def);
-            symbol_header(&mut out, o, i, has_def);
             let max_ln = src.line_count().saturating_sub(1);
             let start_line = (s.start as usize).min(max_ln);
             let end_line = (s.end as usize).min(max_ln).max(start_line);
+            if dedup && e.range_was_sent(src, start_line as u32, end_line as u32) {
+                push_dedup_ref(&mut out, &disp, src, o, i);
+                if shown_matches > 0
+                    && (out.len() > max_bytes || e.estimate(out.as_bytes()) > max_tokens)
+                {
+                    out.truncate(before_sym);
+                    let rest = f.matches.saturating_sub(shown_matches);
+                    if rest > 0 {
+                        push_file_elision_marker(
+                            &mut out,
+                            &disp,
+                            rest,
+                            &ranked[idx..],
+                            Some(o.as_ref()),
+                            &shown_syms,
+                            Output::Symbols,
+                        );
+                        emitted_elision = true;
+                    }
+                    break;
+                }
+                shown_syms.push(i);
+                let mut covered = 0usize;
+                for (x, m) in ranked {
+                    if x.is_match && m.sym == Some(i) {
+                        shown_lines.insert(x.line);
+                        covered += 1;
+                    }
+                }
+                shown_matches += covered.max(1);
+                continue;
+            }
+            let has_def = ranked.iter().any(|(_, m)| m.sym == Some(i) && m.is_def);
+            symbol_header(&mut out, o, i, has_def);
             let match_line0 = (h.line.saturating_sub(1) as usize).clamp(start_line, end_line);
             let mut win_start = match_line0.saturating_sub(5).max(start_line);
             let avail_bytes = max_bytes
@@ -2607,6 +2687,14 @@ fn render_symbols_windowed(
                 }
                 break;
             }
+            if win_start > start_line || last_line < end_line {
+                windowed_or_cut = true;
+            } else {
+                complete_syms += 1;
+            }
+            if dedup {
+                sent_ranges.push((win_start as u32, last_line as u32));
+            }
             shown_syms.push(i);
             let mut covered = 0usize;
             for (x, m) in ranked {
@@ -2660,7 +2748,13 @@ fn render_symbols_windowed(
             Output::Matches,
         );
     }
-    out
+    RenderedFile {
+        text: out,
+        hit_budget: emitted_elision || windowed_or_cut,
+        complete_syms,
+        windowed_or_cut: windowed_or_cut || emitted_elision || f.matches > shown_matches,
+        sent_ranges,
+    }
 }
 
 fn ordered_hits(f: &FileHits) -> Vec<Hit> {
@@ -2727,10 +2821,13 @@ fn price_symbols_file(
 ) -> bool {
     let o = v.outline.map(|o| o.as_ref());
     let owners = hit_owners_from_ranked(v.ranked);
+    let dedup = crate::engine::dedup_enabled();
     if let (Some(src), Some(o)) = (v.src, o) {
         for &i in &owners {
             let s = &o.symbols[i];
-            if s.end.saturating_sub(s.start) <= SYMBOL_INLINE_MAX_SPAN {
+            if s.end.saturating_sub(s.start) <= SYMBOL_INLINE_MAX_SPAN
+                && (!dedup || !e.range_was_sent(src, s.start, s.end))
+            {
                 render::push_lines(
                     &mut quote.body,
                     src,
@@ -2743,10 +2840,9 @@ fn price_symbols_file(
             }
         }
     }
-    let (block, overflow) =
-        render_file_checked(e, v, Output::Symbols, matcher, per_file_cap, usize::MAX);
-    quote.response.push_str(&block);
-    overflow
+    let rendered = render_file_checked(e, v, Output::Symbols, matcher, per_file_cap, usize::MAX);
+    quote.response.push_str(&rendered.text);
+    rendered.hit_budget
 }
 
 fn resolve_auto_sources<'a>(
@@ -3093,10 +3189,10 @@ fn append_footer_within_budget(
     footer: &str,
     budget: usize,
     strip_dangling_headers: bool,
-) {
+) -> usize {
+    let pre_len = out.len();
     if footer.is_empty() {
-        e.enforce_budget(out, budget);
-        return;
+        return e.enforce_budget_kept(out, budget).1;
     }
     let limit = (budget + budget / 20) as f32;
     let scale = e.token_scale();
@@ -3105,7 +3201,7 @@ fn append_footer_within_budget(
     full.feed(footer.as_bytes());
     if full.tokens() * scale <= limit {
         out.push_str(footer);
-        return;
+        return pre_len;
     }
     let trunc_marker = "⋯ truncated\n";
     let reserved = (crate::tokens::estimate(footer.as_bytes())
@@ -3142,6 +3238,7 @@ fn append_footer_within_budget(
             }
         }
     }
+    let kept = cut.min(pre_len);
     if cut < out.len() {
         out.truncate(cut);
         out.push_str(trunc_marker);
@@ -3150,8 +3247,12 @@ fn append_footer_within_budget(
     let mut final_c = crate::tokens::Counter::default();
     final_c.feed(out.as_bytes());
     if final_c.tokens() * scale > limit {
-        e.enforce_budget(out, budget);
+        let (was_cut, kept_after) = e.enforce_budget_kept(out, budget);
+        if was_cut {
+            return kept.min(kept_after);
+        }
     }
+    kept
 }
 
 fn tier_weight(tier: HitTier) -> usize {
@@ -3364,6 +3465,582 @@ fn slot_hit_symbols(slot: &EntrySlot, max_syms: usize) -> Vec<String> {
     out
 }
 
+const GROUP_MIN_PATHS: usize = 4;
+const GROUP_MIN_PREFIX_BYTES: usize = 12;
+const FILES_GROUP_LINE_WIDTH: usize = 8;
+const DIAG_MAX_ALLOCS: usize = 64;
+
+fn search_debug_enabled() -> bool {
+    std::env::var_os("SPEEDREAD_SEARCH_DEBUG").is_some_and(|v| v == "1")
+}
+
+impl HitTier {
+    fn label(self) -> &'static str {
+        match self {
+            HitTier::ProdExactDef => "prod_exact_def",
+            HitTier::ProdDef => "prod_def",
+            HitTier::ProdUsage => "prod_usage",
+            HitTier::ProdReExport => "prod_re_export",
+            HitTier::ProdImport => "prod_import",
+            HitTier::Plain => "plain",
+            HitTier::NonProdDef => "non_prod_def",
+            HitTier::NonProdUsage => "non_prod_usage",
+            HitTier::TestDef => "test_def",
+            HitTier::TestUsage => "test_usage",
+            HitTier::TestImport => "test_import",
+            HitTier::ProdString => "prod_string",
+            HitTier::ProdComment => "prod_comment",
+            HitTier::Doc => "doc",
+            HitTier::NonProdLiteral => "non_prod_literal",
+            HitTier::TestLiteral => "test_literal",
+            HitTier::VendorDef => "vendor_def",
+            HitTier::Vendor => "vendor",
+            HitTier::VendorLiteral => "vendor_literal",
+            HitTier::Context => "context",
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct FileAllocDiag {
+    path: String,
+    tier: &'static str,
+    byte_cap: usize,
+    token_cap: usize,
+    emitted_bytes: usize,
+    emitted_tokens: usize,
+}
+
+#[derive(serde::Serialize)]
+struct SearchDiag {
+    pattern: String,
+    requested_output: Output,
+    output: Output,
+    budget_tokens: usize,
+    max_bytes: usize,
+    files_scanned: usize,
+    files_matched: usize,
+    parse_limit: usize,
+    parsed_files: usize,
+    pending_files: usize,
+    tier_counts: std::collections::BTreeMap<&'static str, usize>,
+    rendered_files: usize,
+    overflow_files: usize,
+    allocations: Vec<FileAllocDiag>,
+    cutoff_reason: &'static str,
+    final_bytes: usize,
+    final_tokens: usize,
+}
+
+impl SearchDiag {
+    fn new(
+        req: &SearchRequest,
+        budget_tokens: usize,
+        max_bytes: usize,
+        files_scanned: usize,
+    ) -> Self {
+        SearchDiag {
+            pattern: req.pattern.clone(),
+            requested_output: req.output,
+            output: req.output,
+            budget_tokens,
+            max_bytes,
+            files_scanned,
+            files_matched: 0,
+            parse_limit: RANK_PARSE_LIMIT,
+            parsed_files: 0,
+            pending_files: 0,
+            tier_counts: std::collections::BTreeMap::new(),
+            rendered_files: 0,
+            overflow_files: 0,
+            allocations: Vec::new(),
+            cutoff_reason: "none",
+            final_bytes: 0,
+            final_tokens: 0,
+        }
+    }
+
+    fn record_alloc(&mut self, alloc: FileAllocDiag) {
+        if self.allocations.len() < DIAG_MAX_ALLOCS {
+            self.allocations.push(alloc);
+        }
+    }
+
+    fn emit(&mut self, e: &Engine, out: &str) {
+        self.final_bytes = out.len();
+        self.final_tokens = e.estimate(out.as_bytes());
+        if let Ok(line) = serde_json::to_string(self) {
+            eprintln!("{line}");
+        }
+    }
+}
+
+fn assign_dir_groups<'a>(paths: &[&'a str]) -> Vec<Option<&'a str>> {
+    let mut assigned = vec![None; paths.len()];
+    if paths.len() < GROUP_MIN_PATHS {
+        return assigned;
+    }
+    let mut by_prefix: std::collections::HashMap<&'a str, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, &path) in paths.iter().enumerate() {
+        for (idx, _) in path.match_indices('/') {
+            let prefix = &path[..=idx];
+            if prefix.len() >= GROUP_MIN_PREFIX_BYTES {
+                by_prefix.entry(prefix).or_default().push(i);
+            }
+        }
+    }
+    let mut candidates: Vec<(&'a str, Vec<usize>)> = by_prefix
+        .into_iter()
+        .filter(|(_, idxs)| idxs.len() >= GROUP_MIN_PATHS)
+        .collect();
+    if candidates.is_empty() {
+        return assigned;
+    }
+    candidates.sort_by(|(a, _), (b, _)| {
+        (std::cmp::Reverse(a.len()), *a).cmp(&(std::cmp::Reverse(b.len()), *b))
+    });
+    for (prefix, idxs) in candidates {
+        let free = idxs.iter().filter(|&&i| assigned[i].is_none()).count();
+        if free >= GROUP_MIN_PATHS {
+            for i in idxs {
+                if assigned[i].is_none() {
+                    assigned[i] = Some(prefix);
+                }
+            }
+        }
+    }
+    assigned
+}
+
+fn render_overflow_flat(
+    e: &Engine,
+    overflow: &[EntrySlot],
+    disps: &[String],
+    output: Output,
+    head: &str,
+    suffix: &str,
+    overflow_budget: usize,
+) -> String {
+    let mut t = String::from(head);
+    for (i, a) in overflow.iter().enumerate() {
+        let f = a.file();
+        let sep = if i > 0 { ", " } else { "" };
+        let disp = &disps[i];
+        let base = format!("{sep}{disp} ({})", f.matches);
+        let cur_toks = e.estimate(t.as_bytes());
+        if i > 0 && cur_toks + e.estimate(base.as_bytes()) > overflow_budget {
+            t.push_str(", …");
+            break;
+        }
+        let mut chosen = base;
+        if output != Output::Files {
+            let syms = slot_hit_symbols(a, 3);
+            for k in (1..=syms.len()).rev() {
+                let cand = format!("{sep}{disp} ({}: {})", f.matches, syms[..k].join(", "));
+                if cur_toks + e.estimate(cand.as_bytes()) <= overflow_budget {
+                    chosen = cand;
+                    break;
+                }
+            }
+        }
+        t.push_str(&chosen);
+    }
+    t.push_str(suffix);
+    t
+}
+
+fn format_overflow_line(
+    e: &Engine,
+    overflow: &[EntrySlot],
+    output: Output,
+    budget: usize,
+) -> String {
+    let test_files = overflow.iter().filter(|a| slot_is_test_file(e, a)).count();
+    let head = if test_files > 0 {
+        format!("… {} more files ({} test): ", overflow.len(), test_files)
+    } else {
+        format!("… {} more files: ", overflow.len())
+    };
+    let suffix = ". Narrow with path/glob or raise budget.\n";
+    let overflow_budget = (budget / 4)
+        .min(90)
+        .saturating_sub(e.estimate(suffix.as_bytes()));
+    let disps: Vec<String> = overflow
+        .iter()
+        .map(|a| e.ws.display(&a.file().path))
+        .collect();
+    let disp_refs: Vec<&str> = disps.iter().map(String::as_str).collect();
+    let groups = assign_dir_groups(&disp_refs);
+    let flat = render_overflow_flat(e, overflow, &disps, output, &head, suffix, overflow_budget);
+    if !groups.iter().any(Option::is_some) {
+        return flat;
+    }
+
+    let mut t = head.clone();
+    let body_start = t.len();
+    let mut included: Vec<(usize, String)> = Vec::new();
+    let mut emitted_groups: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut prev_was_group = false;
+    let mut truncated = false;
+    for i in 0..overflow.len() {
+        match groups[i] {
+            None => {
+                let sep = if included.is_empty() {
+                    ""
+                } else if prev_was_group {
+                    "; "
+                } else {
+                    ", "
+                };
+                let f = overflow[i].file();
+                let base_payload = f.matches.to_string();
+                let base = format!("{sep}{} ({base_payload})", disps[i]);
+                let cur_toks = e.estimate(t.as_bytes());
+                if !included.is_empty() && cur_toks + e.estimate(base.as_bytes()) > overflow_budget
+                {
+                    truncated = true;
+                    break;
+                }
+                let mut payload = base_payload;
+                let mut chosen = base;
+                if output != Output::Files {
+                    let syms = slot_hit_symbols(&overflow[i], 3);
+                    for k in (1..=syms.len()).rev() {
+                        let p = format!("{}: {}", f.matches, syms[..k].join(", "));
+                        let cand = format!("{sep}{} ({p})", disps[i]);
+                        if cur_toks + e.estimate(cand.as_bytes()) <= overflow_budget {
+                            payload = p;
+                            chosen = cand;
+                            break;
+                        }
+                    }
+                }
+                t.push_str(&chosen);
+                included.push((i, payload));
+                prev_was_group = false;
+            }
+            Some(prefix) => {
+                if !emitted_groups.insert(prefix) {
+                    continue;
+                }
+                let group_sep = if included.is_empty() { "" } else { "; " };
+                let mut group_started = false;
+                for j in i..overflow.len() {
+                    if groups[j] != Some(prefix) {
+                        continue;
+                    }
+                    let f = overflow[j].file();
+                    let leaf = disps[j].strip_prefix(prefix).unwrap_or(&disps[j]);
+                    let item_prefix = if !group_started {
+                        format!("{group_sep}{prefix}: ")
+                    } else {
+                        ", ".to_string()
+                    };
+                    let base_payload = f.matches.to_string();
+                    let base = format!("{item_prefix}{leaf} ({base_payload})");
+                    let cur_toks = e.estimate(t.as_bytes());
+                    if !included.is_empty()
+                        && cur_toks + e.estimate(base.as_bytes()) > overflow_budget
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    let mut payload = base_payload;
+                    let mut chosen = base;
+                    if output != Output::Files {
+                        let syms = slot_hit_symbols(&overflow[j], 3);
+                        for k in (1..=syms.len()).rev() {
+                            let p = format!("{}: {}", f.matches, syms[..k].join(", "));
+                            let cand = format!("{item_prefix}{leaf} ({p})");
+                            if cur_toks + e.estimate(cand.as_bytes()) <= overflow_budget {
+                                payload = p;
+                                chosen = cand;
+                                break;
+                            }
+                        }
+                    }
+                    t.push_str(&chosen);
+                    included.push((j, payload));
+                    group_started = true;
+                    prev_was_group = true;
+                }
+                if truncated {
+                    break;
+                }
+            }
+        }
+    }
+
+    let grouped_body = &t[body_start..];
+    let mut flat_same = String::new();
+    for (k, (idx, payload)) in included.iter().enumerate() {
+        if k > 0 {
+            flat_same.push_str(", ");
+        }
+        flat_same.push_str(&disps[*idx]);
+        flat_same.push_str(" (");
+        flat_same.push_str(payload);
+        flat_same.push(')');
+    }
+    if e.estimate(grouped_body.as_bytes()) + 2 < e.estimate(flat_same.as_bytes()) {
+        if truncated {
+            t.push_str(", …");
+        }
+        t.push_str(suffix);
+        t
+    } else {
+        flat
+    }
+}
+
+fn slot_file_tags(slot: &EntrySlot) -> String {
+    let mut tags = String::new();
+    match &slot.entry {
+        SearchEntry::Parsed(p) => {
+            if is_markdown(p.src.as_ref(), &p.file.path) {
+                tags.push_str(" [doc]");
+            }
+            if let Some(o) = &p.outline {
+                for attr in collect_file_attrs(o) {
+                    tags.push_str(" [");
+                    tags.push_str(attr);
+                    tags.push(']');
+                }
+            }
+        }
+        SearchEntry::Pending(f) => {
+            if is_markdown(None, &f.path) {
+                tags.push_str(" [doc]");
+            }
+        }
+    }
+    tags
+}
+
+struct FilesRenderState<'a> {
+    out: &'a mut String,
+    rendered_files: &'a mut usize,
+    rendered_strong_prod: &'a mut usize,
+    rendered_summary: &'a mut Vec<(String, usize)>,
+    overflow: &'a mut Vec<EntrySlot>,
+    diag: &'a mut Option<SearchDiag>,
+    stopped: bool,
+    budget: usize,
+    max_bytes: usize,
+}
+
+fn render_files_output(
+    e: &Engine,
+    entries: Vec<EntrySlot>,
+    ctx: &AnalyzeCtx<'_>,
+    state: &mut FilesRenderState<'_>,
+) {
+    let disps: Vec<String> = entries
+        .iter()
+        .map(|slot| e.ws.display(&slot.file().path))
+        .collect();
+    let disp_refs: Vec<&str> = disps.iter().map(String::as_str).collect();
+    let mut groups: Vec<Option<String>> = assign_dir_groups(&disp_refs)
+        .into_iter()
+        .map(|g| g.map(str::to_string))
+        .collect();
+    let mut slots: Vec<Option<EntrySlot>> = entries.into_iter().map(Some).collect();
+    let scale = e.token_scale();
+
+    for i in 0..slots.len() {
+        if slots[i].is_none() {
+            continue;
+        }
+        if let Some(prefix) = groups[i].clone() {
+            let members: Vec<usize> = (i..slots.len())
+                .filter(|&j| slots[j].is_some() && groups[j].as_deref() == Some(prefix.as_str()))
+                .collect();
+            let out_tokens = e.estimate(state.out.as_bytes());
+            let remaining_bytes = state.max_bytes.saturating_sub(state.out.len());
+            let remaining_tokens = state.budget.saturating_sub(out_tokens);
+            let mut grouped_buf = String::new();
+            let mut flat_cmp = String::new();
+            let mut tok_counter = crate::tokens::Counter::default();
+            let mut fit_members: Vec<usize> = Vec::new();
+            let mut cut_reason = "budget_bytes";
+            for (k, &j) in members.iter().enumerate() {
+                let slot = slots[j].as_ref().unwrap();
+                let f = slot.file();
+                let leaf = disps[j].strip_prefix(prefix.as_str()).unwrap_or(&disps[j]);
+                let tags = slot_file_tags(slot);
+                let sep = if k == 0 {
+                    format!("{prefix}: ")
+                } else if k % FILES_GROUP_LINE_WIDTH == 0 {
+                    "\n  ".to_string()
+                } else {
+                    ", ".to_string()
+                };
+                let piece = format!("{sep}{leaf} ({}){tags}", f.matches);
+                let mut probe = tok_counter.clone();
+                probe.feed(piece.as_bytes());
+                probe.feed(b"\n");
+                let est = (probe.tokens() * scale).ceil() as usize;
+                if *state.rendered_files > 0 || k > 0 {
+                    if grouped_buf.len() + piece.len() + 1 > remaining_bytes {
+                        cut_reason = "budget_bytes";
+                        break;
+                    }
+                    if est > remaining_tokens {
+                        cut_reason = "budget_tokens";
+                        break;
+                    }
+                }
+                grouped_buf.push_str(&piece);
+                tok_counter.feed(piece.as_bytes());
+                flat_cmp.push_str(&format!("{} ({}){tags}\n", disps[j], f.matches));
+                fit_members.push(j);
+            }
+            if !grouped_buf.is_empty() {
+                grouped_buf.push('\n');
+            }
+            let grouped_tokens = e.estimate(grouped_buf.as_bytes());
+            let flat_tokens = e.estimate(flat_cmp.as_bytes());
+            if fit_members.len() >= 2 && grouped_tokens + 2 < flat_tokens {
+                let before_len = state.out.len();
+                let (cut, was_cut) =
+                    render::cut_lines(&grouped_buf, state.max_bytes.saturating_sub(before_len));
+                state.out.push_str(cut);
+                if was_cut {
+                    state.out.push_str("⋯ truncated\n");
+                }
+                let emitted_bytes = state.out.len() - before_len;
+                let mut first_tier = HitTier::Plain;
+                for (k, &j) in fit_members.iter().enumerate() {
+                    let slot = slots[j].take().unwrap();
+                    if k == 0 {
+                        first_tier = slot.tier;
+                    }
+                    if let SearchEntry::Parsed(p) = &slot.entry
+                        && let Some(s) = &p.src
+                    {
+                        e.remember(s);
+                    }
+                    if state.stopped {
+                        state
+                            .rendered_summary
+                            .push((disps[j].clone(), slot.file().matches));
+                    }
+                    *state.rendered_files += 1;
+                    if is_strong_prod(slot.tier) {
+                        *state.rendered_strong_prod += 1;
+                    }
+                }
+                if let Some(d) = state.diag.as_mut() {
+                    d.record_alloc(FileAllocDiag {
+                        path: prefix,
+                        tier: first_tier.label(),
+                        byte_cap: remaining_bytes,
+                        token_cap: remaining_tokens,
+                        emitted_bytes,
+                        emitted_tokens: e.estimate(&state.out.as_bytes()[before_len..]),
+                    });
+                }
+                if fit_members.len() < members.len() {
+                    if let Some(d) = state.diag.as_mut() {
+                        d.cutoff_reason = cut_reason;
+                    }
+                    state.overflow.extend(slots.into_iter().flatten());
+                    break;
+                }
+                continue;
+            }
+            for &j in &members {
+                groups[j] = None;
+            }
+        }
+
+        let slot = slots[i].take().unwrap();
+        let remaining_bytes = state.max_bytes.saturating_sub(state.out.len());
+        let tier = slot.tier;
+        let (entry, src, matches, block) = match slot.entry {
+            SearchEntry::Pending(f) if !ctx.req.code_only => {
+                let src = e.load_text(&f.path).ok();
+                let mut block = String::new();
+                push_file_header(&mut block, e, &f, src.as_ref(), None, true);
+                let matches = f.matches;
+                (SearchEntry::Pending(f), src, matches, block)
+            }
+            SearchEntry::Pending(f) => {
+                let Some(parsed) = load_and_analyze(e, f, ctx, false) else {
+                    continue;
+                };
+                let mut block = String::new();
+                push_file_header(
+                    &mut block,
+                    e,
+                    &parsed.file,
+                    parsed.src.as_ref(),
+                    parsed.outline.as_ref(),
+                    true,
+                );
+                let src = parsed.src.clone();
+                let matches = parsed.file.matches;
+                (SearchEntry::Parsed(parsed), src, matches, block)
+            }
+            SearchEntry::Parsed(parsed) => {
+                let mut block = String::new();
+                push_file_header(
+                    &mut block,
+                    e,
+                    &parsed.file,
+                    parsed.src.as_ref(),
+                    parsed.outline.as_ref(),
+                    true,
+                );
+                let src = parsed.src.clone();
+                let matches = parsed.file.matches;
+                (SearchEntry::Parsed(parsed), src, matches, block)
+            }
+        };
+        if state.out.len() + block.len() > state.max_bytes && *state.rendered_files > 0 {
+            if let Some(d) = state.diag.as_mut() {
+                d.cutoff_reason = "budget_bytes";
+            }
+            state.overflow.push(EntrySlot {
+                entry,
+                tier: slot.tier,
+                def_rank: slot.def_rank,
+                path_score: slot.path_score,
+                orig_idx: slot.orig_idx,
+            });
+            state.overflow.extend(slots.into_iter().flatten());
+            break;
+        }
+        let before_len = state.out.len();
+        let (cut, was_cut) = render::cut_lines(&block, remaining_bytes);
+        state.out.push_str(cut);
+        if was_cut {
+            state.out.push_str("⋯ truncated\n");
+        }
+        if let Some(s) = &src {
+            e.remember(s);
+        }
+        if state.stopped {
+            state.rendered_summary.push((disps[i].clone(), matches));
+        }
+        *state.rendered_files += 1;
+        if is_strong_prod(tier) {
+            *state.rendered_strong_prod += 1;
+        }
+        if let Some(d) = state.diag.as_mut() {
+            d.record_alloc(FileAllocDiag {
+                path: disps[i].clone(),
+                tier: tier.label(),
+                byte_cap: remaining_bytes,
+                token_cap: usize::MAX,
+                emitted_bytes: state.out.len() - before_len,
+                emitted_tokens: e.estimate(&state.out.as_bytes()[before_len..]),
+            });
+        }
+    }
+}
+
 fn search_request(e: &Engine, req: &SearchRequest) -> String {
     let budget = e.budget(req.budget);
     let max_bytes = e.bytes_for(budget);
@@ -3413,16 +4090,28 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
             req.max_matches.max(1),
         )
     };
+    let mut diag: Option<SearchDiag> =
+        search_debug_enabled().then(|| SearchDiag::new(req, budget, max_bytes, sc.searched));
     let scope = roots
         .iter()
         .map(|r| e.ws.display(r))
         .collect::<Vec<_>>()
         .join(", ");
     if let (Some(a), true) = (&ast, sc.files.is_empty()) {
-        return a.nothing(e, &req.pattern, &scope);
+        let out = a.nothing(e, &req.pattern, &scope);
+        if let Some(d) = diag.as_mut() {
+            d.cutoff_reason = "no_matches";
+            d.emit(e, &out);
+        }
+        return out;
     }
     if sc.files.is_empty() {
-        return no_matches_message(e, req, &scope, sc.searched);
+        let out = no_matches_message(e, req, &scope, sc.searched);
+        if let Some(d) = diag.as_mut() {
+            d.cutoff_reason = "no_matches";
+            d.emit(e, &out);
+        }
+        return out;
     }
     let policy = PathPolicy::from_request(req);
     let query_words = extract_query_words(&req.pattern);
@@ -3448,6 +4137,7 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
         });
     }
     let tail = indexed.split_off(parse_count);
+    let pending_count = tail.len();
     let code_only_dropped_files = AtomicUsize::new(0);
     let code_only_dropped_matches = AtomicUsize::new(0);
     let mut entries: Vec<EntrySlot> = indexed
@@ -3474,6 +4164,7 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
             })
         })
         .collect();
+    let parsed_count = entries.len();
     for (orig_idx, f) in tail {
         let rel = e.ws.display(&f.path);
         let tier = pending_tier(&rel, &f.path, policy);
@@ -3494,21 +4185,44 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
             a.orig_idx,
         )
     });
+    if let Some(d) = diag.as_mut() {
+        d.files_matched = entries.len();
+        d.parsed_files = parsed_count;
+        d.pending_files = pending_count;
+        for slot in &entries {
+            *d.tier_counts.entry(slot.tier.label()).or_insert(0) += 1;
+        }
+    }
     if entries.is_empty() {
         if let Some(a) = &ast {
-            return a.nothing(e, &req.pattern, &scope);
+            let out = a.nothing(e, &req.pattern, &scope);
+            if let Some(d) = diag.as_mut() {
+                d.cutoff_reason = "no_matches";
+                d.emit(e, &out);
+            }
+            return out;
         }
         let dropped_files = code_only_dropped_files.load(Ordering::Relaxed);
         let dropped_matches = code_only_dropped_matches.load(Ordering::Relaxed);
         if req.code_only && dropped_files > 0 {
-            return format!(
+            let out = format!(
                 "0 code matches ({} in {} hidden by code_only=true) for /{}/ in {scope}.\n",
                 plural(dropped_matches, "match"),
                 plural(dropped_files, "file"),
                 req.pattern
             );
+            if let Some(d) = diag.as_mut() {
+                d.cutoff_reason = "code_only_filtered";
+                d.emit(e, &out);
+            }
+            return out;
         }
-        return no_matches_message(e, req, &scope, sc.searched);
+        let out = no_matches_message(e, req, &scope, sc.searched);
+        if let Some(d) = diag.as_mut() {
+            d.cutoff_reason = "no_matches";
+            d.emit(e, &out);
+        }
+        return out;
     }
     let total: usize = entries.iter().map(|a| a.file().matches).sum();
     let mut out = format!(
@@ -3544,148 +4258,179 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
     } else {
         req.output
     };
+    if let Some(d) = diag.as_mut() {
+        d.output = output;
+    }
     let mut rendered_files = 0usize;
     let mut rendered_strong_prod = 0usize;
     let mut rendered_summary: Vec<(String, usize)> = Vec::new();
-    let mut iter = entries.into_iter();
     let mut overflow: Vec<EntrySlot> = Vec::new();
-    while let Some(slot) = iter.next() {
-        let out_tokens = e.estimate(out.as_bytes());
-        if output != Output::Files
-            && rendered_files > 0
-            && rendered_strong_prod > 0
-            && is_weak_tail(slot.tier)
-            && (out.len().saturating_mul(100) >= max_bytes.saturating_mul(65)
-                || out_tokens.saturating_mul(100) >= budget.saturating_mul(65))
-        {
-            overflow.push(slot);
-            overflow.extend(iter);
-            break;
-        }
-        let remaining_bytes = max_bytes.saturating_sub(out.len());
-        let remaining_tokens = budget.saturating_sub(out_tokens);
-        let (file_byte_cap, file_tok_cap) = per_file_budget(
-            &slot,
-            iter.as_slice(),
-            PackingBudget {
-                remaining_bytes,
-                remaining_tokens,
-                max_bytes,
-                budget_tokens: budget,
-                has_strong_prod: rendered_strong_prod > 0,
-            },
-            output,
-        );
-        let mut parsed = match slot.entry {
-            SearchEntry::Parsed(p) => p,
-            SearchEntry::Pending(f) => {
-                if output == Output::Files && !req.code_only {
-                    let src = e.load_text(&f.path).ok();
-                    let mut block = String::new();
-                    push_file_header(&mut block, e, &f, src.as_ref(), None, true);
-                    if out.len() + block.len() > max_bytes && rendered_files > 0 {
-                        overflow.push(EntrySlot {
-                            entry: SearchEntry::Pending(f),
-                            tier: slot.tier,
-                            def_rank: slot.def_rank,
-                            path_score: slot.path_score,
-                            orig_idx: slot.orig_idx,
-                        });
-                        overflow.extend(iter);
-                        break;
-                    }
-                    let (cut, was_cut) =
-                        render::cut_lines(&block, max_bytes.saturating_sub(out.len()));
-                    out.push_str(cut);
-                    if was_cut {
-                        out.push_str("⋯ truncated\n");
-                    }
-                    if let Some(s) = &src {
-                        e.remember(s);
-                    }
-                    if sc.stopped {
-                        rendered_summary.push((e.ws.display(&f.path), f.matches));
-                    }
-                    rendered_files += 1;
-                    if is_strong_prod(slot.tier) {
-                        rendered_strong_prod += 1;
-                    }
-                    continue;
-                }
-                let Some(p) = load_and_analyze(e, f, &ctx, output == Output::Scopes) else {
-                    continue;
-                };
-                p
-            }
+    let mut total_complete_syms = 0usize;
+    let mut any_symbols_windowed_or_cut = false;
+    let mut pending_sent: Vec<(Arc<Source>, u32, u32, usize)> = Vec::new();
+
+    if output == Output::Files {
+        let mut files_state = FilesRenderState {
+            out: &mut out,
+            rendered_files: &mut rendered_files,
+            rendered_strong_prod: &mut rendered_strong_prod,
+            rendered_summary: &mut rendered_summary,
+            overflow: &mut overflow,
+            diag: &mut diag,
+            stopped: sc.stopped,
+            budget,
+            max_bytes,
         };
-        if output == Output::Scopes
-            && parsed.scopes.is_none()
-            && let Some(src) = parsed
-                .src
-                .as_ref()
-                .filter(|s| s.data.len() <= MAX_GROUP_BYTES)
-            && let Some((_, Some(tree))) = e.outline_with_tree(src)
-        {
-            parsed.scopes = Some(ScopeIndex::build(&tree));
-        }
-        let (mut block, _) = render_file_checked(
-            e,
-            &parsed.view(),
-            output,
-            &matcher,
-            file_byte_cap,
-            file_tok_cap,
-        );
-        let mut block_tokens = e.estimate(block.as_bytes());
-        if output == Output::Symbols
-            && rendered_files == 0
-            && (out.len() + block.len() > max_bytes || out_tokens + block_tokens > budget)
-        {
-            let (win_bytes, win_tokens) = if iter.as_slice().is_empty() {
-                (remaining_bytes, remaining_tokens)
-            } else {
-                (
-                    remaining_bytes.saturating_mul(3) / 4,
-                    (remaining_tokens.saturating_mul(3) / 4).max(80),
-                )
+        render_files_output(e, entries, &ctx, &mut files_state);
+    } else {
+        let mut iter = entries.into_iter();
+        while let Some(slot) = iter.next() {
+            let out_tokens = e.estimate(out.as_bytes());
+            if rendered_files > 0
+                && rendered_strong_prod > 0
+                && is_weak_tail(slot.tier)
+                && (out.len().saturating_mul(100) >= max_bytes.saturating_mul(65)
+                    || out_tokens.saturating_mul(100) >= budget.saturating_mul(65))
+            {
+                if let Some(d) = diag.as_mut() {
+                    d.cutoff_reason = "weak_tail_guard";
+                }
+                overflow.push(slot);
+                overflow.extend(iter);
+                break;
+            }
+            let remaining_bytes = max_bytes.saturating_sub(out.len());
+            let remaining_tokens = budget.saturating_sub(out_tokens);
+            let (file_byte_cap, file_tok_cap) = per_file_budget(
+                &slot,
+                iter.as_slice(),
+                PackingBudget {
+                    remaining_bytes,
+                    remaining_tokens,
+                    max_bytes,
+                    budget_tokens: budget,
+                    has_strong_prod: rendered_strong_prod > 0,
+                },
+                output,
+            );
+            let mut parsed = match slot.entry {
+                SearchEntry::Parsed(p) => p,
+                SearchEntry::Pending(f) => {
+                    let Some(p) = load_and_analyze(e, f, &ctx, output == Output::Scopes) else {
+                        continue;
+                    };
+                    p
+                }
             };
-            block = render_symbols_windowed(e, &parsed.view(), &matcher, win_bytes, win_tokens);
-            block_tokens = e.estimate(block.as_bytes());
-        }
-        let weak_cliff = output != Output::Files
-            && rendered_strong_prod > 0
-            && is_weak_tail(slot.tier)
-            && ((out.len() + block.len()).saturating_mul(100) > max_bytes.saturating_mul(85)
-                || (out_tokens + block_tokens).saturating_mul(100) > budget.saturating_mul(85));
-        let over_budget = out.len() + block.len() > max_bytes
-            || (output != Output::Files && out_tokens + block_tokens > budget);
-        if (over_budget || weak_cliff) && rendered_files > 0 {
-            overflow.push(EntrySlot {
-                entry: SearchEntry::Parsed(parsed),
-                tier: slot.tier,
-                def_rank: slot.def_rank,
-                path_score: slot.path_score,
-                orig_idx: slot.orig_idx,
-            });
-            overflow.extend(iter);
-            break;
-        }
-        let (cut, was_cut) = render::cut_lines(&block, max_bytes.saturating_sub(out.len()));
-        out.push_str(cut);
-        if was_cut {
-            out.push_str("⋯ truncated\n");
-        }
-        if let Some(s) = &parsed.src {
-            e.remember(s);
-        }
-        if sc.stopped {
-            rendered_summary.push((e.ws.display(&parsed.file.path), parsed.file.matches));
-        }
-        rendered_files += 1;
-        if is_strong_prod(slot.tier) {
-            rendered_strong_prod += 1;
+            if output == Output::Scopes
+                && parsed.scopes.is_none()
+                && let Some(src) = parsed
+                    .src
+                    .as_ref()
+                    .filter(|s| s.data.len() <= MAX_GROUP_BYTES)
+                && let Some((_, Some(tree))) = e.outline_with_tree(src)
+            {
+                parsed.scopes = Some(ScopeIndex::build(&tree));
+            }
+            let mut rendered = render_file_checked(
+                e,
+                &parsed.view(),
+                output,
+                &matcher,
+                file_byte_cap,
+                file_tok_cap,
+            );
+            let mut block_tokens = e.estimate(rendered.text.as_bytes());
+            if output == Output::Symbols
+                && rendered_files == 0
+                && (out.len() + rendered.text.len() > max_bytes
+                    || out_tokens + block_tokens > budget)
+            {
+                let (win_bytes, win_tokens) = if iter.as_slice().is_empty() {
+                    (remaining_bytes, remaining_tokens)
+                } else {
+                    (
+                        remaining_bytes.saturating_mul(3) / 4,
+                        (remaining_tokens.saturating_mul(3) / 4).max(80),
+                    )
+                };
+                rendered =
+                    render_symbols_windowed(e, &parsed.view(), &matcher, win_bytes, win_tokens);
+                block_tokens = e.estimate(rendered.text.as_bytes());
+            }
+            let weak_cliff = rendered_strong_prod > 0
+                && is_weak_tail(slot.tier)
+                && ((out.len() + rendered.text.len()).saturating_mul(100)
+                    > max_bytes.saturating_mul(85)
+                    || (out_tokens + block_tokens).saturating_mul(100) > budget.saturating_mul(85));
+            let over_bytes = out.len() + rendered.text.len() > max_bytes;
+            let over_tokens = out_tokens + block_tokens > budget;
+            if (over_bytes || over_tokens || weak_cliff) && rendered_files > 0 {
+                if let Some(d) = diag.as_mut() {
+                    d.cutoff_reason = if weak_cliff {
+                        "weak_tail_cliff"
+                    } else if over_bytes {
+                        "budget_bytes"
+                    } else {
+                        "budget_tokens"
+                    };
+                }
+                overflow.push(EntrySlot {
+                    entry: SearchEntry::Parsed(parsed),
+                    tier: slot.tier,
+                    def_rank: slot.def_rank,
+                    path_score: slot.path_score,
+                    orig_idx: slot.orig_idx,
+                });
+                overflow.extend(iter);
+                break;
+            }
+            let before_len = out.len();
+            let (cut, was_cut) =
+                render::cut_lines(&rendered.text, max_bytes.saturating_sub(before_len));
+            out.push_str(cut);
+            if was_cut {
+                out.push_str("⋯ truncated\n");
+            }
+            let after_len = out.len();
+            if output == Output::Symbols {
+                if was_cut || rendered.windowed_or_cut {
+                    any_symbols_windowed_or_cut = true;
+                } else {
+                    total_complete_syms += rendered.complete_syms;
+                }
+                if !was_cut
+                    && !rendered.sent_ranges.is_empty()
+                    && let Some(src) = &parsed.src
+                {
+                    for (start, end) in rendered.sent_ranges {
+                        pending_sent.push((src.clone(), start, end, after_len));
+                    }
+                }
+            }
+            if let Some(s) = &parsed.src {
+                e.remember(s);
+            }
+            if sc.stopped {
+                rendered_summary.push((e.ws.display(&parsed.file.path), parsed.file.matches));
+            }
+            rendered_files += 1;
+            if is_strong_prod(slot.tier) {
+                rendered_strong_prod += 1;
+            }
+            if let Some(d) = diag.as_mut() {
+                d.record_alloc(FileAllocDiag {
+                    path: e.ws.display(&parsed.file.path),
+                    tier: slot.tier.label(),
+                    byte_cap: file_byte_cap,
+                    token_cap: file_tok_cap,
+                    emitted_bytes: after_len - before_len,
+                    emitted_tokens: e.estimate(&out.as_bytes()[before_len..after_len]),
+                });
+            }
         }
     }
+
     let mut footer = String::new();
     if !overflow.is_empty() || sc.stopped {
         let dir_items: Vec<(String, usize)> = if !overflow.is_empty() {
@@ -3702,45 +4447,43 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
         let dirs_budget = (budget / 4).min(70);
         let dirs_line = format_dirs_summary(e, &dir_items, policy, dirs_budget);
         if !overflow.is_empty() {
-            let test_files = overflow.iter().filter(|a| slot_is_test_file(e, a)).count();
-            let mut t = if test_files > 0 {
-                format!("… {} more files ({} test): ", overflow.len(), test_files)
-            } else {
-                format!("… {} more files: ", overflow.len())
-            };
-            let suffix = ". Narrow with path/glob or raise budget.\n";
-            let overflow_budget = (budget / 4)
-                .min(90)
-                .saturating_sub(e.estimate(suffix.as_bytes()));
-            for (i, a) in overflow.iter().enumerate() {
-                let f = a.file();
-                let sep = if i > 0 { ", " } else { "" };
-                let disp = e.ws.display(&f.path);
-                let base = format!("{sep}{disp} ({})", f.matches);
-                let cur_toks = e.estimate(t.as_bytes());
-                if i > 0 && cur_toks + e.estimate(base.as_bytes()) > overflow_budget {
-                    t.push_str(", …");
-                    break;
-                }
-                let mut chosen = base;
-                if output != Output::Files {
-                    let syms = slot_hit_symbols(a, 3);
-                    for k in (1..=syms.len()).rev() {
-                        let cand = format!("{sep}{disp} ({}: {})", f.matches, syms[..k].join(", "));
-                        if cur_toks + e.estimate(cand.as_bytes()) <= overflow_budget {
-                            chosen = cand;
-                            break;
-                        }
-                    }
-                }
-                t.push_str(&chosen);
-            }
-            t.push_str(suffix);
-            footer.push_str(&t);
+            footer.push_str(&format_overflow_line(e, &overflow, output, budget));
         }
         footer.push_str(&dirs_line);
     }
-    append_footer_within_budget(e, &mut out, &footer, budget, output != Output::Files);
+    if output == Output::Symbols && total_complete_syms > 0 && !any_symbols_windowed_or_cut {
+        let note = if total_complete_syms == 1 {
+            "[full]: complete symbol body shown (no follow-up read needed for this symbol).\n"
+        } else {
+            "[full]: complete symbol bodies shown (no follow-up read needed for these symbols).\n"
+        };
+        let limit = (budget + budget / 20) as f32;
+        let scale = e.token_scale();
+        let mut probe = crate::tokens::Counter::default();
+        probe.feed(out.as_bytes());
+        probe.feed(note.as_bytes());
+        probe.feed(footer.as_bytes());
+        if probe.tokens() * scale <= limit {
+            footer.insert_str(0, note);
+        }
+    }
+    let kept_body_len =
+        append_footer_within_budget(e, &mut out, &footer, budget, output != Output::Files);
+    if !pending_sent.is_empty() {
+        for (src, start, end, end_byte) in pending_sent {
+            if end_byte <= kept_body_len {
+                e.record_sent_range(&src, start, end);
+            }
+        }
+    }
+    if let Some(d) = diag.as_mut() {
+        d.rendered_files = rendered_files;
+        d.overflow_files = overflow.len();
+        if d.cutoff_reason == "none" && sc.stopped {
+            d.cutoff_reason = "scan_max_matches";
+        }
+        d.emit(e, &out);
+    }
     out
 }
 
@@ -4425,6 +5168,72 @@ mod tests {
         assert_eq!(
             module_segments("crates/foo/src/lib.rs", true),
             vec!["crates", "foo", "src"]
+        );
+    }
+
+    #[test]
+    fn dir_grouping_enforces_min_count_min_prefix_and_token_guard() {
+        let grouped = assign_dir_groups(&[
+            "crates/foo/internal/bar/a.rs",
+            "crates/foo/internal/bar/b.rs",
+            "crates/foo/internal/bar/c.rs",
+            "crates/foo/internal/bar/d.rs",
+            "other/x.rs",
+        ]);
+        assert_eq!(
+            grouped,
+            vec![
+                Some("crates/foo/internal/bar/"),
+                Some("crates/foo/internal/bar/"),
+                Some("crates/foo/internal/bar/"),
+                Some("crates/foo/internal/bar/"),
+                None,
+            ]
+        );
+
+        let nested = assign_dir_groups(&[
+            "crates/foo/internal/s1/a.rs",
+            "crates/foo/internal/s2/b.rs",
+            "crates/foo/internal/s3/c.rs",
+            "crates/foo/internal/s4/d.rs",
+        ]);
+        assert_eq!(nested, vec![Some("crates/foo/internal/"); 4]);
+
+        let short = assign_dir_groups(&["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"]);
+        assert_eq!(short, vec![None; 4]);
+
+        let few = assign_dir_groups(&[
+            "crates/foo/internal/bar/a.rs",
+            "crates/foo/internal/bar/b.rs",
+            "crates/foo/internal/bar/c.rs",
+        ]);
+        assert_eq!(few, vec![None; 3]);
+
+        let dir = std::env::temp_dir();
+        let ws = crate::workspace::Workspace::new(vec![dir.clone()], false, false).unwrap();
+        let e = Engine::new(ws, crate::engine::Config::default());
+        let slots: Vec<EntrySlot> = (0..4)
+            .map(|i| EntrySlot {
+                entry: SearchEntry::Pending(FileHits {
+                    path: dir.join(format!("abcdefghijk/file_{i}.rs")),
+                    hits: Vec::new(),
+                    matches: 2,
+                }),
+                tier: HitTier::ProdUsage,
+                def_rank: 0,
+                path_score: (0, 0),
+                orig_idx: i,
+            })
+            .collect();
+        let tight = format_overflow_line(&e, &slots, Output::Files, 80);
+        assert!(
+            !tight.contains("abcdefghijk/: "),
+            "tight budget fitting only one file must stay flat: {tight}"
+        );
+        let wide = format_overflow_line(&e, &slots, Output::Files, 400);
+        assert!(
+            wide.contains("abcdefghijk/: file_0.rs (2), file_1.rs (2)"),
+            "wide budget saving >2 tokens must group: {wide}"
         );
     }
 }

@@ -130,10 +130,10 @@ pub fn line_number_tokens(digits: f32) -> f32 {
 
 /// Cut `out` at a line boundary so its estimate stays within `limit` tokens
 /// (`scale` converts estimates to the client's tokenizer). Returns whether
-/// anything was cut.
-pub fn fit_text(out: &mut String, limit: usize, scale: f32) -> bool {
+/// anything was cut and the pre-marker kept byte length.
+pub fn fit_text_kept(out: &mut String, limit: usize, scale: f32) -> (bool, usize) {
     if estimate(out.as_bytes()) * scale <= limit as f32 {
-        return false;
+        return (false, out.len());
     }
     let reserve = 40.0;
     let mut c = Counter::default();
@@ -153,7 +153,14 @@ pub fn fit_text(out: &mut String, limit: usize, scale: f32) -> bool {
     out.push_str(
         "⋯ truncated: dense content reached the token budget; narrow the target or raise budget.\n",
     );
-    true
+    (true, cut)
+}
+
+/// Cut `out` at a line boundary so its estimate stays within `limit` tokens
+/// (`scale` converts estimates to the client's tokenizer). Returns whether
+/// anything was cut.
+pub fn fit_text(out: &mut String, limit: usize, scale: f32) -> bool {
+    fit_text_kept(out, limit, scale).0
 }
 
 #[cfg(test)]
@@ -189,6 +196,14 @@ mod tests {
         assert!(estimate(s.as_bytes()) <= 520.0);
         assert!(s.ends_with("raise budget.\n"));
         let mut small = String::from("hello world\n");
-        assert!(!fit_text(&mut small, 500, 1.0));
+        assert_eq!(fit_text_kept(&mut small, 500, 1.0), (false, 12));
+        let mut dense = "0123456789 abcdef 42 99 1.5e3\n".repeat(400);
+        let (cut_flag, kept) = fit_text_kept(&mut dense, 500, 1.0);
+        assert!(cut_flag);
+        assert!(kept < dense.len());
+        assert_eq!(
+            &dense[kept..],
+            "⋯ truncated: dense content reached the token budget; narrow the target or raise budget.\n"
+        );
     }
 }

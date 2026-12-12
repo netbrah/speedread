@@ -1808,3 +1808,169 @@ fn search_skips_expanded_binary_extensions() {
     let out = fx.run(&["search", "bin_ext_needle_zz"]);
     assert_eq!(file_order(&out), vec!["src/live.rs".to_string()], "{out}");
 }
+
+#[test]
+fn read_workspace_symbol_surfaces_did_you_mean_hint() {
+    let fx = Fx::new("read-ws-hint");
+    fx.write(
+        "src/real_mod.rs",
+        "pub struct RealOwner;\nimpl RealOwner {\n    pub fn unique_action(&self) {\n        let _ = 1;\n    }\n}\n",
+    );
+
+    let miss_qual = fx.run(&["read", "#WrongOwner.unique_action"]);
+    assert!(
+        miss_qual.contains("no definition found in")
+            && miss_qual.contains("Did you mean: RealOwner.unique_action (src/real_mod.rs:3)"),
+        "{miss_qual}"
+    );
+
+    let miss_plain = fx.run(&["read", "#completely_absent_symbol_zz"]);
+    assert!(
+        miss_plain.contains("no definition found in")
+            && miss_plain.contains("(try search)")
+            && !miss_plain.contains("Did you mean:"),
+        "{miss_plain}"
+    );
+}
+
+#[test]
+fn shared_prefix_dual_layout_groups_only_when_tokens_drop() {
+    let fx = Fx::new("dual-layout");
+    let prefix = "crates/foo/internal/bar";
+    for name in ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "f.rs"] {
+        fx.write(
+            &format!("{prefix}/{name}"),
+            "pub fn work() {\n    mono_group_needle_zz();\n    mono_group_needle_zz();\n}\n",
+        );
+    }
+
+    let ws = speedread::workspace::Workspace::new(vec![fx.dir.clone()], false, false).unwrap();
+    let engine = speedread::engine::Engine::new(ws, speedread::engine::Config::default());
+
+    let files_out = fx.run(&["search", "mono_group_needle_zz", "--output", "files"]);
+    let grouped_line = files_out
+        .lines()
+        .find(|l| l.starts_with("crates/foo/internal/bar/: "))
+        .unwrap_or_else(|| panic!("expected grouped directory line:\n{files_out}"));
+    for name in [
+        "a.rs (2)", "b.rs (2)", "c.rs (2)", "d.rs (2)", "e.rs (2)", "f.rs (2)",
+    ] {
+        assert!(grouped_line.contains(name), "{grouped_line}");
+    }
+    assert!(!files_out.contains("@1+"), "{files_out}");
+    let flat_equiv = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "f.rs"]
+        .iter()
+        .map(|n| format!("{prefix}/{n} (2)\n"))
+        .collect::<String>();
+    assert!(
+        engine.estimate(grouped_line.as_bytes()) + 2 < engine.estimate(flat_equiv.as_bytes()),
+        "grouped layout must strictly save tokens over flat: {grouped_line}"
+    );
+
+    for i in 0..8 {
+        let mut body = String::new();
+        for j in 0..6 {
+            body.push_str(&format!(
+                "pub fn f_{i}_{j}() {{ ovf_mono_needle_zz(); /* pad_0123456789abcdef */ }}\n"
+            ));
+        }
+        fx.write(&format!("crates/alpha/deep/service/mod_{i:02}.rs"), &body);
+    }
+    let ovf_out = fx.run(&["search", "ovf_mono_needle_zz", "--budget", "240"]);
+    let more_line = ovf_out
+        .lines()
+        .find(|l| l.starts_with("… "))
+        .unwrap_or_else(|| panic!("expected overflow line:\n{ovf_out}"));
+    assert!(
+        more_line.contains("crates/alpha/deep/service/: "),
+        "shared-prefix overflow should group directory:\n{more_line}"
+    );
+    assert!(!more_line.contains("@1+"), "{more_line}");
+
+    let scattered = Fx::new("dual-scattered");
+    for dir in ["alpha/x", "beta/y", "gamma/z", "delta/w"] {
+        scattered.write(
+            &format!("{dir}/item.rs"),
+            "pub fn f() { scattered_needle_zz(); }\n",
+        );
+    }
+    let scat_files = scattered.run(&["search", "scattered_needle_zz", "--output", "files"]);
+    assert_eq!(file_order(&scat_files).len(), 4, "{scat_files}");
+    assert!(!scat_files.contains("/: "), "{scat_files}");
+
+    let few = Fx::new("dual-few");
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        few.write(
+            &format!("{prefix}/{name}"),
+            "pub fn f() { few_prefix_needle_zz(); }\n",
+        );
+    }
+    let few_files = few.run(&["search", "few_prefix_needle_zz", "--output", "files"]);
+    assert_eq!(file_order(&few_files).len(), 3, "{few_files}");
+    assert!(!few_files.contains("/: "), "{few_files}");
+
+    let short = Fx::new("dual-short");
+    for name in ["a.rs", "b.rs", "c.rs", "d.rs"] {
+        short.write(
+            &format!("src/{name}"),
+            "pub fn f() { short_prefix_needle_zz(); }\n",
+        );
+    }
+    let short_files = short.run(&["search", "short_prefix_needle_zz", "--output", "files"]);
+    assert_eq!(file_order(&short_files).len(), 4, "{short_files}");
+    assert!(!short_files.contains("src/: "), "{short_files}");
+}
+
+#[test]
+fn search_debug_env_is_zero_cost_when_unset_and_emits_jsonl_when_enabled() {
+    let fx = Fx::new("search-debug");
+    fx.write(
+        "src/core.rs",
+        "pub fn dbg_needle_zz() -> usize {\n    1\n}\n",
+    );
+    fx.write(
+        "tests/core_test.rs",
+        "#[test]\nfn t() {\n    let _ = dbg_needle_zz();\n}\n",
+    );
+
+    let unset = Command::new(env!("CARGO_BIN_EXE_speedread"))
+        .arg("--root")
+        .arg(&fx.dir)
+        .args(["search", "dbg_needle_zz"])
+        .env_remove("SPEEDREAD_SEARCH_DEBUG")
+        .current_dir("/")
+        .output()
+        .unwrap();
+    assert!(unset.status.success());
+    assert!(
+        unset.stderr.is_empty(),
+        "unset SPEEDREAD_SEARCH_DEBUG must emit nothing to stderr: {}",
+        String::from_utf8_lossy(&unset.stderr)
+    );
+
+    let enabled = Command::new(env!("CARGO_BIN_EXE_speedread"))
+        .arg("--root")
+        .arg(&fx.dir)
+        .args(["search", "dbg_needle_zz"])
+        .env("SPEEDREAD_SEARCH_DEBUG", "1")
+        .current_dir("/")
+        .output()
+        .unwrap();
+    assert!(enabled.status.success());
+    assert_eq!(
+        unset.stdout, enabled.stdout,
+        "SPEEDREAD_SEARCH_DEBUG=1 must keep stdout byte-identical"
+    );
+    let stderr = String::from_utf8(enabled.stderr).unwrap();
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines.len(), 1, "expected single JSONL line:\n{stderr}");
+    let v: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(v["pattern"], "dbg_needle_zz");
+    assert_eq!(v["parsed_files"], 2);
+    assert_eq!(v["pending_files"], 0);
+    assert_eq!(v["rendered_files"], 2);
+    assert_eq!(v["overflow_files"], 0);
+    assert_eq!(v["cutoff_reason"], "none");
+    assert!(v["tier_counts"].is_object(), "{v}");
+    assert_eq!(v["allocations"].as_array().unwrap().len(), 2, "{v}");
+}
