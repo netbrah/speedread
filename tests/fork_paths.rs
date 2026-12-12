@@ -535,3 +535,70 @@ fn mcp_restricted_keeps_the_fence_for_base_dir() {
         "{out}"
     );
 }
+
+#[test]
+fn linked_worktree_exclude_and_nested_skip_via_cli() {
+    let fx = Fx::new("wt-exclude");
+    std::fs::create_dir_all(fx.dir.join("a/.git/info")).unwrap();
+    std::fs::write(fx.dir.join("a/.git/info/exclude"), "*.secret\n").unwrap();
+    std::fs::create_dir_all(fx.dir.join("a/.git/worktrees/wt-linked")).unwrap();
+    std::fs::write(
+        fx.dir.join("a/.git/worktrees/wt-linked/commondir"),
+        "../..\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(fx.dir.join("wt-linked")).unwrap();
+    std::fs::write(
+        fx.dir.join("wt-linked/.git"),
+        format!(
+            "gitdir: {}\n",
+            fx.dir.join("a/.git/worktrees/wt-linked").display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(fx.dir.join("wt-linked/ok.rs"), "pub fn wt_marker() {}\n").unwrap();
+    std::fs::write(
+        fx.dir.join("wt-linked/hide.secret"),
+        "pub fn wt_marker() {}\n",
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(fx.dir.join("a/.git/worktrees/nest")).unwrap();
+    std::fs::write(fx.dir.join("a/.git/worktrees/nest/commondir"), "../..\n").unwrap();
+    std::fs::create_dir_all(fx.dir.join("a/.claude/worktrees/nest")).unwrap();
+    std::fs::write(
+        fx.dir.join("a/.claude/worktrees/nest/.git"),
+        "gitdir: ../../../.git/worktrees/nest\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fx.dir.join("a/.claude/worktrees/nest/lib.rs"),
+        "pub fn nested_marker() {}\n",
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(fx.dir.join("a/.git/modules/sub")).unwrap();
+    std::fs::create_dir_all(fx.dir.join("a/sub")).unwrap();
+    std::fs::write(fx.dir.join("a/sub/.git"), "gitdir: ../.git/modules/sub\n").unwrap();
+    std::fs::write(fx.dir.join("a/sub/lib.rs"), "pub fn sub_marker() {}\n").unwrap();
+
+    let out = fx.ok("wt-linked", &["search", "wt_marker"]);
+    assert!(
+        out.contains("ok.rs") && !out.contains("hide.secret"),
+        "{out}"
+    );
+
+    let out = fx.ok("a", &["search", "nested_marker"]);
+    assert!(out.contains("No matches"), "{out}");
+    let out = fx.ok("a", &["search", "sub_marker"]);
+    assert!(out.contains("sub/lib.rs"), "{out}");
+
+    let nest = fx.p("a/.claude/worktrees/nest");
+    let out = fx.ok(
+        "elsewhere",
+        &with(HARNESS, &["--base-dir", &nest, "search", "nested_marker"]),
+    );
+    assert!(out.contains("lib.rs"), "{out}");
+    let out = fx.ok("a/.claude/worktrees/nest", &["search", "nested_marker"]);
+    assert!(out.contains("lib.rs"), "{out}");
+}

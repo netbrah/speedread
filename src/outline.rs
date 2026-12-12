@@ -9,10 +9,12 @@
 //! [`crate::structured`]) that produce the same structure.
 
 use std::cell::RefCell;
+use std::ops::ControlFlow;
 
-use tree_sitter::{Node, Parser};
+use tree_sitter::{InputEdit, Node, ParseOptions, Parser, Point};
 
 use crate::lang::LangId;
+use crate::walk::Limits;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -637,9 +639,40 @@ fn sanitize(lang: LangId, src: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn parse_with(lang: LangId, src: &[u8]) -> Option<tree_sitter::Tree> {
+fn eof_point(src: &[u8]) -> Point {
+    match memchr::memrchr(b'\n', src) {
+        Some(last_nl) => {
+            let row = memchr::memchr_iter(b'\n', &src[..=last_nl]).count();
+            Point::new(row, src.len() - last_nl - 1)
+        }
+        None => Point::new(0, src.len()),
+    }
+}
+
+fn parse_with(lang: LangId, src: &[u8], limits: Option<&Limits>) -> Option<tree_sitter::Tree> {
+    if limits.is_some_and(Limits::expired) {
+        return None;
+    }
     let grammar = lang.grammar()?;
-    PARSERS.with(|cell| {
+    let needs_nl = !src.is_empty() && !src.ends_with(b"\n");
+    let len = src.len();
+    let mut read_cb = |byte_offset: usize, _pos: Point| -> &[u8] {
+        if byte_offset < len {
+            &src[byte_offset..]
+        } else if needs_nl && byte_offset == len {
+            b"\n"
+        } else {
+            b""
+        }
+    };
+    let mut progress_cb = |_state: &tree_sitter::ParseState| -> ControlFlow<()> {
+        if limits.is_some_and(Limits::expired) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let mut tree = PARSERS.with(|cell| {
         let mut parsers = cell.borrow_mut();
         let idx = match parsers.iter().position(|(l, _)| *l == lang) {
             Some(i) => i,
@@ -650,25 +683,53 @@ fn parse_with(lang: LangId, src: &[u8]) -> Option<tree_sitter::Tree> {
                 parsers.len() - 1
             }
         };
-        parsers[idx].1.parse(src, None)
-    })
+        let parser = &mut parsers[idx].1;
+        let opts = limits.map(|_| ParseOptions::new().progress_callback(&mut progress_cb));
+        let res = parser.parse_with_options(&mut read_cb, None, opts);
+        if res.is_none() {
+            parser.reset();
+        }
+        res
+    })?;
+    if needs_nl {
+        let eof_pt = eof_point(src);
+        tree.edit(&InputEdit {
+            start_byte: len,
+            old_end_byte: len + 1,
+            new_end_byte: len,
+            start_position: eof_pt,
+            old_end_position: Point {
+                row: eof_pt.row + 1,
+                column: 0,
+            },
+            new_end_position: eof_pt,
+        });
+    }
+    Some(tree)
 }
 
 /// The tree, the sanitized source it was parsed from (if any) and the
 /// grammar used. A `.lua` file that Lua cannot parse but Luau can is Luau
 /// (Roblox projects often keep Luau in `.lua` files).
-fn parse_best(lang: LangId, src: &[u8]) -> Option<(tree_sitter::Tree, Option<Vec<u8>>, LangId)> {
-    if lang.is_structured_data() {
+fn parse_best(
+    lang: LangId,
+    src: &[u8],
+    limits: Option<&Limits>,
+) -> Option<(tree_sitter::Tree, Option<Vec<u8>>, LangId)> {
+    if lang.is_structured_data() || limits.is_some_and(Limits::expired) {
         return None;
     }
     let cleaned = sanitize(lang, src);
-    let tree = parse_with(lang, cleaned.as_deref().unwrap_or(src))?;
+    let tree = parse_with(lang, cleaned.as_deref().unwrap_or(src), limits)?;
     if lang == LangId::Lua && tree.root_node().has_error() {
+        if limits.is_some_and(Limits::expired) {
+            return None;
+        }
         let luau = sanitize(LangId::Luau, src);
-        if let Some(t) = parse_with(LangId::Luau, luau.as_deref().unwrap_or(src))
-            && !t.root_node().has_error()
-        {
-            return Some((t, luau, LangId::Luau));
+        match parse_with(LangId::Luau, luau.as_deref().unwrap_or(src), limits) {
+            Some(t) if !t.root_node().has_error() => return Some((t, luau, LangId::Luau)),
+            None if limits.is_some_and(Limits::expired) => return None,
+            _ => {}
         }
     }
     Some((tree, cleaned, lang))
@@ -678,13 +739,32 @@ fn parse_best(lang: LangId, src: &[u8]) -> Option<(tree_sitter::Tree, Option<Vec
 /// `src` exactly (Apple SDK macros and Luau attributes are blanked in place,
 /// not removed).
 pub fn parse_tree(lang: LangId, src: &[u8]) -> Option<tree_sitter::Tree> {
-    parse_best(lang, src).map(|(tree, _, _)| tree)
+    parse_tree_bounded(lang, src, None)
+}
+
+/// Like [`parse_tree`], aborting mid-parse when `limits` expires or is cancelled.
+pub fn parse_tree_bounded(
+    lang: LangId,
+    src: &[u8],
+    limits: Option<&Limits>,
+) -> Option<tree_sitter::Tree> {
+    parse_best(lang, src, limits).map(|(tree, _, _)| tree)
 }
 
 /// Parse `src` and extract its outline. Returns `None` if the language has no
 /// grammar or parsing failed.
 pub fn parse_outline(lang: LangId, src: &[u8], lines: &[u32]) -> Option<Outline> {
-    parse_outline_with_tree(lang, src, lines).map(|(o, _)| o)
+    parse_outline_bounded(lang, src, lines, None)
+}
+
+/// Like [`parse_outline`], respecting wall-clock deadline and cancellation.
+pub fn parse_outline_bounded(
+    lang: LangId,
+    src: &[u8],
+    lines: &[u32],
+    limits: Option<&Limits>,
+) -> Option<Outline> {
+    parse_outline_with_tree_bounded(lang, src, lines, limits).map(|(o, _)| o)
 }
 
 /// [`parse_outline`], also handing back the syntax tree it was read from
@@ -695,10 +775,23 @@ pub fn parse_outline_with_tree(
     src: &[u8],
     lines: &[u32],
 ) -> Option<(Outline, Option<tree_sitter::Tree>)> {
+    parse_outline_with_tree_bounded(lang, src, lines, None)
+}
+
+/// Like [`parse_outline_with_tree`], respecting wall-clock deadline and cancellation.
+pub fn parse_outline_with_tree_bounded(
+    lang: LangId,
+    src: &[u8],
+    lines: &[u32],
+    limits: Option<&Limits>,
+) -> Option<(Outline, Option<tree_sitter::Tree>)> {
+    if limits.is_some_and(Limits::expired) {
+        return None;
+    }
     if lang.is_structured_data() {
         return Some((crate::structured::outline(lang, src, lines), None));
     }
-    let (tree, cleaned, lang) = parse_best(lang, src)?;
+    let (tree, cleaned, lang) = parse_best(lang, src, limits)?;
     let orig_src = src;
     let src: &[u8] = cleaned.as_deref().unwrap_or(src);
     let mut ex = Extractor {
@@ -2384,7 +2477,13 @@ impl<'a> Extractor<'a> {
                 _ => None,
             },
             LangId::TypeScript | LangId::Tsx | LangId::JavaScript => match k {
-                "import_statement" | "import_alias" => Some(SpanKind::Import),
+                "import_statement" | "import_alias" | "import_require_clause" => {
+                    Some(SpanKind::Import)
+                }
+                "lexical_declaration" | "variable_declaration" if self.is_js_require_decl(node) => {
+                    Some(SpanKind::Import)
+                }
+                "expression_statement" if self.is_js_require_stmt(node) => Some(SpanKind::Import),
                 "export_statement" if node.child_by_field_name("source").is_some() => {
                     Some(SpanKind::ReExport)
                 }
@@ -2413,6 +2512,91 @@ impl<'a> Extractor<'a> {
                 _ => None,
             },
         }
+    }
+
+    fn is_js_require_decl(&self, node: Node<'_>) -> bool {
+        let mut cursor = node.walk();
+        let mut has_decl = false;
+        for ch in node.named_children(&mut cursor) {
+            if is_comment_kind(ch.kind()) {
+                continue;
+            }
+            if ch.kind() != "variable_declarator" {
+                return false;
+            }
+            let Some(val) = ch.child_by_field_name("value") else {
+                return false;
+            };
+            if !self.is_js_require_expr(val) {
+                return false;
+            }
+            has_decl = true;
+        }
+        has_decl
+    }
+
+    fn is_js_require_stmt(&self, node: Node<'_>) -> bool {
+        let mut cursor = node.walk();
+        let mut expr = None;
+        for ch in node.named_children(&mut cursor) {
+            if is_comment_kind(ch.kind()) {
+                continue;
+            }
+            if expr.is_some() {
+                return false;
+            }
+            expr = Some(ch);
+        }
+        expr.is_some_and(|e| self.is_js_require_call(e))
+    }
+
+    fn is_js_require_call(&self, node: Node<'_>) -> bool {
+        if node.kind() != "call_expression" {
+            return false;
+        }
+        let Some(func) = node.child_by_field_name("function") else {
+            return false;
+        };
+        if func.kind() != "identifier" || self.text(func) != "require" {
+            return false;
+        }
+        let Some(args) = node.child_by_field_name("arguments") else {
+            return false;
+        };
+        let mut cursor = args.walk();
+        args.named_children(&mut cursor)
+            .filter(|c| !is_comment_kind(c.kind()))
+            .count()
+            == 1
+    }
+
+    fn is_js_require_expr(&self, mut node: Node<'_>) -> bool {
+        for _ in 0..8 {
+            match node.kind() {
+                "call_expression" => return self.is_js_require_call(node),
+                "member_expression" => {
+                    let Some(obj) = node.child_by_field_name("object") else {
+                        return false;
+                    };
+                    node = obj;
+                }
+                "as_expression"
+                | "satisfies_expression"
+                | "non_null_expression"
+                | "parenthesized_expression" => {
+                    let mut cursor = node.walk();
+                    let Some(inner) = node
+                        .named_children(&mut cursor)
+                        .find(|c| !is_comment_kind(c.kind()))
+                    else {
+                        return false;
+                    };
+                    node = inner;
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn record_python_elidable_docstring<'t>(
@@ -3204,5 +3388,176 @@ local t = [=[\n@native\n]=]\n\
         let src = b"for i = 1, 3 do\n  if i == 2 then goto continue end\n  ::continue::\nend\nlocal function f() return 1 end\n";
         let tree = parse_tree(LangId::Lua, src).unwrap();
         assert!(!tree.root_node().has_error());
+    }
+
+    #[test]
+    fn bounded_parse_aborts_on_cancel_and_deadline_and_recovers() {
+        use std::time::Duration;
+
+        let src = b"pub fn alpha() -> u32 { 1 }\npub fn beta() -> u32 { 2 }\n";
+        let ls = crate::source::line_starts(src);
+        let cancelled = Limits::unlimited();
+        cancelled.cancel();
+        assert!(parse_tree_bounded(LangId::Rust, src, Some(&cancelled)).is_none());
+        assert_eq!(cancelled.stopped(), Some(crate::walk::Stop::Cancelled));
+        assert!(parse_outline_bounded(LangId::Rust, src, &ls, Some(&cancelled)).is_none());
+
+        let mut big = String::new();
+        for i in 0..15_000 {
+            big.push_str(&format!("pub fn f_{i}(x: u32) -> u32 {{ x + {i} }}\n"));
+        }
+        let big_bytes = big.as_bytes();
+        let big_lines = crate::source::line_starts(big_bytes);
+        let deadline = Limits::new(0, Some(Duration::from_micros(200)));
+        assert!(
+            parse_outline_bounded(LangId::Rust, big_bytes, &big_lines, Some(&deadline)).is_none()
+        );
+        assert_eq!(deadline.stopped(), Some(crate::walk::Stop::Deadline));
+
+        let fresh = Limits::unlimited();
+        let ok = parse_outline_bounded(LangId::Rust, src, &ls, Some(&fresh)).unwrap();
+        assert_eq!(ok.find("alpha").len(), 1);
+        assert_eq!(ok.find("beta").len(), 1);
+        assert_eq!(fresh.stopped(), None);
+
+        let broken = b"fn broken( { let x = 1; }\npub fn still_found() -> u32 { 42 }\n";
+        let broken_lines = crate::source::line_starts(broken);
+        let ok_err = parse_outline_bounded(LangId::Rust, broken, &broken_lines, Some(&fresh))
+            .expect("syntax error should still produce an outline");
+        assert_eq!(ok_err.find("still_found").len(), 1);
+        assert_eq!(fresh.stopped(), None);
+    }
+
+    #[test]
+    fn unterminated_eof_parses_cleanly_with_clamped_bytes() {
+        let assert_tree_clamped = |lang: LangId, src: &[u8]| {
+            let tree = parse_tree(lang, src).expect("tree");
+            assert!(
+                !tree.root_node().has_error(),
+                "{}: unexpected parse error for {:?}: {}",
+                lang.name(),
+                std::str::from_utf8(src),
+                tree.root_node().to_sexp()
+            );
+            let mut cursor = tree.walk();
+            let mut visited = 0usize;
+            loop {
+                let n = cursor.node();
+                visited += 1;
+                assert!(
+                    n.start_byte() <= n.end_byte() && n.end_byte() <= src.len(),
+                    "{}: node {:?} range {}..{} exceeds len {}",
+                    lang.name(),
+                    n.kind(),
+                    n.start_byte(),
+                    n.end_byte(),
+                    src.len()
+                );
+                if cursor.goto_first_child() {
+                    continue;
+                }
+                while !cursor.goto_next_sibling() {
+                    if !cursor.goto_parent() {
+                        assert!(visited > 0);
+                        return;
+                    }
+                }
+            }
+        };
+
+        let cases: &[(LangId, &[u8], &str)] = &[
+            (LangId::Bash, b"deploy() { echo ok; }", "deploy"),
+            (LangId::Python, b"def compute(x): return x + 1", "compute"),
+            (LangId::Python, b"def multi(x):\n    return x + 1", "multi"),
+            (
+                LangId::Lua,
+                b"local function calc(a, b) return a + b end -- eof",
+                "calc",
+            ),
+            (
+                LangId::Cpp,
+                b"int add(int a, int b) { return a + b; } // eof",
+                "add",
+            ),
+            (
+                LangId::Cpp,
+                b"#define MAX_ITEMS(a, b) ((a) > (b) ? (a) : (b))",
+                "MAX_ITEMS",
+            ),
+        ];
+
+        for &(lang, src, sym_name) in cases {
+            assert!(!src.ends_with(b"\n"));
+            assert_tree_clamped(lang, src);
+            let lines = crate::source::line_starts(src);
+            let o = parse_outline(lang, src, &lines).expect("outline");
+            assert!(
+                !o.find(sym_name).is_empty(),
+                "{}: missing symbol {sym_name:?} in {:?}",
+                lang.name(),
+                o.symbols.iter().map(|s| &s.name).collect::<Vec<_>>()
+            );
+            for sp in &o.spans {
+                assert!(
+                    sp.start <= sp.end && (sp.end as usize) <= src.len(),
+                    "{}: span {:?} out of bounds for len {}",
+                    lang.name(),
+                    sp,
+                    src.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn js_ts_require_and_import_require_clause_are_import_spans() {
+        let ts = "\
+import fs = require(\"fs\");
+const express = require(\"express\");
+const { join, resolve } = require(\"path\");
+let fsp = require(\"fs\").promises;
+var util = require(\"util\");
+require(\"dotenv/config\");
+const notImport = obj.require(\"nope\");
+const assertLike = require(ok, \"msg\");
+const wrapped = init(require(\"inner\"));
+";
+        let ls = crate::source::line_starts(ts.as_bytes());
+        let o = parse_outline(LangId::TypeScript, ts.as_bytes(), &ls).unwrap();
+        let at = |needle: &str| ts.find(needle).unwrap() as u32;
+
+        assert_eq!(o.span_kind_at(at("\"fs\"")), Some(SpanKind::Import));
+        assert_eq!(o.span_kind_at(at("import fs")), Some(SpanKind::Import));
+        assert_eq!(o.span_kind_at(at("express")), Some(SpanKind::Import));
+        assert_eq!(o.span_kind_at(at("\"express\"")), Some(SpanKind::Import));
+        assert_eq!(o.span_kind_at(at("join")), Some(SpanKind::Import));
+        assert_eq!(o.span_kind_at(at("promises")), Some(SpanKind::Import));
+        assert_eq!(o.span_kind_at(at("\"util\"")), Some(SpanKind::Import));
+        assert_eq!(
+            o.span_kind_at(at("\"dotenv/config\"")),
+            Some(SpanKind::Import)
+        );
+        assert_eq!(o.span_kind_at(at("notImport")), None);
+        assert_eq!(o.span_kind_at(at("\"nope\"")), Some(SpanKind::String));
+        assert_eq!(o.span_kind_at(at("assertLike")), None);
+        assert_eq!(o.span_kind_at(at("\"msg\"")), Some(SpanKind::String));
+        assert_eq!(o.span_kind_at(at("wrapped")), None);
+        assert_eq!(o.span_kind_at(at("\"inner\"")), Some(SpanKind::String));
+
+        let js = "const a = require(\"a\"), b = require(\"b\");\nrequire(\"./init\");\n";
+        let jls = crate::source::line_starts(js.as_bytes());
+        let jo = parse_outline(LangId::JavaScript, js.as_bytes(), &jls).unwrap();
+        assert_eq!(
+            jo.span_kind_at(js.find("\"a\"").unwrap() as u32),
+            Some(SpanKind::Import)
+        );
+        assert_eq!(
+            jo.span_kind_at(js.find("\"b\"").unwrap() as u32),
+            Some(SpanKind::Import)
+        );
+        assert_eq!(
+            jo.span_kind_at(js.find("\"./init\"").unwrap() as u32),
+            Some(SpanKind::Import)
+        );
     }
 }

@@ -405,13 +405,20 @@ impl Engine {
         }
         let key = (src.hash, lang);
         if let Some(o) = self.shared.outlines.lock().get(&key) {
-            let tree = std::panic::catch_unwind(|| outline::parse_tree(lang, &src.data))
-                .ok()
-                .flatten();
+            let tree = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                outline::parse_tree_bounded(lang, &src.data, Some(&self.limits))
+            }))
+            .ok()
+            .flatten();
             return Some((o, tree));
         }
         let (parsed, tree) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            outline::parse_outline_with_tree(lang, &src.data, &src.lines)
+            outline::parse_outline_with_tree_bounded(
+                lang,
+                &src.data,
+                &src.lines,
+                Some(&self.limits),
+            )
         }))
         .ok()
         .flatten()?;
@@ -433,7 +440,7 @@ impl Engine {
         }
         // A parser bug on one odd file must not fail a whole batch.
         let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            outline::parse_outline(lang, &src.data, &src.lines)
+            outline::parse_outline_bounded(lang, &src.data, &src.lines, Some(&self.limits))
         }))
         .ok()
         .flatten()?;

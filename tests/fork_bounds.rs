@@ -269,25 +269,85 @@ fn the_definition_candidate_cap_is_no_longer_silent() {
 
 #[test]
 fn a_trace_that_ran_out_of_time_does_not_claim_there_are_no_callers() {
+    use speedread::engine::{Config, Engine};
+    use speedread::trace::{Direction, TraceRequest, trace};
+    use speedread::workspace::Workspace;
+    use std::time::Duration;
+
     let fx = Fx::new("trace-deadline", 0);
-    // Large enough that parsing it alone outlasts a 1 ms deadline.
+    let target_path = fx.dir.join("repo/src/target.rs");
+    std::fs::write(&target_path, "pub fn big_target() -> u32 {\n    7\n}\n").unwrap();
+    std::fs::write(
+        fx.dir.join("repo/src/user.rs"),
+        "pub fn user() -> u32 {\n    crate::target::big_target()\n}\n",
+    )
+    .unwrap();
+
+    let ws = Workspace::new(vec![fx.dir.join("repo")], false, false).unwrap();
+    let mut engine = Engine::new(ws, Config::default());
+    let target_src = engine.load_text(&target_path).unwrap();
+    assert!(engine.outline(&target_src).is_some());
+
+    let req = TraceRequest {
+        target: "src/target.rs#big_target".into(),
+        direction: Direction::Callers,
+        depth: 1,
+        budget: None,
+    };
+    engine.cfg.deadline = Some(Duration::from_millis(1));
+    let expired = engine.scoped(None).unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+    let out = trace(&expired, &req);
+    assert!(out.contains("incomplete: stopped after 1 ms"), "{out}");
+    assert!(!out.contains("it may be unused"), "{out}");
+    assert!(out.contains("before the trace stopped"), "{out}");
+
+    engine.cfg.deadline = None;
+    let complete = engine.scoped(None).unwrap();
+    let out = trace(&complete, &req);
+    assert!(out.contains("user") && !out.contains("incomplete"), "{out}");
+}
+
+#[test]
+fn in_parse_deadline_and_cancellation_abort_cleanly() {
+    use speedread::engine::{Config, Engine};
+    use speedread::source::Source;
+    use speedread::walk::Stop;
+    use speedread::workspace::Workspace;
+    use std::time::Duration;
+
+    let fx = Fx::new("parse-deadline", 0);
     let mut big = String::from("pub fn big_target() -> u32 {\n    7\n}\n");
     for i in 0..20_000 {
         big.push_str(&format!("pub fn filler_{i}() -> u32 {{\n    {i}\n}}\n"));
     }
-    std::fs::write(fx.dir.join("repo/src/big.rs"), big).unwrap();
-    std::fs::write(
-        fx.dir.join("repo/src/user.rs"),
-        "pub fn user() -> u32 {\n    crate::big::big_target()\n}\n",
-    )
-    .unwrap();
-    let (out, _) = fx.run(&["--deadline-ms", "1", "trace", "src/big.rs#big_target"]);
+    let big_path = fx.dir.join("repo/src/big.rs");
+    std::fs::write(&big_path, &big).unwrap();
+
+    let (out, _) = fx.run(&["--deadline-ms", "1", "read", "src/big.rs#big_target"]);
     assert!(out.contains("incomplete: stopped after 1 ms"), "{out}");
-    assert!(!out.contains("it may be unused"), "{out}");
-    assert!(out.contains("before the trace stopped"), "{out}");
-    // With time to finish, the caller is there.
-    let (out, _) = fx.run(&["trace", "src/big.rs#big_target"]);
-    assert!(out.contains("user") && !out.contains("incomplete"), "{out}");
+
+    let ws = Workspace::new(vec![fx.dir.join("repo")], false, false).unwrap();
+    let src = Source::load(&big_path).unwrap();
+
+    let cfg = Config {
+        deadline: Some(Duration::from_micros(200)),
+        ..Config::default()
+    };
+    let e_deadline = Engine::new(ws.clone(), cfg);
+    assert!(e_deadline.outline(&src).is_none());
+    assert_eq!(e_deadline.limits.stopped(), Some(Stop::Deadline));
+    let mut note = String::new();
+    e_deadline.note_incomplete(&mut note);
+    assert!(note.contains("incomplete:"), "{note}");
+
+    let e_cancel = Engine::new(ws, Config::default());
+    e_cancel.limits.cancel();
+    assert!(e_cancel.outline(&src).is_none());
+    assert_eq!(e_cancel.limits.stopped(), Some(Stop::Cancelled));
+    let mut note = String::new();
+    e_cancel.note_incomplete(&mut note);
+    assert!(note.contains("incomplete:"), "{note}");
 }
 
 #[test]

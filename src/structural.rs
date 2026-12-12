@@ -8,7 +8,7 @@
 //! See `docs/specs/04-structural-search.md`.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -24,7 +24,7 @@ use crate::engine::Engine;
 use crate::lang::LangId;
 use crate::search::{FileHits, Hit, MAX_GROUP_BYTES, MAX_HITS_PER_FILE, Scan, SearchRequest};
 use crate::source::Source;
-use crate::walk::{self, WalkOpts};
+use crate::walk::{self, Limits, WalkOpts};
 
 /// Longest capture value shown after a hit.
 const MAX_CAPTURE: usize = 60;
@@ -547,16 +547,14 @@ fn trailing(pattern: &str, lit: &str) -> bool {
     }
 }
 
-/// Rust macro arguments are token trees, so `assert!(x.unwrap())` has no call
-/// node to match. Arguments that read as code are parsed on their own and
-/// matched; `found` gets `(file offset, captures)`, `opaque` the file offsets
-/// of mentions in bodies that do not parse (and in `macro_rules!` rules).
+/// Parses Rust macro token trees as code and records matches or `opaque` mentions.
 struct Macros<'a> {
     pat: &'a [Pattern],
     names: &'a [(String, bool)],
     word: &'a str,
     trailing: bool,
-    found: Vec<(usize, String)>,
+    limits: &'a Limits,
+    found: Vec<MacroMatch>,
     opaque: Vec<usize>,
 }
 
@@ -572,6 +570,9 @@ impl Macros<'_> {
         let lit = self.word.as_bytes();
         let mut done = 0usize;
         for off in memchr::memmem::find_iter(text.as_bytes(), lit) {
+            if self.limits.expired() {
+                return;
+            }
             if off < done {
                 continue;
             }
@@ -608,7 +609,6 @@ impl Macros<'_> {
                 None => mac.start_byte()..mac.end_byte(),
             };
             if off < inner.start {
-                // The macro's own name.
                 continue;
             }
             done = inner.end;
@@ -616,17 +616,13 @@ impl Macros<'_> {
                 continue;
             };
             let parsed = if call && depth < 4 {
-                // As call arguments, as statements, then as items.
-                [("fn __m(){__m(", ");}"), ("fn __m(){", "}"), ("", "")]
-                    .iter()
-                    .find_map(|(pre, post)| {
-                        let frag = format!("{pre}{code}{post}");
-                        let t = crate::outline::parse_tree(LangId::Rust, frag.as_bytes())?;
-                        (!t.root_node().has_error()).then_some((frag, t, pre.len()))
-                    })
+                parse_macro_code(code, self.limits)
             } else {
                 None
             };
+            if self.limits.expired() {
+                return;
+            }
             let Some((frag, t, pre)) = parsed else {
                 for i in memchr::memmem::find_iter(code.as_bytes(), lit) {
                     self.opaque.push(origin(inner.start + i));
@@ -646,7 +642,11 @@ impl Macros<'_> {
                 let r = m.range();
                 if r.start >= within.start && r.end <= within.end {
                     let (at, caps) = shown(&frag, &m, self.names, Some((self.word, self.trailing)));
-                    self.found.push((here(at), caps));
+                    self.found.push(MacroMatch {
+                        span: (here(r.start), here(r.end)),
+                        at: here(at),
+                        caps,
+                    });
                 }
             }
             self.visit(&frag, &t, &here, depth + 1);
@@ -758,9 +758,11 @@ pub(crate) fn scan(
             return None;
         }
         // The tree only: outlines are made for the files that are shown.
-        let tree = std::panic::catch_unwind(|| crate::outline::parse_tree(lang, &src.data))
-            .ok()
-            .flatten()?;
+        let tree = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::outline::parse_tree_bounded(lang, &src.data, Some(&e.limits))
+        }))
+        .ok()
+        .flatten()?;
         // A `.lua` file may have been parsed as Luau.
         let lang = if lang == LangId::Lua
             && LangId::Luau
@@ -781,24 +783,36 @@ pub(crate) fn scan(
             lang: Sg(lang),
             tree,
         });
-        // (file offset shown, captures) per match.
         let top = root.root();
-        let mut found: Vec<(usize, String)> = pat
-            .iter()
-            .flat_map(|p| top.find_all(p))
-            .map(|m| shown(text, &m, &names, word.map(|w| (w, tail))))
-            .collect();
+        let mut seen: HashSet<(usize, usize)> = HashSet::new();
+        let mut found = collect_matches(
+            text,
+            top,
+            &pat,
+            &names,
+            word.map(|w| (w, tail)),
+            &e.limits,
+            &mut seen,
+        )?;
         if let (Some(tree), Some(w)) = (macros, word) {
             let mut inside = Macros {
                 pat: &pat,
                 names: &names,
                 word: w,
                 trailing: tail,
+                limits: &e.limits,
                 found: Vec::new(),
                 opaque: Vec::new(),
             };
             inside.visit(text, &tree, &|o| o, 0);
-            found.append(&mut inside.found);
+            if e.limits.expired() {
+                return None;
+            }
+            for m in inside.found {
+                if seen.insert(m.span) {
+                    found.push((m.at, m.caps));
+                }
+            }
             let row = |o: &usize| src.lines.partition_point(|&s| s as usize <= *o);
             let mut lines: Vec<usize> = inside.opaque.iter().map(row).collect();
             lines.sort_unstable();
@@ -918,6 +932,47 @@ pub(crate) fn scan(
         literal: lit.map(str::to_string),
         wanted: want,
     })
+}
+
+struct MacroMatch {
+    span: (usize, usize),
+    at: usize,
+    caps: String,
+}
+
+fn collect_matches(
+    text: &str,
+    top: ast_grep_core::Node<'_, Doc>,
+    pat: &[Pattern],
+    names: &[(String, bool)],
+    word: Option<(&str, bool)>,
+    limits: &Limits,
+    seen: &mut HashSet<(usize, usize)>,
+) -> Option<Vec<(usize, String)>> {
+    let mut found = Vec::new();
+    for p in pat {
+        if limits.expired() {
+            return None;
+        }
+        for m in top.find_all(p) {
+            let r = m.range();
+            if seen.insert((r.start, r.end)) {
+                found.push(shown(text, &m, names, word));
+            }
+        }
+    }
+    Some(found)
+}
+
+fn parse_macro_code(code: &str, limits: &Limits) -> Option<(String, tree_sitter::Tree, usize)> {
+    [("fn __m(){__m(", ");}"), ("fn __m(){", "}"), ("", "")]
+        .iter()
+        .find_map(|(pre, post)| {
+            let frag = format!("{pre}{code}{post}");
+            let t =
+                crate::outline::parse_tree_bounded(LangId::Rust, frag.as_bytes(), Some(limits))?;
+            (!t.root_node().has_error()).then_some((frag, t, pre.len()))
+        })
 }
 
 #[cfg(test)]
@@ -1089,5 +1144,50 @@ mod tests {
         assert_eq!(lang_named("c++"), Some(LangId::Cpp));
         assert_eq!(lang_named("json"), None);
         assert_eq!(lang_named("klingon"), None);
+    }
+
+    #[test]
+    fn overlapping_alternatives_deduplicate_exact_byte_spans() {
+        let src = "foo(bar)\nfoo(baz)\n";
+        let sg = Sg(LangId::Python);
+        let p_stmt = Pattern::contextual("foo($A)", "expression_statement", sg).unwrap();
+        let p_call = Pattern::contextual("foo($B)", "call", sg).unwrap();
+        let root = AstGrep::new(src, sg);
+        let top = root.root();
+        let names = vec![("A".to_string(), false), ("B".to_string(), false)];
+        let limits = Limits::unlimited();
+        let mut seen = HashSet::new();
+        let found = collect_matches(
+            src,
+            top,
+            &[p_stmt, p_call],
+            &names,
+            Some(("foo", false)),
+            &limits,
+            &mut seen,
+        )
+        .unwrap();
+        assert_eq!(
+            found,
+            vec![(0, "\t$A=bar".to_string()), (9, "\t$A=baz".to_string())]
+        );
+
+        let nested = "fn f(a: Option<u32>) { a.unwrap().checked_add(1).unwrap(); }\n";
+        let rust_sg = Sg(LangId::Rust);
+        let pats = compile("$X.unwrap()", LangId::Rust).unwrap();
+        let nested_root = AstGrep::new(nested, rust_sg);
+        let nested_names = metavars("$X.unwrap()");
+        let mut nested_seen = HashSet::new();
+        let nested_found = collect_matches(
+            nested,
+            nested_root.root(),
+            &pats,
+            &nested_names,
+            Some(("unwrap", true)),
+            &limits,
+            &mut nested_seen,
+        )
+        .unwrap();
+        assert_eq!(nested_found.len(), 2);
     }
 }
