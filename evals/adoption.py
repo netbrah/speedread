@@ -11,21 +11,21 @@ Three runners feed this module:
     inside a ``use_tool`` call whose ``tool_name`` is that catalog key.
   - Antigravity CLI names MCP tools ``mcp_<plugin>_speedread_<leaf>`` (or
     inside ``call_mcp_tool`` with ``ServerName`` and ``ToolName``).
-  - Only ``read``, ``search``, and ``map`` count toward adoption. Other
-    speedread leaves (such as ``trace`` or ``context``) are classified as
-    ``other`` and recorded separately in ``other_speedread_calls`` and
+  - Only ``read``, ``search``, ``map``, and ``trace`` count toward adoption.
+    Other speedread leaves (such as ``context``) are classified as ``other``
+    and recorded separately in ``other_speedread_calls`` and
     ``other_speedread_tools``.
 
 A trial **used speedread** when any step's effective tool is a counted
-speedread tool (``read``, ``search``, or ``map``). ``search_tool``
+speedread tool (``read``, ``search``, ``map``, or ``trace``). ``search_tool``
 (discovering the catalog) does not count. A failed or denied call still
 counts: the model asked for the tool.
 
 Step-level shares are over **code-reading steps** only. One tool call is one
 step. Classes:
 
-  speedread   a counted speedread tool (``read`` / ``search`` / ``map``,
-              including via ``use_tool`` or ``call_mcp_tool``)
+  speedread   a counted speedread tool (``read`` / ``search`` / ``map`` /
+              ``trace``, including via ``use_tool`` or ``call_mcp_tool``)
   native      built-in file readers: Copilot ``view`` / ``grep`` / ``glob`` /
               ``rg``, Grok ``read_file`` / ``grep`` / ``list_dir`` / ``glob``,
               Antigravity ``read_file``
@@ -101,7 +101,7 @@ def effective_name(tool, args=None):
     return name
 
 
-_COUNTED_LEAVES = {"read", "search", "map"}
+_COUNTED_LEAVES = {"read", "search", "map", "trace"}
 _MCP_PLUGIN_SPEEDREAD_RE = re.compile(r"^mcp_.+_speedread_(.+)$")
 _MCP_SPEEDREAD_VARIANT_RE = re.compile(r"^mcp_speedread(?:-[^_]+)?_(.+)$")
 

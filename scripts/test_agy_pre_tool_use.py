@@ -84,6 +84,8 @@ class TestAntigravityConfigFiles(unittest.TestCase):
         self.assertIn('output="symbols"', body)
         self.assertIn("code_only=true", body)
         self.assertIn("inline (`→`)", body)
+        self.assertIn("(`⋯ ->`)", body)
+        self.assertIn("`flow:`", body)
         self.assertNotIn("`links:` trailer", body)
         self.assertIn("base_dir", body)
         self.assertNotIn("call_mcp_tool", body)
