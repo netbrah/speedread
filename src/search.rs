@@ -394,6 +394,31 @@ fn skip_ext(path: &Path) -> bool {
             | "bin"
             | "psd"
             | "sketch"
+            | "swiftmodule"
+            | "swiftdoc"
+            | "swiftsourceinfo"
+            | "storyboardc"
+            | "profdata"
+            | "ipa"
+            | "apk"
+            | "aar"
+            | "avif"
+            | "tif"
+            | "eot"
+            | "avi"
+            | "webm"
+            | "ogg"
+            | "flac"
+            | "m4a"
+            | "m4v"
+            | "mkv"
+            | "tar"
+            | "lib"
+            | "obj"
+            | "pyo"
+            | "pdb"
+            | "sqlite3"
+            | "realm"
     )
 }
 
@@ -2245,13 +2270,84 @@ fn owner(o: &Outline, line0: u32) -> Option<usize> {
     o.innermost_at(line0)
 }
 
-fn render_file(
+fn elided_symbol_targets(
+    ranked: &[RankedHit],
+    o: Option<&Outline>,
+    shown_syms: &[usize],
+    output: Output,
+) -> Vec<(String, u32)> {
+    let Some(o) = o else {
+        return Vec::new();
+    };
+    let mut seen: Vec<usize> = Vec::new();
+    let mut targets: Vec<(String, u32)> = Vec::new();
+    for (h, meta) in ranked {
+        if !h.is_match {
+            continue;
+        }
+        let Some(i) = meta.sym else {
+            continue;
+        };
+        if (output == Output::Symbols && shown_syms.contains(&i))
+            || seen.contains(&i)
+            || o.symbols[i].kind == Kind::Heading
+        {
+            continue;
+        }
+        let qname = o.qualified_name(i);
+        let name = if !qname.contains(char::is_whitespace) {
+            qname
+        } else if !o.symbols[i].name.contains(char::is_whitespace) {
+            o.symbols[i].name.clone()
+        } else {
+            continue;
+        };
+        seen.push(i);
+        targets.push((name, h.line));
+        if targets.len() >= 5 {
+            break;
+        }
+    }
+    targets
+}
+
+fn push_file_elision_marker(
+    out: &mut String,
+    disp: &str,
+    rest: usize,
+    tail: &[RankedHit],
+    o: Option<&Outline>,
+    shown_syms: &[usize],
+    output: Output,
+) {
+    let targets = elided_symbol_targets(tail, o, shown_syms, output);
+    if !targets.is_empty() {
+        let list = targets
+            .iter()
+            .map(|(n, line)| format!("{n}:{line}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let first = &targets[0].0;
+        out.push_str(&format!(
+            "⋯ {} more in this file (in {list}; read {disp}#{first})\n",
+            plural(rest, "match"),
+        ));
+    } else {
+        out.push_str(&format!(
+            "⋯ {} more in this file (search with path={disp})\n",
+            plural(rest, "match"),
+        ));
+    }
+}
+
+fn render_file_checked(
     e: &Engine,
     v: &FileView<'_>,
     output: Output,
     matcher: &RegexMatcher,
     numbers_budget: usize,
-) -> String {
+    tokens_budget: usize,
+) -> (String, bool) {
     let f = v.file;
     let src = v.src;
     let o = v.outline;
@@ -2260,24 +2356,20 @@ fn render_file(
     let mut out = String::new();
     push_file_header(&mut out, e, f, src, o, output == Output::Files);
     if output == Output::Files {
-        return out;
+        return (out, false);
+    }
+    let mut tok_counter = crate::tokens::Counter::default();
+    let track_tokens = tokens_budget < usize::MAX;
+    if track_tokens {
+        tok_counter.feed(out.as_bytes());
     }
     let mut shown_syms: Vec<usize> = Vec::new();
     let mut cur: Option<Option<usize>> = None;
     let mut shown_matches = 0usize;
+    let mut hit_budget = false;
     let mut printed: std::collections::HashSet<u32> = ranked.iter().map(|(h, _)| h.line).collect();
-    for (h, meta) in ranked {
-        if out.len() > numbers_budget {
-            let rest = f.matches.saturating_sub(shown_matches);
-            if rest > 0 {
-                out.push_str(&format!(
-                    "⋯ {} more in this file (search with path={})\n",
-                    plural(rest, "match"),
-                    e.ws.display(&f.path)
-                ));
-            }
-            break;
-        }
+    for (idx, (h, meta)) in ranked.iter().enumerate() {
+        let before_hit = out.len();
         let sym = meta.sym;
         if output == Output::Symbols
             && let (Some(i), Some(o), Some(src)) = (sym, o, src)
@@ -2287,6 +2379,22 @@ fn render_file(
                 continue;
             }
             if s.end.saturating_sub(s.start) <= SYMBOL_INLINE_MAX_SPAN {
+                if shown_matches > 0 && out.len() > numbers_budget {
+                    let rest = f.matches.saturating_sub(shown_matches);
+                    if rest > 0 {
+                        hit_budget = true;
+                        push_file_elision_marker(
+                            &mut out,
+                            &e.ws.display(&f.path),
+                            rest,
+                            &ranked[idx..],
+                            Some(o.as_ref()),
+                            &shown_syms,
+                            output,
+                        );
+                    }
+                    break;
+                }
                 shown_syms.push(i);
                 let has_def = ranked.iter().any(|(_, m)| m.sym == Some(i) && m.is_def);
                 symbol_header(&mut out, o, i, has_def);
@@ -2299,6 +2407,9 @@ fn render_file(
                     render::MAX_LINE,
                     usize::MAX,
                 );
+                if track_tokens {
+                    tok_counter.feed(&out.as_bytes()[before_hit..]);
+                }
                 shown_matches += ranked
                     .iter()
                     .filter(|(x, m)| x.is_match && m.sym == Some(i))
@@ -2338,6 +2449,28 @@ fn render_file(
             }
         }
         push_hit_line(&mut out, h, meta.span, matcher);
+        if track_tokens {
+            tok_counter.feed(&out.as_bytes()[before_hit..]);
+        }
+        let over_tokens = track_tokens
+            && (tok_counter.tokens() * e.token_scale()).ceil() as usize > tokens_budget;
+        if shown_matches > 0 && (out.len() > numbers_budget || over_tokens) {
+            out.truncate(before_hit);
+            let rest = f.matches.saturating_sub(shown_matches);
+            if rest > 0 {
+                hit_budget = true;
+                push_file_elision_marker(
+                    &mut out,
+                    &e.ws.display(&f.path),
+                    rest,
+                    &ranked[idx..],
+                    o.map(|x| x.as_ref()),
+                    &shown_syms,
+                    output,
+                );
+            }
+            break;
+        }
         if h.is_match {
             shown_matches += 1;
         }
@@ -2350,6 +2483,182 @@ fn render_file(
             "⋯ {} more matches in this file\n",
             f.matches - shown_matches
         ));
+    }
+    (out, hit_budget)
+}
+
+fn line_slice_fits(
+    e: &Engine,
+    src: &Source,
+    a: usize,
+    b: usize,
+    max_bytes: usize,
+    max_tokens: usize,
+) -> bool {
+    let mut tmp = String::new();
+    render::push_lines(&mut tmp, src, a, b, true, render::MAX_LINE, usize::MAX);
+    tmp.len() <= max_bytes && e.estimate(tmp.as_bytes()) <= max_tokens
+}
+
+fn render_symbols_windowed(
+    e: &Engine,
+    v: &FileView<'_>,
+    matcher: &RegexMatcher,
+    max_bytes: usize,
+    max_tokens: usize,
+) -> String {
+    let f = v.file;
+    let src = v.src;
+    let o = v.outline;
+    let ranked = v.ranked;
+    let disp = e.ws.display(&f.path);
+    let mut out = String::new();
+    push_file_header(&mut out, e, f, src, o, false);
+    let mut shown_syms: Vec<usize> = Vec::new();
+    let mut shown_lines: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut shown_matches = 0usize;
+    let mut emitted_elision = false;
+    let multi_match = f.matches > 1;
+    let (elision_byte_pad, elision_tok_pad) = if multi_match { (72, 40) } else { (12, 8) };
+    for (idx, (h, meta)) in ranked.iter().enumerate() {
+        if !h.is_match {
+            continue;
+        }
+        if shown_matches > 0
+            && (out.len() + 64 >= max_bytes || e.estimate(out.as_bytes()) + 24 >= max_tokens)
+        {
+            let rest = f.matches.saturating_sub(shown_matches);
+            if rest > 0 {
+                push_file_elision_marker(
+                    &mut out,
+                    &disp,
+                    rest,
+                    &ranked[idx..],
+                    o.map(|x| x.as_ref()),
+                    &shown_syms,
+                    Output::Symbols,
+                );
+                emitted_elision = true;
+            }
+            break;
+        }
+        if let (Some(i), Some(o), Some(src)) = (meta.sym, o, src) {
+            if shown_syms.contains(&i) || src.line_count() == 0 {
+                continue;
+            }
+            let before_sym = out.len();
+            let s = &o.symbols[i];
+            let has_def = ranked.iter().any(|(_, m)| m.sym == Some(i) && m.is_def);
+            symbol_header(&mut out, o, i, has_def);
+            let max_ln = src.line_count().saturating_sub(1);
+            let start_line = (s.start as usize).min(max_ln);
+            let end_line = (s.end as usize).min(max_ln).max(start_line);
+            let match_line0 = (h.line.saturating_sub(1) as usize).clamp(start_line, end_line);
+            let mut win_start = match_line0.saturating_sub(5).max(start_line);
+            let avail_bytes = max_bytes
+                .saturating_sub(out.len())
+                .saturating_sub(elision_byte_pad);
+            let avail_tokens = max_tokens
+                .saturating_sub(e.estimate(out.as_bytes()))
+                .saturating_sub(elision_tok_pad);
+            while win_start < match_line0
+                && !line_slice_fits(e, src, win_start, match_line0, avail_bytes, avail_tokens)
+            {
+                win_start += 1;
+            }
+            if win_start > start_line {
+                out.push_str("⋯\n");
+            }
+            let start_len = out.len();
+            let mut last_line = win_start;
+            let mut line_counter = crate::tokens::Counter::default();
+            for ln in win_start..=end_line {
+                let before = out.len();
+                render::push_lines(&mut out, src, ln, ln, true, render::MAX_LINE, usize::MAX);
+                let mut probe = line_counter.clone();
+                probe.feed(&out.as_bytes()[before..]);
+                let est = (probe.tokens() * e.token_scale()).ceil() as usize;
+                if ln > match_line0 && (out.len() - start_len > avail_bytes || est > avail_tokens) {
+                    out.truncate(before);
+                    break;
+                }
+                line_counter = probe;
+                last_line = ln;
+            }
+            if last_line < end_line {
+                out.push_str("⋯\n");
+            }
+            if shown_matches > 0
+                && (out.len() > max_bytes || e.estimate(out.as_bytes()) > max_tokens)
+            {
+                out.truncate(before_sym);
+                let rest = f.matches.saturating_sub(shown_matches);
+                if rest > 0 {
+                    push_file_elision_marker(
+                        &mut out,
+                        &disp,
+                        rest,
+                        &ranked[idx..],
+                        Some(o.as_ref()),
+                        &shown_syms,
+                        Output::Symbols,
+                    );
+                    emitted_elision = true;
+                }
+                break;
+            }
+            shown_syms.push(i);
+            let mut covered = 0usize;
+            for (x, m) in ranked {
+                if x.is_match
+                    && m.sym == Some(i)
+                    && (win_start..=last_line).contains(&(x.line.saturating_sub(1) as usize))
+                {
+                    shown_lines.insert(x.line);
+                    covered += 1;
+                }
+            }
+            shown_matches += covered.max(1);
+            continue;
+        }
+        let before_hit = out.len();
+        push_hit_line(&mut out, h, meta.span, matcher);
+        if shown_matches > 0 && (out.len() > max_bytes || e.estimate(out.as_bytes()) > max_tokens) {
+            out.truncate(before_hit);
+            let rest = f.matches.saturating_sub(shown_matches);
+            if rest > 0 {
+                push_file_elision_marker(
+                    &mut out,
+                    &disp,
+                    rest,
+                    &ranked[idx..],
+                    o.map(|x| x.as_ref()),
+                    &shown_syms,
+                    Output::Symbols,
+                );
+                emitted_elision = true;
+            }
+            break;
+        }
+        shown_lines.insert(h.line);
+        shown_matches += 1;
+    }
+    if !emitted_elision && f.matches > shown_matches {
+        let rest = f.matches.saturating_sub(shown_matches);
+        let omitted: Vec<RankedHit> = ranked
+            .iter()
+            .filter(|(x, _)| x.is_match && !shown_lines.contains(&x.line))
+            .cloned()
+            .collect();
+        push_file_elision_marker(
+            &mut out,
+            &disp,
+            rest,
+            &omitted,
+            o.map(|x| x.as_ref()),
+            &[],
+            Output::Matches,
+        );
     }
     out
 }
@@ -2434,8 +2743,8 @@ fn price_symbols_file(
             }
         }
     }
-    let block = render_file(e, v, Output::Symbols, matcher, per_file_cap);
-    let overflow = block.contains("more in this file (search with path=");
+    let (block, overflow) =
+        render_file_checked(e, v, Output::Symbols, matcher, per_file_cap, usize::MAX);
     quote.response.push_str(&block);
     overflow
 }
@@ -2845,6 +3154,216 @@ fn append_footer_within_budget(
     }
 }
 
+fn tier_weight(tier: HitTier) -> usize {
+    match tier {
+        HitTier::ProdExactDef => 12,
+        HitTier::ProdDef => 10,
+        HitTier::ProdUsage | HitTier::ProdReExport => 7,
+        HitTier::ProdImport | HitTier::Plain => 5,
+        HitTier::NonProdDef
+        | HitTier::NonProdUsage
+        | HitTier::TestDef
+        | HitTier::TestUsage
+        | HitTier::TestImport => 3,
+        HitTier::ProdString
+        | HitTier::ProdComment
+        | HitTier::Doc
+        | HitTier::NonProdLiteral
+        | HitTier::TestLiteral
+        | HitTier::VendorDef
+        | HitTier::Vendor
+        | HitTier::VendorLiteral
+        | HitTier::Context => 1,
+    }
+}
+
+fn is_strong_prod(tier: HitTier) -> bool {
+    matches!(
+        tier,
+        HitTier::ProdExactDef
+            | HitTier::ProdDef
+            | HitTier::ProdUsage
+            | HitTier::ProdReExport
+            | HitTier::ProdImport
+            | HitTier::Plain
+    )
+}
+
+fn is_weak_tail(tier: HitTier) -> bool {
+    matches!(
+        tier,
+        HitTier::ProdString
+            | HitTier::ProdComment
+            | HitTier::Doc
+            | HitTier::NonProdLiteral
+            | HitTier::TestLiteral
+            | HitTier::VendorDef
+            | HitTier::Vendor
+            | HitTier::VendorLiteral
+    )
+}
+
+fn file_slot_weight(tier: HitTier, matches: usize) -> usize {
+    let demand = 1 + (matches.max(1).ilog2() as usize).min(3);
+    tier_weight(tier) * demand
+}
+
+#[derive(Clone, Copy)]
+struct PackingBudget {
+    remaining_bytes: usize,
+    remaining_tokens: usize,
+    max_bytes: usize,
+    budget_tokens: usize,
+    has_strong_prod: bool,
+}
+
+fn per_file_budget(
+    slot: &EntrySlot,
+    rest: &[EntrySlot],
+    pb: PackingBudget,
+    output: Output,
+) -> (usize, usize) {
+    if output == Output::Symbols {
+        if rest.is_empty() {
+            return (pb.remaining_bytes.max(2000), usize::MAX);
+        }
+        return (
+            pb.remaining_bytes
+                .min((pb.max_bytes / 2).max(2000))
+                .max(600),
+            usize::MAX,
+        );
+    }
+    if rest.is_empty() {
+        return (
+            pb.remaining_bytes.saturating_sub(96).max(240),
+            pb.remaining_tokens.saturating_sub(64).max(60),
+        );
+    }
+    if pb.has_strong_prod && !is_strong_prod(slot.tier) {
+        let footer_tok_reserve = (pb.budget_tokens / 4).min(115);
+        let rem_b = pb.remaining_bytes.saturating_sub(96);
+        let rem_t = pb
+            .remaining_tokens
+            .saturating_sub(footer_tok_reserve.saturating_add(56));
+        if is_weak_tail(slot.tier) {
+            let used_b = pb.max_bytes.saturating_sub(pb.remaining_bytes);
+            let used_t = pb.budget_tokens.saturating_sub(pb.remaining_tokens);
+            let cliff_b = (pb.max_bytes.saturating_mul(85) / 100)
+                .saturating_sub(used_b)
+                .saturating_sub(96);
+            let cliff_t = (pb.budget_tokens.saturating_mul(85) / 100)
+                .saturating_sub(used_t)
+                .saturating_sub(56);
+            return (
+                (pb.max_bytes / 4).max(600).min(rem_b).min(cliff_b),
+                (pb.budget_tokens / 4).max(200).min(rem_t).min(cliff_t),
+            );
+        }
+        return (
+            (pb.max_bytes / 3).max(800).min(rem_b),
+            (pb.budget_tokens / 3).max(260).min(rem_t),
+        );
+    }
+    let peers = &rest[..rest.len().min(7)];
+    let slot_is_strong = is_strong_prod(slot.tier);
+    let my_w = file_slot_weight(slot.tier, slot.file().matches);
+    let mut total_w = my_w;
+    let mut reserved_bytes = 0usize;
+    let mut reserved_tokens = 0usize;
+    let mut active_peers = 0usize;
+    let mut has_tail_files = rest.len() > peers.len();
+    for p in peers {
+        let same_class = if slot_is_strong {
+            is_strong_prod(p.tier)
+        } else {
+            !is_weak_tail(p.tier) || is_weak_tail(slot.tier)
+        };
+        if !same_class {
+            has_tail_files = true;
+            continue;
+        }
+        total_w += file_slot_weight(p.tier, p.file().matches);
+        active_peers += 1;
+        let m = p.file().matches.min(4);
+        reserved_bytes += 96 + m * 80;
+        reserved_tokens += 48 + m * 32;
+    }
+    let footer_tok_reserve = if has_tail_files || rest.len() >= 4 {
+        (pb.budget_tokens / 4).min(115)
+    } else {
+        0
+    };
+    let usable_tokens = pb.remaining_tokens.saturating_sub(footer_tok_reserve);
+    if active_peers == 0 {
+        return (
+            pb.remaining_bytes
+                .min((pb.max_bytes * 3 / 4).max(1200))
+                .max(240),
+            usable_tokens
+                .min((pb.budget_tokens * 3 / 4).max(400))
+                .saturating_sub(48)
+                .max(80),
+        );
+    }
+    let equal_b_floor = pb.remaining_bytes / (active_peers + 1);
+    let capped_b_reserve = reserved_bytes.min(equal_b_floor * active_peers);
+    let after_b_reserve = pb.remaining_bytes.saturating_sub(capped_b_reserve);
+    let weighted_b = pb.remaining_bytes.saturating_mul(my_w) / total_w.max(1);
+    let byte_cap = weighted_b
+        .min(after_b_reserve)
+        .min(pb.max_bytes / 2)
+        .max(220);
+
+    let equal_t_floor = usable_tokens / (active_peers + 1);
+    let capped_t_reserve = reserved_tokens.min(equal_t_floor * active_peers);
+    let after_t_reserve = usable_tokens.saturating_sub(capped_t_reserve);
+    let weighted_t = usable_tokens.saturating_mul(my_w) / total_w.max(1);
+    let tok_cap = weighted_t
+        .min(after_t_reserve)
+        .min(pb.budget_tokens / 2)
+        .saturating_sub(48)
+        .max(60);
+
+    (byte_cap, tok_cap)
+}
+
+fn slot_hit_symbols(slot: &EntrySlot, max_syms: usize) -> Vec<String> {
+    let SearchEntry::Parsed(parsed) = &slot.entry else {
+        return Vec::new();
+    };
+    let Some(o) = parsed.outline.as_ref() else {
+        return Vec::new();
+    };
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for (h, meta) in &parsed.ranked {
+        if !h.is_match {
+            continue;
+        }
+        let Some(i) = meta.sym else {
+            continue;
+        };
+        if seen.contains(&i) || o.symbols[i].kind == Kind::Heading {
+            continue;
+        }
+        let q = o.qualified_name(i);
+        let label = if q.len() <= 28 && !q.contains(char::is_whitespace) {
+            q
+        } else if !o.symbols[i].name.contains(char::is_whitespace) {
+            o.symbols[i].name.clone()
+        } else {
+            continue;
+        };
+        seen.push(i);
+        out.push(label);
+        if out.len() >= max_syms {
+            break;
+        }
+    }
+    out
+}
+
 fn search_request(e: &Engine, req: &SearchRequest) -> String {
     let budget = e.budget(req.budget);
     let max_bytes = e.bytes_for(budget);
@@ -3025,12 +3544,38 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
     } else {
         req.output
     };
-    let per_file_cap = (max_bytes / 2).max(2000);
     let mut rendered_files = 0usize;
+    let mut rendered_strong_prod = 0usize;
     let mut rendered_summary: Vec<(String, usize)> = Vec::new();
     let mut iter = entries.into_iter();
     let mut overflow: Vec<EntrySlot> = Vec::new();
     while let Some(slot) = iter.next() {
+        let out_tokens = e.estimate(out.as_bytes());
+        if output != Output::Files
+            && rendered_files > 0
+            && rendered_strong_prod > 0
+            && is_weak_tail(slot.tier)
+            && (out.len().saturating_mul(100) >= max_bytes.saturating_mul(65)
+                || out_tokens.saturating_mul(100) >= budget.saturating_mul(65))
+        {
+            overflow.push(slot);
+            overflow.extend(iter);
+            break;
+        }
+        let remaining_bytes = max_bytes.saturating_sub(out.len());
+        let remaining_tokens = budget.saturating_sub(out_tokens);
+        let (file_byte_cap, file_tok_cap) = per_file_budget(
+            &slot,
+            iter.as_slice(),
+            PackingBudget {
+                remaining_bytes,
+                remaining_tokens,
+                max_bytes,
+                budget_tokens: budget,
+                has_strong_prod: rendered_strong_prod > 0,
+            },
+            output,
+        );
         let mut parsed = match slot.entry {
             SearchEntry::Parsed(p) => p,
             SearchEntry::Pending(f) => {
@@ -3062,6 +3607,9 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
                         rendered_summary.push((e.ws.display(&f.path), f.matches));
                     }
                     rendered_files += 1;
+                    if is_strong_prod(slot.tier) {
+                        rendered_strong_prod += 1;
+                    }
                     continue;
                 }
                 let Some(p) = load_and_analyze(e, f, &ctx, output == Output::Scopes) else {
@@ -3080,8 +3628,38 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
         {
             parsed.scopes = Some(ScopeIndex::build(&tree));
         }
-        let block = render_file(e, &parsed.view(), output, &matcher, per_file_cap);
-        if out.len() + block.len() > max_bytes && rendered_files > 0 {
+        let (mut block, _) = render_file_checked(
+            e,
+            &parsed.view(),
+            output,
+            &matcher,
+            file_byte_cap,
+            file_tok_cap,
+        );
+        let mut block_tokens = e.estimate(block.as_bytes());
+        if output == Output::Symbols
+            && rendered_files == 0
+            && (out.len() + block.len() > max_bytes || out_tokens + block_tokens > budget)
+        {
+            let (win_bytes, win_tokens) = if iter.as_slice().is_empty() {
+                (remaining_bytes, remaining_tokens)
+            } else {
+                (
+                    remaining_bytes.saturating_mul(3) / 4,
+                    (remaining_tokens.saturating_mul(3) / 4).max(80),
+                )
+            };
+            block = render_symbols_windowed(e, &parsed.view(), &matcher, win_bytes, win_tokens);
+            block_tokens = e.estimate(block.as_bytes());
+        }
+        let weak_cliff = output != Output::Files
+            && rendered_strong_prod > 0
+            && is_weak_tail(slot.tier)
+            && ((out.len() + block.len()).saturating_mul(100) > max_bytes.saturating_mul(85)
+                || (out_tokens + block_tokens).saturating_mul(100) > budget.saturating_mul(85));
+        let over_budget = out.len() + block.len() > max_bytes
+            || (output != Output::Files && out_tokens + block_tokens > budget);
+        if (over_budget || weak_cliff) && rendered_files > 0 {
             overflow.push(EntrySlot {
                 entry: SearchEntry::Parsed(parsed),
                 tier: slot.tier,
@@ -3104,6 +3682,9 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
             rendered_summary.push((e.ws.display(&parsed.file.path), parsed.file.matches));
         }
         rendered_files += 1;
+        if is_strong_prod(slot.tier) {
+            rendered_strong_prod += 1;
+        }
     }
     let mut footer = String::new();
     if !overflow.is_empty() || sc.stopped {
@@ -3133,18 +3714,26 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
                 .saturating_sub(e.estimate(suffix.as_bytes()));
             for (i, a) in overflow.iter().enumerate() {
                 let f = a.file();
-                let item = format!(
-                    "{}{} ({})",
-                    if i > 0 { ", " } else { "" },
-                    e.ws.display(&f.path),
-                    f.matches
-                );
-                if i > 0 && e.estimate(t.as_bytes()) + e.estimate(item.as_bytes()) > overflow_budget
-                {
+                let sep = if i > 0 { ", " } else { "" };
+                let disp = e.ws.display(&f.path);
+                let base = format!("{sep}{disp} ({})", f.matches);
+                let cur_toks = e.estimate(t.as_bytes());
+                if i > 0 && cur_toks + e.estimate(base.as_bytes()) > overflow_budget {
                     t.push_str(", …");
                     break;
                 }
-                t.push_str(&item);
+                let mut chosen = base;
+                if output != Output::Files {
+                    let syms = slot_hit_symbols(a, 3);
+                    for k in (1..=syms.len()).rev() {
+                        let cand = format!("{sep}{disp} ({}: {})", f.matches, syms[..k].join(", "));
+                        if cur_toks + e.estimate(cand.as_bytes()) <= overflow_budget {
+                            chosen = cand;
+                            break;
+                        }
+                    }
+                }
+                t.push_str(&chosen);
             }
             t.push_str(suffix);
             footer.push_str(&t);
@@ -3153,6 +3742,257 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
     }
     append_footer_within_budget(e, &mut out, &footer, budget, output != Output::Files);
     out
+}
+
+struct RankedDef {
+    src: Arc<Source>,
+    o: Arc<Outline>,
+    idx: usize,
+    rank: i32,
+}
+
+fn module_segments(rel_path: &str, drop_index_leaf: bool) -> Vec<&str> {
+    let mut segs: Vec<&str> = rel_path
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if let Some(last) = segs.last_mut()
+        && let Some((stem, _)) = last.rsplit_once('.')
+        && !stem.is_empty()
+    {
+        *last = stem;
+    }
+    if drop_index_leaf
+        && segs
+            .last()
+            .is_some_and(|s| matches!(*s, "__init__" | "mod" | "index" | "lib"))
+    {
+        segs.pop();
+    }
+    segs
+}
+
+fn has_contiguous_subslice(haystack: &[&str], needle: &[&str], ci: bool) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| {
+        w.iter().zip(needle).all(|(a, b)| {
+            if ci {
+                a.eq_ignore_ascii_case(b)
+            } else {
+                a == b
+            }
+        })
+    })
+}
+
+fn find_module_qualified(o: &Outline, rel_path: &str, segs: &[&str]) -> Vec<usize> {
+    if segs.len() < 2 {
+        return Vec::new();
+    }
+    let mod_segs = module_segments(rel_path, true);
+    let raw_segs = module_segments(rel_path, false);
+    for case_insensitive in [false, true] {
+        let eq = |a: &str, b: &str| {
+            if case_insensitive {
+                a.eq_ignore_ascii_case(b)
+            } else {
+                a == b
+            }
+        };
+        let hits: Vec<usize> = (0..o.symbols.len())
+            .filter(|&i| {
+                let chain = o.qualified(i);
+                if chain.is_empty() {
+                    return false;
+                }
+                let max_k = chain.len().min(segs.len() - 1);
+                for k in (1..=max_k).rev() {
+                    let trailing = &segs[segs.len() - k..];
+                    let tail = &chain[chain.len() - k..];
+                    let tail_ok = tail.iter().zip(trailing).all(|(a, b)| {
+                        let a_base = a.split(':').next().unwrap_or(a);
+                        eq(a, b) || eq(a_base, b)
+                    });
+                    if !tail_ok {
+                        continue;
+                    }
+                    let leading = &segs[..segs.len() - k];
+                    if has_contiguous_subslice(&mod_segs, leading, case_insensitive)
+                        || (raw_segs.len() > mod_segs.len()
+                            && has_contiguous_subslice(&raw_segs, leading, case_insensitive))
+                    {
+                        return true;
+                    }
+                }
+                false
+            })
+            .collect();
+        if !hits.is_empty() {
+            return hits;
+        }
+    }
+    Vec::new()
+}
+
+fn def_kind_rank(kind: Kind, exact: bool) -> i32 {
+    let base = match kind {
+        Kind::Class | Kind::Struct | Kind::Interface | Kind::Trait | Kind::Enum | Kind::Type => 0,
+        Kind::Function | Kind::Method | Kind::Constructor => 1,
+        Kind::Impl | Kind::Module => 2,
+        _ => 3,
+    };
+    base + if exact { 0 } else { 4 }
+}
+
+fn sort_ranked_defs(e: &Engine, defs: &mut [RankedDef]) {
+    defs.sort_by(|a, b| {
+        let body = |h: &RankedDef| h.o.symbols[h.idx].collapse.is_none() as i32;
+        let place = |h: &RankedDef| {
+            let disp = e.ws.display(&h.src.path);
+            let test = is_test_path(&disp) || symbol_is_test(&h.o, h.idx) || file_is_test(&h.o);
+            (
+                is_vendor_or_generated_path(&disp),
+                test,
+                is_non_prod_dir(&disp),
+                h.src.path.components().count(),
+            )
+        };
+        (
+            a.rank,
+            body(a),
+            place(a),
+            &a.src.path,
+            a.o.symbols[a.idx].start,
+        )
+            .cmp(&(
+                b.rank,
+                body(b),
+                place(b),
+                &b.src.path,
+                b.o.symbols[b.idx].start,
+            ))
+    });
+}
+
+/// Find definitions named `query` (optionally qualified by type or module path)
+/// under `root`, returning up to `limit` hits, the total count, and a zero-I/O
+/// near-match hint when a qualified query misses.
+pub fn find_definitions_with_hints(
+    e: &Engine,
+    root: &Path,
+    query: &str,
+    limit: usize,
+) -> (Vec<DefHit>, usize, Option<String>) {
+    let raw_trimmed = query.trim().trim_end_matches("()");
+    let norm_query = crate::util::normalize_query_spelling(query);
+    let segs = split_segments(&norm_query);
+    let Some(&last_seg) = segs.last() else {
+        return (Vec::new(), 0, None);
+    };
+    let name = last_seg.split(':').next().unwrap_or(last_seg);
+    if name.is_empty() {
+        return (Vec::new(), 0, None);
+    }
+    let raw_segs = split_segments(raw_trimmed);
+    let raw_last = raw_segs.last().copied().unwrap_or("");
+    let has_arity = raw_trimmed
+        .rsplit_once('/')
+        .is_some_and(|(_, t)| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()));
+    let mut search_names = vec![name.to_string()];
+    if !has_arity && raw_last.contains(':') && !raw_last.ends_with(':') {
+        let head = raw_last.split(':').next().unwrap_or("");
+        if !head.is_empty() && head != name {
+            search_names.push(head.to_string());
+        }
+    }
+    let mut candidates = definition_candidates(e, root, &search_names);
+    candidates.sort_unstable_by(|a, b| {
+        use std::os::unix::ffi::OsStrExt;
+        a.as_os_str().as_bytes().cmp(b.as_os_str().as_bytes())
+    });
+    let per_file: Vec<(Vec<RankedDef>, Vec<RankedDef>)> = candidates
+        .par_iter()
+        .filter_map(|p| {
+            if e.limits.expired() {
+                return None;
+            }
+            let src = e.load_text(p).ok()?;
+            let o = e.outline(&src)?;
+            let mut found = o.find(raw_trimmed);
+            if found.is_empty() && norm_query != raw_trimmed {
+                found = o.find(&norm_query);
+            }
+            if found.is_empty() && segs.len() > 1 {
+                let rel = e.ws.display(p);
+                found = find_module_qualified(&o, &rel, &segs);
+            }
+            let to_ranked = |indices: Vec<usize>| -> Vec<RankedDef> {
+                indices
+                    .into_iter()
+                    .map(|idx| {
+                        let s = &o.symbols[idx];
+                        let exact = s.name == name || s.name == raw_last;
+                        RankedDef {
+                            src: src.clone(),
+                            o: o.clone(),
+                            idx,
+                            rank: def_kind_rank(s.kind, exact),
+                        }
+                    })
+                    .collect()
+            };
+            if !found.is_empty() {
+                return Some((to_ranked(found), Vec::new()));
+            }
+            if segs.len() > 1 {
+                let near = o.find(name);
+                if !near.is_empty() {
+                    return Some((Vec::new(), to_ranked(near)));
+                }
+            }
+            None
+        })
+        .collect();
+    let mut hits: Vec<RankedDef> = Vec::new();
+    let mut near_hits: Vec<RankedDef> = Vec::new();
+    for (primary, near) in per_file {
+        hits.extend(primary);
+        near_hits.extend(near);
+    }
+    if !hits.is_empty() {
+        sort_ranked_defs(e, &mut hits);
+        let total = hits.len();
+        let out = hits
+            .into_iter()
+            .take(limit)
+            .map(|h| (h.src, h.o, h.idx))
+            .collect();
+        return (out, total, None);
+    }
+    if near_hits.is_empty() {
+        return (Vec::new(), 0, None);
+    }
+    sort_ranked_defs(e, &mut near_hits);
+    let hint_limit = limit.clamp(1, 5);
+    let mut seen: Vec<(PathBuf, u32, String)> = Vec::new();
+    let mut hints: Vec<String> = Vec::new();
+    for h in near_hits {
+        let qname = h.o.qualified_name(h.idx);
+        let line = h.o.symbols[h.idx].start + 1;
+        let key = (h.src.path.clone(), line, qname.clone());
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        hints.push(format!("{qname} ({}:{line})", e.ws.display(&h.src.path)));
+        if hints.len() >= hint_limit {
+            break;
+        }
+    }
+    let hint = (!hints.is_empty()).then(|| format!("Did you mean: {}", hints.join(", ")));
+    (Vec::new(), 0, hint)
 }
 
 /// Find definitions named `query` (optionally qualified) anywhere under
@@ -3165,93 +4005,18 @@ pub fn find_definitions(
     query: &str,
     limit: usize,
 ) -> (Vec<DefHit>, usize) {
-    let segs = split_segments(query.trim_end_matches("()"));
-    let Some(last) = segs.last() else {
-        return (Vec::new(), 0);
-    };
-    // Files are found by the part before a `:` (`initWithFrame:style:`, a
-    // `"test:unit"` key); a Lua method `Account:deposit` ranks by `deposit`.
-    let name = if crate::outline::lua_method_query(last) {
-        last.rsplit(':').next().unwrap_or(last)
-    } else {
-        last.split(':').next().unwrap_or(last)
-    };
-    let last = last.split(':').next().unwrap_or(last);
-    if last.is_empty() {
-        return (Vec::new(), 0);
-    }
-    let mut candidates = definition_candidates(e, root, &[last.to_string()]);
-    candidates.sort_unstable_by(|a, b| {
-        use std::os::unix::ffi::OsStrExt;
-        a.as_os_str().as_bytes().cmp(b.as_os_str().as_bytes())
-    });
-    let mut hits: Vec<(Arc<Source>, Arc<Outline>, usize, i32)> = candidates
-        .par_iter()
-        .filter_map(|p| {
-            if e.limits.expired() {
-                return None;
-            }
-            let src = e.load_text(p).ok()?;
-            let o = e.outline(&src)?;
-            let found = o.find(query);
-            if found.is_empty() {
-                return None;
-            }
-            Some(
-                found
-                    .into_iter()
-                    .map(|i| {
-                        let s = &o.symbols[i];
-                        let exact = s.name == name;
-                        let rank = match s.kind {
-                            Kind::Class
-                            | Kind::Struct
-                            | Kind::Interface
-                            | Kind::Trait
-                            | Kind::Enum
-                            | Kind::Type => 0,
-                            Kind::Function | Kind::Method | Kind::Constructor => 1,
-                            Kind::Impl | Kind::Module => 2,
-                            _ => 3,
-                        } + if exact { 0 } else { 4 };
-                        (src.clone(), o.clone(), i, rank)
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .flatten()
-        .collect();
-    // Prefer definitions over declarations (e.g. C++ prototypes, Rust trait
-    // signatures) by ranking bodies first, then by kind, then path.
-    hits.sort_by(|a, b| {
-        let body = |h: &(Arc<Source>, Arc<Outline>, usize, i32)| {
-            h.1.symbols[h.2].collapse.is_none() as i32
-        };
-        let place = |h: &(Arc<Source>, Arc<Outline>, usize, i32)| {
-            let disp = e.ws.display(&h.0.path);
-            let test = is_test_path(&disp) || symbol_is_test(&h.1, h.2) || file_is_test(&h.1);
-            (
-                is_vendor_or_generated_path(&disp),
-                test,
-                is_non_prod_dir(&disp),
-                h.0.path.components().count(),
-            )
-        };
-        (a.3, body(a), place(a), &a.0.path, a.1.symbols[a.2].start).cmp(&(
-            b.3,
-            body(b),
-            place(b),
-            &b.0.path,
-            b.1.symbols[b.2].start,
-        ))
-    });
-    let total = hits.len();
-    let out = hits
-        .into_iter()
-        .take(limit)
-        .map(|(s, o, i, _)| (s, o, i))
-        .collect();
-    (out, total)
+    let (hits, total, _) = find_definitions_with_hints(e, root, query, limit);
+    (hits, total)
+}
+
+/// Suggest matching workspace definitions when a qualified `#Owner.sym` lookup misses.
+pub fn suggest_workspace_definitions(
+    e: &Engine,
+    root: &Path,
+    query: &str,
+    limit: usize,
+) -> Option<String> {
+    find_definitions_with_hints(e, root, query, limit).2
 }
 
 /// Lines that look like a definition of one of `names` in some supported
@@ -3595,5 +4360,71 @@ mod tests {
         let dir_only = path_segment_score("src/http/handler.rs", &words);
         let none = path_segment_score("src/misc/app.rs", &words);
         assert!(file_and_dir > file_only && file_only > dir_only && dir_only > none);
+    }
+
+    #[test]
+    fn skip_ext_covers_expanded_binary_formats() {
+        for ext in [
+            "swiftmodule",
+            "swiftdoc",
+            "swiftsourceinfo",
+            "storyboardc",
+            "profdata",
+            "ipa",
+            "apk",
+            "aar",
+            "avif",
+            "tif",
+            "eot",
+            "avi",
+            "webm",
+            "ogg",
+            "flac",
+            "m4a",
+            "m4v",
+            "mkv",
+            "tar",
+            "lib",
+            "obj",
+            "pyo",
+            "pdb",
+            "sqlite3",
+            "realm",
+        ] {
+            assert!(
+                skip_ext(Path::new(&format!("assets/blob.{ext}"))),
+                "expected skip_ext true for .{ext}"
+            );
+            assert!(
+                skip_ext(Path::new(&format!(
+                    "assets/BLOB.{}",
+                    ext.to_ascii_uppercase()
+                ))),
+                "expected case-insensitive skip_ext true for .{ext}"
+            );
+        }
+        assert!(!skip_ext(Path::new("src/main.rs")));
+        assert!(!skip_ext(Path::new("src/App.swift")));
+    }
+
+    #[test]
+    fn module_segments_drops_extension_and_index_leaves() {
+        assert_eq!(
+            module_segments("src/pkg/sub.rs", true),
+            vec!["src", "pkg", "sub"]
+        );
+        assert_eq!(module_segments("src/pkg/mod.rs", true), vec!["src", "pkg"]);
+        assert_eq!(
+            module_segments("pkg/sub/__init__.py", true),
+            vec!["pkg", "sub"]
+        );
+        assert_eq!(
+            module_segments("packages/core/index.ts", true),
+            vec!["packages", "core"]
+        );
+        assert_eq!(
+            module_segments("crates/foo/src/lib.rs", true),
+            vec!["crates", "foo", "src"]
+        );
     }
 }
