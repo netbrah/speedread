@@ -827,6 +827,7 @@ def check_p3a(agy_eval, adoption, repo_root: Path, bench_dir: Path | None, stric
         {"tool": "mcp_speedread-netbrah_speedread_search", "args": {"pattern": "choose_auto"}},
         {"tool": "mcp_speedread-netbrah_speedread_map", "args": {"path": "src"}},
         {"tool": "mcp_speedread-netbrah_speedread_trace", "args": {"target": "#choose_auto"}},
+        {"tool": "mcp_speedread-netbrah_speedread_context", "args": {}},
         {"tool": "call_mcp_tool", "args": {"ServerName": "speedread-netbrah_speedread", "ToolName": "read", "Arguments": {"targets": ["a.rs"]}}},
         {"tool": "read_file", "args": {"Path": "src/lib.rs"}},
         {"tool": "list_dir", "args": {"DirectoryPath": "src"}},
@@ -965,6 +966,7 @@ def check_p3b(agy_eval, adoption, repo_root: Path, bench_dir: Path | None, stric
         ("speedread-eval", "read"),
         ("speedread-eval", "search"),
         ("speedread-eval", "map"),
+        ("speedread-eval", "trace"),
         ("speedread-netbrah_speedread", "read"),
         ("speedread-eval_speedread", "read"),
     ]

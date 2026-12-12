@@ -24,7 +24,7 @@ class AntigravityAdoptionTests(unittest.TestCase):
         return adoption.classify_call(tool, args or {})
 
     def test_antigravity_direct_mcp_names(self):
-        for leaf in ("read", "search", "map"):
+        for leaf in ("read", "search", "map", "trace"):
             name = f"mcp_speedread-netbrah_speedread_{leaf}"
             self.assertEqual(adoption.speedread_leaf(name), leaf)
             self.assertTrue(adoption.is_counted_speedread_tool(name))
@@ -32,9 +32,9 @@ class AntigravityAdoptionTests(unittest.TestCase):
         self.assertEqual(adoption.speedread_leaf("mcp_custom-plugin_speedread_read"), "read")
         self.assertTrue(adoption.is_counted_speedread_tool("mcp_custom-plugin_speedread_read"))
         self.assertEqual(self.kind("mcp_custom-plugin_speedread_search"), "speedread")
-        self.assertEqual(adoption.speedread_leaf("mcp_speedread-netbrah_speedread_trace"), "trace")
-        self.assertFalse(adoption.is_counted_speedread_tool("mcp_speedread-netbrah_speedread_trace"))
-        self.assertEqual(self.kind("mcp_speedread-netbrah_speedread_trace"), "other")
+        self.assertEqual(adoption.speedread_leaf("mcp_speedread-netbrah_speedread_context"), "context")
+        self.assertFalse(adoption.is_counted_speedread_tool("mcp_speedread-netbrah_speedread_context"))
+        self.assertEqual(self.kind("mcp_speedread-netbrah_speedread_context"), "other")
 
     def test_call_mcp_tool_unwrapping(self):
         self.assertEqual(
@@ -55,6 +55,13 @@ class AntigravityAdoptionTests(unittest.TestCase):
             self.kind(
                 "call_mcp_tool",
                 {"ServerName": "speedread-netbrah_speedread", "ToolName": "trace", "Arguments": {}},
+            ),
+            "speedread",
+        )
+        self.assertEqual(
+            self.kind(
+                "call_mcp_tool",
+                {"ServerName": "speedread-netbrah_speedread", "ToolName": "context", "Arguments": {}},
             ),
             "other",
         )
@@ -80,20 +87,31 @@ class AntigravityAdoptionTests(unittest.TestCase):
             {"tool": "mcp_speedread-netbrah_speedread_map", "args": {}},
             {"tool": "call_mcp_tool", "args": {"ServerName": "speedread-netbrah_speedread", "ToolName": "read", "Arguments": {}}},
             {"tool": "call_mcp_tool", "args": {"ServerName": "speedread-netbrah_speedread", "ToolName": "trace", "Arguments": {}}},
+            {"tool": "call_mcp_tool", "args": {"ServerName": "speedread-netbrah_speedread", "ToolName": "context", "Arguments": {}}},
             {"tool": "read_file", "args": {"Path": "src/lib.rs"}},
             {"tool": "run_command", "args": {"CommandLine": "cat src/lib.rs"}},
             {"tool": "edit_file", "args": {"Path": "src/lib.rs"}},
         ]
         s = adoption.summarize_calls(calls)
         self.assertTrue(s["used_speedread"])
-        self.assertEqual(s["speedread_steps"], 2)
+        self.assertEqual(s["speedread_steps"], 3)
         self.assertEqual(s["native_steps"], 1)
         self.assertEqual(s["shell_steps"], 1)
         self.assertEqual(s["other_steps"], 2)
-        self.assertEqual(s["code_read_steps"], 4)
-        self.assertAlmostEqual(s["speedread_share"], 0.5)
+        self.assertEqual(s["code_read_steps"], 5)
+        self.assertAlmostEqual(s["speedread_share"], 0.6)
         self.assertEqual(s["other_speedread_calls"], 1)
-        self.assertEqual(s["other_speedread_tools"], ["mcp_speedread-netbrah_speedread_trace"])
+        self.assertEqual(s["other_speedread_tools"], ["mcp_speedread-netbrah_speedread_context"])
+
+    def test_trace_only_trial_counts_as_used_speedread(self):
+        s = adoption.summarize_calls([
+            {"tool": "mcp_speedread-eval_speedread_trace", "args": {"target": "#block_bind"}},
+        ])
+        self.assertTrue(s["used_speedread"])
+        self.assertEqual(s["speedread_steps"], 1)
+        self.assertEqual(s["code_read_steps"], 1)
+        self.assertAlmostEqual(s["speedread_share"], 1.0)
+        self.assertEqual(s["other_speedread_calls"], 0)
 
 
 class ParseAgyStreamTests(unittest.TestCase):
@@ -1057,7 +1075,7 @@ class HardeningRegressionTests(unittest.TestCase):
     def test_p3_native_wrapper_and_shell_edge_cases(self):
         for tool in ("read_file", "view_file", "grep_search", "find_by_name", "list_dir"):
             self.assertEqual(adoption.classify_call(tool, {"Path": "src/lib.rs"}), "native")
-        for leaf in ("read", "search", "map"):
+        for leaf in ("read", "search", "map", "trace"):
             self.assertEqual(
                 adoption.classify_call("call_mcp_tool", {"ServerName": "speedread-eval", "ToolName": leaf}),
                 "speedread",

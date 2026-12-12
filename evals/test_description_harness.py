@@ -35,13 +35,12 @@ class AdoptionTests(unittest.TestCase):
 
     def test_speedread_names(self):
         for name in (
-            "speedread-read", "speedread-search", "speedread-map",
-            "speedread__read", "speedread__search", "speedread__map",
+            "speedread-read", "speedread-search", "speedread-map", "speedread-trace",
+            "speedread__read", "speedread__search", "speedread__map", "speedread__trace",
         ):
             self.assertTrue(adoption.is_counted_speedread_tool(name), name)
             self.assertEqual(self.kind(name), "speedread", name)
-        # trace is leaving and context did not land: reported, not counted.
-        for name in ("speedread-trace", "speedread__trace", "speedread__context", "speedread-context"):
+        for name in ("speedread__context", "speedread-context"):
             self.assertIsNotNone(adoption.speedread_leaf(name), name)
             self.assertFalse(adoption.is_counted_speedread_tool(name), name)
             self.assertEqual(self.kind(name), "other", name)
@@ -52,9 +51,9 @@ class AdoptionTests(unittest.TestCase):
             {"tool": "use_tool", "args": {"tool_name": "speedread__context", "tool_input": {}}},
         ])
         self.assertTrue(extra["used_speedread"])
-        self.assertEqual(extra["speedread_steps"], 1)
-        self.assertEqual(extra["other_speedread_calls"], 2)
-        self.assertIn("speedread__context", extra["other_speedread_tools"])
+        self.assertEqual(extra["speedread_steps"], 2)
+        self.assertEqual(extra["other_speedread_calls"], 1)
+        self.assertEqual(extra["other_speedread_tools"], ["speedread__context"])
 
     def test_use_tool_unwraps_grok_catalog_key(self):
         self.assertEqual(self.kind("use_tool", {"tool_name": "speedread__read", "tool_input": {}}), "speedread")
