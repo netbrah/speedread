@@ -492,7 +492,12 @@ pub fn use_it() {
     assert!(filtered.contains("1\t# needle_x\n"), "{filtered}");
 
     let empty = fx.run(&["search", "--code-only", "needle_x", "src/only_noise.rs"]);
-    assert!(empty.starts_with("No matches for /needle_x/"), "{empty}");
+    assert!(
+        empty.starts_with(
+            "0 code matches (2 matches in 1 file hidden by code_only=true) for /needle_x/"
+        ),
+        "{empty}"
+    );
 
     let with_ctx = fx.run(&[
         "search",
@@ -1049,7 +1054,10 @@ fn deprecated_equals_whitespace_match_go_receiver_and_400_hit_cap() {
         "{ws_string}"
     );
     let ws_filtered = fx.run(&["search", "--code-only", " \"ws_needle\"", "src/dep.rs"]);
-    assert!(ws_filtered.starts_with("No matches for"), "{ws_filtered}");
+    assert!(
+        ws_filtered.starts_with("0 code matches (1 match in 1 file hidden by code_only=true)"),
+        "{ws_filtered}"
+    );
 
     let go_handle = fx.run(&["search", "Handle", "src/srv.go"]);
     assert!(
@@ -1098,4 +1106,409 @@ fn go_legacy_plus_build_and_rust_file_cfg_test() {
         "{out}"
     );
     assert!(out.contains("[5-7] [test] fn helper()\n"), "{out}");
+}
+
+#[test]
+fn pending_over_256_files_preserves_prod_priority_and_avoids_tier_inversion() {
+    let fx = Fx::new("pending-over-256");
+    for i in 0..260 {
+        fx.write(
+            &format!("a_tests/t_{i:03}_test.rs"),
+            "pub fn helper() {\n    needle_over256();\n}\n",
+        );
+    }
+    for i in 0..10 {
+        fx.write(
+            &format!("vendor/pkg_{i:02}/lib.js"),
+            "export function needle_over256() { return 1; }\n",
+        );
+    }
+    fx.write("Cargo.lock", "name = \"needle_over256\"\n");
+    fx.write("dist/app.min.js", "function needle_over256(){return 1}\n");
+    fx.write(
+        "types/api.d.ts",
+        "export declare function needle_over256(): void;\n",
+    );
+    fx.write(
+        "examples/ex.rs",
+        "pub fn needle_over256() -> usize {\n    1\n}\n",
+    );
+    fx.write("docs/guide.md", "# needle_over256\n\nDetails.\n");
+    fx.write(
+        "src/a_comment.rs",
+        "pub fn note() {\n    // needle_over256 comment\n}\n",
+    );
+    fx.write("src/z_use.rs", "pub fn run() {\n    needle_over256();\n}\n");
+    fx.write(
+        "src/z_core.rs",
+        "pub fn needle_over256() -> usize {\n    1\n}\n",
+    );
+
+    let out = fx.run(&[
+        "search",
+        "needle_over256",
+        "--output",
+        "files",
+        "--budget",
+        "40000",
+    ]);
+    assert!(
+        out.starts_with("278 matches in 278 files for /needle_over256/\n"),
+        "all 278 files must be preserved (100% recall):\n{}",
+        out.lines().next().unwrap_or("")
+    );
+    let order = file_order(&out);
+    assert_eq!(
+        order[0],
+        "src/z_core.rs",
+        "prod def must rank #1: {:?}",
+        &order[..5]
+    );
+    assert_eq!(
+        order[1],
+        "src/z_use.rs",
+        "prod usage must rank #2: {:?}",
+        &order[..5]
+    );
+    let pos = |p: &str| {
+        order
+            .iter()
+            .position(|x| x == p)
+            .unwrap_or_else(|| panic!("missing {p}"))
+    };
+    assert!(
+        pos("src/z_use.rs") < pos("examples/ex.rs"),
+        "{:?}",
+        &order[..10]
+    );
+    assert!(pos("examples/ex.rs") < pos("a_tests/t_000_test.rs"));
+    assert!(pos("a_tests/t_259_test.rs") < pos("src/a_comment.rs"));
+    assert!(pos("src/a_comment.rs") < pos("docs/guide.md"));
+    assert!(pos("docs/guide.md") < pos("Cargo.lock"));
+    assert!(pos("docs/guide.md") < pos("vendor/pkg_00/lib.js"));
+    assert!(pos("docs/guide.md") < pos("dist/app.min.js"));
+    assert!(pos("docs/guide.md") < pos("types/api.d.ts"));
+}
+
+#[test]
+fn path_based_test_non_prod_and_vendor_demotion_with_waivers() {
+    let fx = Fx::new("path-demotion");
+    fx.write("src/prod_use.rs", "pub fn call() {\n    widget_w1();\n}\n");
+    fx.write(
+        "tests/helper.rs",
+        "pub fn widget_w1() {\n    let _ = 1;\n}\n",
+    );
+    fx.write(
+        "examples/demo.rs",
+        "pub fn widget_w1() {\n    let _ = 2;\n}\n",
+    );
+    fx.write("vendor/lib.rs", "pub fn widget_w1() {\n    let _ = 3;\n}\n");
+    fx.write(
+        "types/api.d.ts",
+        "export declare function widget_w1(): void;\n",
+    );
+    fx.write("Cargo.lock", "name = \"widget_w1\"\n");
+    fx.write("proto/api.pb.go", "package p\n\nfunc widget_w1() {}\n");
+
+    let out = fx.run(&["search", "widget_w1"]);
+    let order = file_order(&out);
+    assert_eq!(order.len(), 7, "100% recall required: {order:?}");
+    let pos = |p: &str| order.iter().position(|x| x == p).unwrap();
+    assert_eq!(order[0], "src/prod_use.rs", "{order:?}");
+    assert!(
+        pos("src/prod_use.rs") < pos("examples/demo.rs"),
+        "{order:?}"
+    );
+    assert!(
+        pos("examples/demo.rs") < pos("tests/helper.rs"),
+        "{order:?}"
+    );
+    assert!(pos("tests/helper.rs") < pos("vendor/lib.rs"), "{order:?}");
+    assert!(pos("tests/helper.rs") < pos("types/api.d.ts"), "{order:?}");
+    assert!(pos("tests/helper.rs") < pos("Cargo.lock"), "{order:?}");
+    assert!(pos("tests/helper.rs") < pos("proto/api.pb.go"), "{order:?}");
+
+    let neg_glob = fx.run(&["search", "widget_w1", "--glob", "!vendor/**"]);
+    let neg_order = file_order(&neg_glob);
+    assert_eq!(neg_order[0], "src/prod_use.rs", "{neg_order:?}");
+    assert!(
+        !neg_order.contains(&"vendor/lib.rs".to_string()),
+        "{neg_order:?}"
+    );
+    assert!(
+        neg_order
+            .iter()
+            .position(|x| x == "src/prod_use.rs")
+            .unwrap()
+            < neg_order
+                .iter()
+                .position(|x| x == "types/api.d.ts")
+                .unwrap(),
+        "{neg_order:?}"
+    );
+
+    let waived_vendor = fx.run(&["search", "widget_w1", "vendor", "src"]);
+    assert_eq!(
+        file_order(&waived_vendor),
+        vec!["vendor/lib.rs", "src/prod_use.rs"],
+        "explicit vendor path must waive vendor demotion so vendor def beats prod usage:\n{waived_vendor}"
+    );
+
+    fx.write("src/use_mock.rs", "pub fn run() {\n    mock_client();\n}\n");
+    fx.write("tests/mock_helper.rs", "pub fn mock_client() {}\n");
+    let mock_out = fx.run(&["search", "mock_client"]);
+    assert_eq!(
+        file_order(&mock_out),
+        vec!["tests/mock_helper.rs", "src/use_mock.rs"],
+        "{mock_out}"
+    );
+
+    for (ident, demoted_file) in [
+        ("inspect", "tests/inspect_helper.rs"),
+        ("latest", "tests/latest_helper.rs"),
+        ("demote", "examples/demote_helper.rs"),
+    ] {
+        fx.write(
+            &format!("src/use_{ident}.rs"),
+            &format!("pub fn run_{ident}() {{\n    {ident}();\n}}\n"),
+        );
+        fx.write(demoted_file, &format!("pub fn {ident}() {{}}\n"));
+        let res = fx.run(&["search", ident]);
+        assert_eq!(
+            file_order(&res),
+            vec![format!("src/use_{ident}.rs"), demoted_file.to_string()],
+            "prod identifier `{ident}` must not waive test/non-prod demotion:\n{res}"
+        );
+    }
+}
+
+#[test]
+fn body_bearing_def_outranks_stubs_and_query_word_path_tiebreak() {
+    let fx = Fx::new("body-tiebreak");
+    fx.write("a_decl.h", "int compute_crc(int x);\n");
+    fx.write(
+        "z_impl.c",
+        "int compute_crc(int x) {\n    int a = x + 1;\n    int b = a * 2;\n    int c = b ^ 3;\n    return c;\n}\n",
+    );
+    let c_out = fx.run(&["search", "compute_crc"]);
+    assert_eq!(file_order(&c_out), vec!["z_impl.c", "a_decl.h"], "{c_out}");
+
+    fx.write(
+        "a_stub.d.ts",
+        "export declare function parseToken(s: string): number;\n",
+    );
+    fx.write(
+        "z_real.ts",
+        "export function parseToken(s: string): number {\n  const a = s.trim();\n  const b = a.length;\n  const c = b + 1;\n  return c;\n}\n",
+    );
+    let ts_out = fx.run(&["search", "parseToken", "--glob", "*.ts"]);
+    assert_eq!(
+        file_order(&ts_out),
+        vec!["z_real.ts", "a_stub.d.ts"],
+        "{ts_out}"
+    );
+
+    fx.write("a_misc.rs", "pub fn x() {\n    http_router();\n}\n");
+    fx.write(
+        "src/http/handler.rs",
+        "pub fn y() {\n    http_router();\n}\n",
+    );
+    fx.write(
+        "src/http/router.rs",
+        "pub fn z() {\n    http_router();\n}\n",
+    );
+    let path_out = fx.run(&["search", "http_router"]);
+    assert_eq!(
+        file_order(&path_out),
+        vec!["src/http/router.rs", "src/http/handler.rs", "a_misc.rs"],
+        "{path_out}"
+    );
+}
+
+#[test]
+fn oversized_paths_and_globs_are_capped_at_100() {
+    let fx = Fx::new("cap-100");
+    fx.write("src/lib.rs", "pub fn ok() {}\n");
+
+    let mut path_args: Vec<String> = vec!["search".into(), "ok".into()];
+    for i in 0..101 {
+        path_args.push(format!("p_{i}"));
+    }
+    let path_refs: Vec<&str> = path_args.iter().map(String::as_str).collect();
+    let path_out = fx.run(&path_refs);
+    assert!(
+        path_out.contains("Too many paths (101; max 100)"),
+        "{path_out}"
+    );
+
+    let mut glob_args: Vec<String> = vec!["search".into(), "ok".into()];
+    for i in 0..101 {
+        glob_args.push("--glob".into());
+        glob_args.push(format!("*.g{i}"));
+    }
+    let glob_refs: Vec<&str> = glob_args.iter().map(String::as_str).collect();
+    let glob_out = fx.run(&glob_refs);
+    assert!(
+        glob_out.contains("Too many globs (101; max 100)"),
+        "{glob_out}"
+    );
+}
+
+#[test]
+fn overflow_emits_dir_distribution_split_test_counts_and_survives_dense_budget() {
+    let fx = Fx::new("overflow-dirs");
+    fx.write("src/single.rs", "pub fn narrow_only_needle() {}\n");
+    let narrow = fx.run(&["search", "narrow_only_needle"]);
+    assert!(
+        !narrow.contains("dirs:"),
+        "narrow query must add 0 bytes:\n{narrow}"
+    );
+    assert!(!narrow.contains("more files"), "{narrow}");
+
+    let dense = "0123456789abcdefABCDEF0123456789".repeat(6);
+    for i in 0..6 {
+        let mut body = String::new();
+        for j in 0..5 {
+            body.push_str(&format!(
+                "pub fn p_{i}_{j}() {{ let _ = (\"ovf_needle\", \"{dense}\"); }}\n"
+            ));
+        }
+        fx.write(&format!("src/p_{i:02}.rs"), &body);
+    }
+    for i in 0..4 {
+        fx.write(
+            &format!("crates/core/src/m_{i:02}.rs"),
+            "pub fn f() { ovf_needle(); ovf_needle(); }\n",
+        );
+    }
+    for i in 0..8 {
+        let mut body = String::new();
+        for j in 0..10 {
+            body.push_str(&format!("#[test] fn t_{i}_{j}() {{ ovf_needle(); }}\n"));
+        }
+        fx.write(&format!("tests/t_{i:02}_test.rs"), &body);
+    }
+    fx.write(
+        "examples/comment_only.rs",
+        "pub fn ex() {\n    // ovf_needle\n}\n",
+    );
+    fx.write("vendor/dep/a.js", "ovf_needle();\n".repeat(20).as_str());
+
+    let out = fx.run(&["search", "ovf_needle", "--budget", "240"]);
+    assert!(
+        out.contains("more files (8 test): "),
+        "non-prod comment-only example file must not be counted as test:\n{out}"
+    );
+    assert!(
+        out.contains("dirs: "),
+        "dirs summary must survive enforce_budget:\n{out}"
+    );
+    let dirs_line = out.lines().find(|l| l.starts_with("dirs: ")).unwrap();
+    let p_src = dirs_line
+        .find("src/")
+        .or_else(|| dirs_line.find("crates/core/"));
+    let p_tests = dirs_line.find("tests/");
+    assert!(
+        p_src.is_some() && p_tests.is_some() && p_src.unwrap() < p_tests.unwrap(),
+        "prod dirs must sort before tests/ despite tests/ having more matches: {dirs_line}"
+    );
+    if let Some(p_vendor) = dirs_line.find("vendor/dep/") {
+        assert!(p_tests.unwrap() < p_vendor, "{dirs_line}");
+    }
+
+    let files_ovf = fx.run(&[
+        "search",
+        "ovf_needle",
+        "--output",
+        "files",
+        "--budget",
+        "140",
+    ]);
+    assert!(
+        !file_order(&files_ovf).is_empty(),
+        "overflowing --output files must keep top-ranked ==> entries:\n{files_ovf}"
+    );
+    assert!(files_ovf.contains("more files"), "{files_ovf}");
+    assert!(files_ovf.contains("dirs: "), "{files_ovf}");
+
+    let ws = speedread::workspace::Workspace::new(vec![fx.dir.clone()], false, false).unwrap();
+    let engine = speedread::engine::Engine::new(ws, speedread::engine::Config::default());
+    let stopped = speedread::search::search(
+        &engine,
+        &speedread::search::SearchRequest {
+            pattern: "ovf_needle".into(),
+            paths: Vec::new(),
+            globs: Vec::new(),
+            literal: false,
+            word: false,
+            case: speedread::search::Case::Smart,
+            context: 0,
+            output: speedread::search::Output::Files,
+            budget: Some(8000),
+            max_matches: 10,
+            ast: false,
+            lang: None,
+            code_only: false,
+        },
+    );
+    assert!(stopped.contains("stopped at 10"), "{stopped}");
+    assert!(
+        stopped.contains("dirs: "),
+        "stopped scan must emit dirs summary:\n{stopped}"
+    );
+}
+
+#[test]
+fn zero_schema_cost_search_diagnostics() {
+    let fx = Fx::new("diag");
+    fx.write(
+        "src/a.rs",
+        "pub fn a() {\n    // only_in_comment\n    let s = \"only_in_comment\";\n    let _ = s;\n}\n",
+    );
+    fx.write("src/b.rs", "pub fn b() {\n    // only_in_comment\n}\n");
+    std::fs::create_dir_all(fx.dir.join("empty_dir")).unwrap();
+
+    let hidden = fx.run(&["search", "--code-only", "only_in_comment"]);
+    assert!(
+        hidden.starts_with("0 code matches (3 matches in 2 files hidden by code_only=true)"),
+        "{hidden}"
+    );
+    assert!(!hidden.starts_with("No matches"), "{hidden}");
+
+    let truly_none = fx.run(&["search", "--code-only", "does_not_exist_zz"]);
+    assert!(
+        truly_none.starts_with("No matches for /does_not_exist_zz/"),
+        "{truly_none}"
+    );
+
+    let bad_glob = fx.run(&["search", "only_in_comment", "--glob", "*.xyz"]);
+    assert!(
+        bad_glob.contains("0 files matched globs [*.xyz]"),
+        "{bad_glob}"
+    );
+
+    let empty_path = fx.run(&["search", "only_in_comment", "empty_dir"]);
+    assert!(
+        empty_path.contains("0 searchable files matched path filter"),
+        "{empty_path}"
+    );
+
+    let lit_alt = fx.run(&["search", "--literal", "pub|fn"]);
+    assert!(lit_alt.starts_with("No matches for /pub|fn/"), "{lit_alt}");
+    assert!(
+        lit_alt.contains("literal=true searches exact text"),
+        "{lit_alt}"
+    );
+
+    let lit_space = fx.run(&["search", "--literal", "pub missing"]);
+    assert!(
+        lit_space.contains("literal=true searches exact text"),
+        "{lit_space}"
+    );
+
+    let lit_plain = fx.run(&["search", "--literal", "zzzz_absent"]);
+    assert!(
+        !lit_plain.contains("literal=true searches exact text"),
+        "{lit_plain}"
+    );
 }

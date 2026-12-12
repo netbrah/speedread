@@ -392,3 +392,21 @@ fn env_override_can_force_the_matches_branch() {
         "K percent shipped as {AUTO_BUDGET_PERCENT}"
     );
 }
+
+#[test]
+fn auto_code_only_reports_hidden_matches_and_narrow_adds_no_dirs_footer() {
+    let fx = Fx::new("auto-diag");
+    fx.write(
+        "src/one.rs",
+        "pub fn one() {\n    // auto_needle_zz\n    let _ = \"auto_needle_zz\";\n}\n",
+    );
+    let hidden = fx.run(&["search", NEEDLE, "--output", "auto", "--code-only"]);
+    assert!(
+        hidden.starts_with("0 code matches (2 matches in 1 file hidden by code_only=true)"),
+        "{hidden}"
+    );
+
+    fx.write("src/two.rs", &funcs(1));
+    let narrow = fx.search("auto");
+    assert!(!narrow.contains("dirs:"), "{narrow}");
+}
