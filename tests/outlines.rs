@@ -965,6 +965,9 @@ import (
 //export ExportedToC
 
 // Pure prose comment.
+
+// Server handles incoming requests.
+// Additional Go godoc line.
 type Server struct{}
 type helper struct{}
 
@@ -1049,6 +1052,14 @@ func TestingHelper() {}
     assert!(elided_contains_line(
         &o.elide_comments,
         line_of("Pure prose comment.")
+    ));
+    assert!(!elided_contains_line(
+        &o.elide_comments,
+        line_of("Server handles incoming requests.")
+    ));
+    assert!(elided_contains_line(
+        &o.elide_comments,
+        line_of("Additional Go godoc line.")
     ));
     assert!(elided_contains_line(
         &o.elide_comments,
@@ -1224,7 +1235,7 @@ export interface SubIface extends PlainIface {}
 
 #[test]
 fn mypy_and_case_insensitive_nolint_directives() {
-    let py_src = "# mypy: ignore-errors\n# plain python prose\ndef f():\n    return 1\n";
+    let py_src = "# mypy: ignore-errors\n# plain python prose\n\ndef f():\n    return 1\n";
     let po = outline_of(LangId::Python, py_src);
     assert_eq!(
         po.span_kind_at(offset_of(py_src, "mypy:")),
@@ -1237,7 +1248,7 @@ fn mypy_and_case_insensitive_nolint_directives() {
     assert!(!elided_contains_line(&po.elide_comments, 0));
     assert!(elided_contains_line(&po.elide_comments, 1));
 
-    let cpp_src = "// NOLINT\n// NOLINTNEXTLINE(modernize-use-auto)\n// regular cpp comment\nint main() { return 0; }\n";
+    let cpp_src = "// NOLINT\n// NOLINTNEXTLINE(modernize-use-auto)\n// regular cpp comment\n\nint main() { return 0; }\n";
     let co = outline_of(LangId::Cpp, cpp_src);
     assert_eq!(
         co.span_kind_at(offset_of(cpp_src, "NOLINT")),
@@ -1254,4 +1265,129 @@ fn mypy_and_case_insensitive_nolint_directives() {
     assert!(!elided_contains_line(&co.elide_comments, 0));
     assert!(!elided_contains_line(&co.elide_comments, 1));
     assert!(elided_contains_line(&co.elide_comments, 2));
+}
+
+#[test]
+fn outline_find_and_suggest_handle_abbreviations_camelcase_and_normalization() {
+    let rs = r#"
+pub mod auth_svc {
+    pub fn parseConfiguration() {}
+    pub fn xml_parser() {}
+    pub fn build_database_transaction() {}
+    pub fn handle_http_request() {}
+    pub fn process_response() {}
+    pub fn initialize_workspace() {}
+    pub fn verify_token() {}
+}
+"#;
+    let o = outline_of(LangId::Rust, rs);
+    assert_eq!(o.find("crate::auth_svc::xml_parser").len(), 1);
+    assert_eq!(o.find("self::auth_svc::xml_parser").len(), 1);
+    assert_eq!(o.find("super::xml_parser").len(), 1);
+    assert_eq!(o.find("auth_svc:xml_parser/2").len(), 1);
+    assert_eq!(o.find("xml_parser/1").len(), 1);
+
+    let s_cfg = o.suggest("parseCfg", 3);
+    assert_eq!(
+        s_cfg.first().map(String::as_str),
+        Some("auth_svc.parseConfiguration"),
+        "{s_cfg:?}"
+    );
+    let s_xml = o.suggest("XMLParser", 3);
+    assert_eq!(
+        s_xml.first().map(String::as_str),
+        Some("auth_svc.xml_parser"),
+        "{s_xml:?}"
+    );
+    let s_mod = o.suggest("auth_svc:parseCfg/2", 3);
+    assert_eq!(
+        s_mod.first().map(String::as_str),
+        Some("auth_svc.parseConfiguration"),
+        "{s_mod:?}"
+    );
+    let s_db = o.suggest("buildDbTxn", 3);
+    assert_eq!(
+        s_db.first().map(String::as_str),
+        Some("auth_svc.build_database_transaction"),
+        "{s_db:?}"
+    );
+    let s_req = o.suggest("handleHttpReq", 3);
+    assert_eq!(
+        s_req.first().map(String::as_str),
+        Some("auth_svc.handle_http_request"),
+        "{s_req:?}"
+    );
+    let s_resp = o.suggest("procResp", 3);
+    assert_eq!(
+        s_resp.first().map(String::as_str),
+        Some("auth_svc.process_response"),
+        "{s_resp:?}"
+    );
+    let s_ws = o.suggest("initWs", 3);
+    assert_eq!(
+        s_ws.first().map(String::as_str),
+        Some("auth_svc.initialize_workspace"),
+        "{s_ws:?}"
+    );
+    let s_tok = o.suggest("verifyTok", 3);
+    assert_eq!(
+        s_tok.first().map(String::as_str),
+        Some("auth_svc.verify_token"),
+        "{s_tok:?}"
+    );
+}
+
+#[test]
+fn c_extern_c_header_and_split_if_else_branch_views_outline_cleanly() {
+    let header = r#"
+#ifndef DEMO_H
+#define DEMO_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct Context {
+    int fd;
+} Context;
+
+int ctx_open(Context *ctx, const char *path);
+void ctx_close(Context *ctx);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
+"#;
+    let ho = outline_of(LangId::C, header);
+    assert_eq!(ho.find("Context").len(), 1, "{:?}", ho.symbols);
+    assert_eq!(ho.find("ctx_open").len(), 1, "{:?}", ho.symbols);
+    assert_eq!(ho.find("ctx_close").len(), 1, "{:?}", ho.symbols);
+
+    let split_sig = r#"
+#if defined(USE_FAST)
+int compute(int a, int b)
+#else
+int compute(int a, int b, int flags)
+#endif
+{
+    return a + b;
+}
+
+#ifdef PLATFORM_A
+void init_platform_a(void) {
+#else
+void init_platform_b(void) {
+#endif
+    int x = 1;
+    (void)x;
+}
+"#;
+    let so = outline_of(LangId::C, split_sig);
+    let computes = so.find("compute");
+    assert_eq!(computes.len(), 2, "{:?}", so.symbols);
+    assert_ne!(so.symbols[computes[0]].def, so.symbols[computes[1]].def);
+    assert_eq!(so.find("init_platform_a").len(), 1, "{:?}", so.symbols);
+    assert_eq!(so.find("init_platform_b").len(), 1, "{:?}", so.symbols);
 }

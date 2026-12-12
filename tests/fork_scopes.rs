@@ -369,3 +369,326 @@ fn mcp_schema_offers_scopes() {
     drop(stdin);
     let _ = child.wait();
 }
+
+#[test]
+fn else_enrichment_negates_conditions_and_flips_comparisons() {
+    use speedread::context::{
+        ScopeIndex, flip_comparison, format_scope_line, push_scope_line, scope_entries,
+    };
+    use speedread::lang::LangId;
+    use speedread::outline::parse_outline_with_tree;
+    use speedread::source::{Source, Stamp};
+
+    assert_eq!(flip_comparison("cond"), "!cond");
+    assert_eq!(flip_comparison("!x"), "x");
+    assert_eq!(flip_comparison("a != b"), "a == b");
+    assert_eq!(flip_comparison("a == b"), "a != b");
+    assert_eq!(flip_comparison("a < b"), "a >= b");
+    assert_eq!(flip_comparison("a <= b"), "a > b");
+    assert_eq!(flip_comparison("a > b"), "a <= b");
+    assert_eq!(flip_comparison("a >= b"), "a < b");
+    assert_eq!(flip_comparison("a === b"), "a !== b");
+    assert_eq!(flip_comparison("y in seen"), "y not in seen");
+    assert_eq!(flip_comparison("a && b"), "!(a && b)");
+    assert_eq!(flip_comparison("café == 1"), "café != 1");
+    assert_eq!(
+        flip_comparison("size_of::<T>() == 0"),
+        "size_of::<T>() != 0"
+    );
+    assert_eq!(flip_comparison("x.is::<Foo>()"), "!x.is::<Foo>()");
+    assert_eq!(flip_comparison("ptr->len > 0"), "ptr->len <= 0");
+    assert_eq!(flip_comparison("x: &'static str"), "!(x: &'static str)");
+    assert_eq!(flip_comparison("s == &'static str"), "s != &'static str");
+    assert_eq!(flip_comparison("0 < x < 10"), "!(0 < x < 10)");
+    assert_eq!(flip_comparison("c ? a == b : d"), "!(c ? a == b : d)");
+
+    let cases = [
+        (
+            "demo.rs",
+            LangId::Rust,
+            "fn f(cond: bool) {\n    if cond {\n        a();\n    } else {\n        hit();\n    }\n}\n",
+            "    } else (!cond) {",
+        ),
+        (
+            "turbofish.rs",
+            LangId::Rust,
+            "fn f<T>() {\n    if size_of::<T>() == 0 {\n        a();\n    } else {\n        hit();\n    }\n}\n",
+            "    } else (size_of::<T>() != 0) {",
+        ),
+        (
+            "unicode.rs",
+            LangId::Rust,
+            "fn f(café: i32) {\n    if café == 1 {\n        a();\n    } else {\n        hit();\n    }\n}\n",
+            "    } else (café != 1) {",
+        ),
+        (
+            "nested.rs",
+            LangId::Rust,
+            "fn f(a: bool, b: bool) {\n    if a {\n        if b {\n            x();\n        } else {\n            hit();\n        }\n    }\n}\n",
+            "        } else (!b) {",
+        ),
+        (
+            "cmp.ts",
+            LangId::TypeScript,
+            "function f(a: number, b: number) {\n  if (a != b) {\n    x();\n  } else {\n    hit();\n  }\n}\n",
+            "  } else (a == b) {",
+        ),
+        (
+            "ternary.ts",
+            LangId::TypeScript,
+            "function f(c: boolean, a: number, b: number, d: boolean) {\n  if (c ? a == b : d) {\n    x();\n  } else {\n    hit();\n  }\n}\n",
+            "  } else (!(c ? a == b : d)) {",
+        ),
+        (
+            "cmp.go",
+            LangId::Go,
+            "package p\nfunc f(a, b int) {\n\tif a < b {\n\t\tx()\n\t} else {\n\t\thit()\n\t}\n}\n",
+            "\t} else (a >= b) {",
+        ),
+        (
+            "cmp.py",
+            LangId::Python,
+            "def f(x):\n    if not x:\n        a()\n    else:\n        hit()\n",
+            "    else (x):",
+        ),
+        (
+            "chained.py",
+            LangId::Python,
+            "def f(x):\n    if 0 < x < 10:\n        a()\n    else:\n        hit()\n",
+            "    else (!(0 < x < 10)):",
+        ),
+        (
+            "cmp.swift",
+            LangId::Swift,
+            "func f(ready: Bool) {\n    if ready {\n        a()\n    } else {\n        hit()\n    }\n}\n",
+            "    } else (!ready) {",
+        ),
+    ];
+
+    for (name, lang, code, expected_else) in cases {
+        let src = Source::from_bytes(
+            PathBuf::from(name),
+            code.as_bytes().to_vec(),
+            Stamp {
+                len: code.len() as u64,
+                mtime_ns: 0,
+                ino: 0,
+                dev: 0,
+            },
+        );
+        let (outline, tree) = parse_outline_with_tree(lang, &src.data, &src.lines).unwrap();
+        let tree = tree.unwrap();
+        let index = ScopeIndex::build(&tree);
+        let hit_row = code.lines().position(|l| l.contains("hit(")).unwrap() as u32;
+        let entries = scope_entries(&index, &src, Some(&outline), hit_row);
+        let else_entry = entries
+            .iter()
+            .find(|e| e.text.as_deref() == Some(expected_else));
+        assert!(
+            else_entry.is_some(),
+            "{name}: expected {expected_else:?}, got {entries:?}"
+        );
+        let else_row = else_entry.unwrap().row;
+        assert_eq!(
+            format_scope_line(&index, &src, else_row).as_deref(),
+            Some(expected_else)
+        );
+        let mut rendered = String::new();
+        push_scope_line(&mut rendered, &index, &src, else_row, true, 300);
+        assert_eq!(rendered, format!("{}\t{expected_else}\n", else_row + 1));
+    }
+
+    let else_if_cases = [
+        (
+            "chain.rs",
+            LangId::Rust,
+            "fn f(a: bool, b: bool) {\n    if a {\n        x();\n    } else if b {\n        y();\n    } else {\n        hit();\n    }\n}\n",
+        ),
+        (
+            "chain.ts",
+            LangId::TypeScript,
+            "function f(a: boolean, b: boolean) {\n  if (a) {\n    x();\n  } else if (b) {\n    y();\n  } else {\n    hit();\n  }\n}\n",
+        ),
+        (
+            "chain.go",
+            LangId::Go,
+            "package p\nfunc f(a, b bool) {\n\tif a {\n\t\tx()\n\t} else if b {\n\t\ty()\n\t} else {\n\t\thit()\n\t}\n}\n",
+        ),
+        (
+            "chain.py",
+            LangId::Python,
+            "def f(a, b):\n    if a:\n        x()\n    elif b:\n        y()\n    else:\n        hit()\n",
+        ),
+        (
+            "chain.swift",
+            LangId::Swift,
+            "func f(a: Bool, b: Bool) {\n    if a {\n        x()\n    } else if b {\n        y()\n    } else {\n        hit()\n    }\n}\n",
+        ),
+    ];
+    for (name, lang, code) in else_if_cases {
+        let src = Source::from_bytes(
+            PathBuf::from(name),
+            code.as_bytes().to_vec(),
+            Stamp {
+                len: code.len() as u64,
+                mtime_ns: 0,
+                ino: 0,
+                dev: 0,
+            },
+        );
+        let (outline, tree) = parse_outline_with_tree(lang, &src.data, &src.lines).unwrap();
+        let tree = tree.unwrap();
+        let index = ScopeIndex::build(&tree);
+        let hit_row = code.lines().position(|l| l.contains("hit(")).unwrap() as u32;
+        let entries = scope_entries(&index, &src, Some(&outline), hit_row);
+        assert!(
+            entries.iter().all(|e| e.text.is_none()),
+            "{name}: else-if chain must not label final else with partial negation: {entries:?}"
+        );
+    }
+}
+
+#[test]
+fn preceding_sibling_early_exit_guards_appear_in_scopes_across_languages() {
+    let fx = Fx::new("guards");
+    fx.write(
+        "src/handler.go",
+        concat!(
+            "package p\n",
+            "func Handle(req int) error {\n",
+            "\tres, err := fetch(req)\n",
+            "\tif err != nil {\n",
+            "\t\treturn err\n",
+            "\t}\n",
+            "\tprocess(res)\n",
+            "\treturn nil\n",
+            "}\n",
+        ),
+    );
+    fx.write(
+        "src/guard.rs",
+        concat!(
+            "pub fn run(ok: bool, opt: Option<i32>) -> i32 {\n",
+            "    if !ok {\n",
+            "        return 0;\n",
+            "    }\n",
+            "    let Some(val) = opt else { return 0; };\n",
+            "    compute_val(val)\n",
+            "}\n",
+        ),
+    );
+    fx.write(
+        "src/guard.ts",
+        concat!(
+            "export function handle(ok: boolean) {\n",
+            "  if (!ok) return;\n",
+            "  deliver();\n",
+            "}\n",
+        ),
+    );
+    fx.write(
+        "src/guard.py",
+        concat!(
+            "def handle(ok):\n",
+            "    if not ok:\n",
+            "        return\n",
+            "    deliver()\n",
+        ),
+    );
+    fx.write(
+        "src/guard_if.rs",
+        concat!(
+            "pub fn run(ok: bool) -> i32 {\n",
+            "    if !ok {\n",
+            "        return 0;\n",
+            "    }\n",
+            "    proceed()\n",
+            "}\n",
+        ),
+    );
+    fx.write(
+        "src/guard.swift",
+        concat!(
+            "func handle(user: User?) {\n",
+            "    guard let user else { return }\n",
+            "    deliver(user)\n",
+            "}\n",
+            "func check(ok: Bool) {\n",
+            "    if !ok {\n",
+            "        return\n",
+            "    }\n",
+            "    proceed()\n",
+            "}\n",
+        ),
+    );
+    fx.write(
+        "src/no_leak.go",
+        concat!(
+            "package p\n",
+            "func Run(a, b bool) {\n",
+            "\tif a {\n",
+            "\t\tif !b {\n",
+            "\t\t\treturn\n",
+            "\t\t}\n",
+            "\t\tinside()\n",
+            "\t}\n",
+            "\toutside()\n",
+            "}\n",
+        ),
+    );
+
+    let go_out = fx.run(&[
+        "search",
+        "process\\(",
+        "src/handler.go",
+        "--output",
+        "scopes",
+    ]);
+    assert!(go_out.contains("4\t\tif err != nil {"), "{go_out}");
+
+    let rs_out = fx.run(&[
+        "search",
+        "compute_val",
+        "src/guard.rs",
+        "--output",
+        "scopes",
+    ]);
+    assert!(
+        rs_out.contains("5\t    let Some(val) = opt else { return 0; };"),
+        "{rs_out}"
+    );
+
+    let ts_out = fx.run(&["search", "deliver", "src/guard.ts", "--output", "scopes"]);
+    assert!(ts_out.contains("2\t  if (!ok) return;"), "{ts_out}");
+
+    let py_out = fx.run(&["search", "deliver", "src/guard.py", "--output", "scopes"]);
+    assert!(py_out.contains("2\t    if not ok:"), "{py_out}");
+
+    let rs_if_out = fx.run(&["search", "proceed", "src/guard_if.rs", "--output", "scopes"]);
+    assert!(rs_if_out.contains("2\t    if !ok {"), "{rs_if_out}");
+
+    let sw_out = fx.run(&["search", "deliver", "src/guard.swift", "--output", "scopes"]);
+    assert!(
+        sw_out.contains("2\t    guard let user else { return }"),
+        "{sw_out}"
+    );
+    let sw_if_out = fx.run(&["search", "proceed", "src/guard.swift", "--output", "scopes"]);
+    assert!(sw_if_out.contains("6\t    if !ok {"), "{sw_if_out}");
+
+    let inside_out = fx.run(&[
+        "search",
+        "inside\\(",
+        "src/no_leak.go",
+        "--output",
+        "scopes",
+    ]);
+    assert!(inside_out.contains("4\t\t\tif !b {"), "{inside_out}");
+    let outside_out = fx.run(&[
+        "search",
+        "outside\\(",
+        "src/no_leak.go",
+        "--output",
+        "scopes",
+    ]);
+    assert!(!outside_out.contains("if !b"), "{outside_out}");
+}

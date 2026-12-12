@@ -932,3 +932,128 @@ fn banners_are_elided_and_multiline_docblocks_keep_summary_line() {
     assert!(!edge_cp.contains("Continuation line"), "{edge_cp}");
     assert_valid_elided_partition(&edge_src, 0, edge_last, &edge_cp);
 }
+
+#[test]
+fn go_godoc_python_hash_and_ts_slash_symbol_headers_keep_summary_line() {
+    let go_text = concat!(
+        "// Floating file prose comment line one describing history.\n",
+        "// Floating file prose comment line two describing history.\n",
+        "\n",
+        "package demo\n",
+        "\n",
+        "// ServeHTTP dispatches incoming requests to matching handlers.\n",
+        "// Additional godoc continuation detail line one explaining retries.\n",
+        "// Additional godoc continuation detail line two explaining timeouts.\n",
+        "func ServeHTTP(code int) int {\n",
+        "\t// Internal body comment line one explaining local branch.\n",
+        "\t// Internal body comment line two explaining fallback value.\n",
+        "\tx := code + 1\n",
+        "\treturn x\n",
+        "}\n",
+    );
+    let go_src = make_source("serve.go", go_text);
+    let go_o = outline_for(&go_src);
+    let go_last = go_src.line_count() - 1;
+    let go_cp = compact_skeleton(&go_src, &go_o, 0, go_last, true);
+    assert!(
+        go_cp.contains("// ServeHTTP dispatches incoming requests to matching handlers."),
+        "{go_cp}"
+    );
+    assert!(!go_cp.contains("Additional godoc continuation"), "{go_cp}");
+    assert!(!go_cp.contains("Floating file prose"), "{go_cp}");
+    assert!(!go_cp.contains("Internal body comment"), "{go_cp}");
+    assert_valid_elided_partition(&go_src, 0, go_last, &go_cp);
+
+    let py_text = concat!(
+        "# Floating Python prose line one describing module history.\n",
+        "# Floating Python prose line two describing module history.\n",
+        "\n",
+        "# Compute weighted score for incoming items.\n",
+        "# Continuation header detail line one explaining edge cases.\n",
+        "# Continuation header detail line two explaining scaling.\n",
+        "def score(items):\n",
+        "    # Body comment explaining loop invariant.\n",
+        "    # Second body comment line explaining accumulation.\n",
+        "    total = 0\n",
+        "    for item in items:\n",
+        "        total += item\n",
+        "    return total\n",
+        "\n",
+        "# Format decorated output string for display.\n",
+        "# Extra decorated header continuation detail line one.\n",
+        "@staticmethod\n",
+        "def render(val):\n",
+        "    # Body comment inside decorated function.\n",
+        "    return str(val)\n",
+    );
+    let py_src = make_source("score.py", py_text);
+    let py_o = outline_for(&py_src);
+    let py_last = py_src.line_count() - 1;
+    let py_cp = compact_skeleton(&py_src, &py_o, 0, py_last, true);
+    assert!(
+        py_cp.contains("# Compute weighted score for incoming items."),
+        "{py_cp}"
+    );
+    assert!(!py_cp.contains("Continuation header detail"), "{py_cp}");
+    assert!(
+        py_cp.contains("# Format decorated output string for display."),
+        "{py_cp}"
+    );
+    assert!(
+        !py_cp.contains("Extra decorated header continuation"),
+        "{py_cp}"
+    );
+    assert!(!py_cp.contains("Floating Python prose"), "{py_cp}");
+    assert!(!py_cp.contains("Body comment"), "{py_cp}");
+    assert_valid_elided_partition(&py_src, 0, py_last, &py_cp);
+
+    let ts_text = concat!(
+        "// Floating TS prose line one explaining old design.\n",
+        "// Floating TS prose line two explaining old design.\n",
+        "\n",
+        "// Parse webhook payload and verify HMAC signature.\n",
+        "// Continuation TS header line one explaining clock skew.\n",
+        "// Continuation TS header line two explaining replay window.\n",
+        "export function parseWebhook(raw: string): string {\n",
+        "  // Body comment inside parseWebhook.\n",
+        "  const trimmed = raw.trim();\n",
+        "  return trimmed;\n",
+        "}\n",
+    );
+    let ts_src = make_source("webhook.ts", ts_text);
+    let ts_o = outline_for(&ts_src);
+    let ts_last = ts_src.line_count() - 1;
+    let ts_cp = compact_skeleton(&ts_src, &ts_o, 0, ts_last, true);
+    assert!(
+        ts_cp.contains("// Parse webhook payload and verify HMAC signature."),
+        "{ts_cp}"
+    );
+    assert!(!ts_cp.contains("Continuation TS header"), "{ts_cp}");
+    assert!(!ts_cp.contains("Floating TS prose"), "{ts_cp}");
+    assert!(!ts_cp.contains("Body comment inside"), "{ts_cp}");
+    assert_valid_elided_partition(&ts_src, 0, ts_last, &ts_cp);
+
+    let rs_text = concat!(
+        "// Compute checksum across frame bytes.\n",
+        "// Continuation Rust header detail line one.\n",
+        "// Continuation Rust header detail line two.\n",
+        "#[inline]\n",
+        "pub fn checksum(buf: &[u8]) -> u32 {\n",
+        "    let mut acc = 0u32;\n",
+        "    for &b in buf {\n",
+        "        acc = acc.wrapping_add(b as u32);\n",
+        "    }\n",
+        "    acc\n",
+        "}\n",
+    );
+    let rs_src = make_source("checksum.rs", rs_text);
+    let rs_o = outline_for(&rs_src);
+    let rs_last = rs_src.line_count() - 1;
+    let rs_cp = compact_skeleton(&rs_src, &rs_o, 0, rs_last, true);
+    assert!(
+        rs_cp.contains("// Compute checksum across frame bytes."),
+        "{rs_cp}"
+    );
+    assert!(!rs_cp.contains("Continuation Rust header"), "{rs_cp}");
+    assert_valid_elided_partition(&rs_src, 0, rs_last, &rs_cp);
+}

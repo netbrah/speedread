@@ -858,11 +858,14 @@ mod tests {
     fn single_line_short_comment_kept_and_long_comment_elided() {
         let text = concat!(
             "// hi\n",
+            "\n",
             "pub fn a() -> i32 { 1 }\n",
             "// This standalone explanation describes the invariant in unnecessary length.\n",
+            "\n",
             "pub fn b() -> i32 { 2 }\n",
             "// two-line prose A\n",
             "// two-line prose B\n",
+            "\n",
             "pub fn c() -> i32 { 3 }\n",
         );
         let src = make_source("sample.rs", text);
@@ -870,9 +873,9 @@ mod tests {
         let last = src.line_count() - 1;
         let compact = compact_skeleton(&src, &outline, 0, last, true);
         assert!(compact.contains("1\t// hi\n"), "{compact}");
-        assert!(compact.contains("3-3\t⋯\n"), "{compact}");
+        assert!(compact.contains("4-4\t⋯\n"), "{compact}");
         assert!(!compact.contains("unnecessary length"), "{compact}");
-        assert!(compact.contains("5-6\t⋯\n"), "{compact}");
+        assert!(compact.contains("7-8\t⋯\n"), "{compact}");
         assert!(!compact.contains("two-line prose"), "{compact}");
     }
 
@@ -887,6 +890,7 @@ mod tests {
             "// SAFETY: must never be bridged or elided\n",
             "\n",
             "// Prose block three is long enough to elide cleanly.\n",
+            "\n",
             "pub fn run() {}\n",
         );
         let src = make_source("bridge.rs", text);

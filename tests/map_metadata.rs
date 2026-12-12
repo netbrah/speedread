@@ -714,3 +714,26 @@ fn dot_directories_stay_collapsed_and_sort_after_source_unless_explicitly_target
         "exclude-only glob must not auto-expand dot-dirs:\n{neg_glob_out}"
     );
 }
+
+#[test]
+fn facade_files_stay_visible_under_max_files_and_pnpm_workspace_marker_renders() {
+    let fx = Fx::new("facade-and-pnpm");
+    fx.write(
+        "pnpm-workspace.yaml",
+        "packages:\n  - 'packages/*'\n  - 'apps/*'\n",
+    );
+    for i in 1..=18 {
+        fx.write(
+            &format!("crates/core/a{i:02}.rs"),
+            &format!("pub fn f{i}() {{}}\n"),
+        );
+    }
+    fx.write("crates/core/lib.rs", "pub mod a01;\n");
+    fx.write("crates/core/mod.rs", "pub mod a02;\n");
+
+    let out = fx.map_with(false, None, Some(6000));
+    assert!(out.contains("[pnpm workspace]"), "{out}");
+    assert!(out.contains("lib.rs"), "{out}");
+    assert!(out.contains("mod.rs"), "{out}");
+    assert!(out.contains("⋯ 6 files more (.rs 6)"), "{out}");
+}
