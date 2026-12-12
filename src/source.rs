@@ -22,7 +22,7 @@ pub const MAX_IN_MEMORY: u64 = 64 << 20;
 /// Files larger than this are not parsed for outlines.
 pub const MAX_PARSE: usize = 8 << 20;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Stamp {
     pub len: u64,
     pub mtime_ns: i128,
