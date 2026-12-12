@@ -2,6 +2,17 @@
 
 Notable changes by release. Before 1.0, minor versions may change tool arguments and output formats.
 
+## Fork (`netbrah/speedread`, on upstream `37abea2`) — 0.2.2-netbrah.1
+
+Release notes: [docs/releases/v0.2.2-netbrah.1.md](docs/releases/v0.2.2-netbrah.1.md). Full GitHub release (not a pre-release).
+
+- `outline` and `render` (Phases 1 and 5): extracts Tier-1 language metadata (`is_public`, `is_test`, attributes/`cfg`, container types, `module_doc`) and AST span kinds (`Comment`, `DirectiveComment`, `String`, `Import`, `ReExport`) for Rust, TypeScript/JS, Python, and Go. `compact_skeleton` elides non-directive comments AST-exact and trims multi-line `///`, `//!`, `/**`, and `/*!` docblocks to their first summary line without dropping compiler or linter directives.
+- `search` (Phase 2): adds definition-first ranking (`[def]`, `[test]`, `[cfg(...)]`, and full container headers), tags comment, string, import, and re-export hits, and adds AST-backed `code_only` filtering at zero extra MCP schema tokens.
+- `map` (Phase 3): orders public and exported symbols first under `symbols=true`, surfaces first-line module docs and package/worktree badges (`Cargo.toml`, `package.json`, `go.mod`, `pyproject.toml`, linked git worktree branch), collapses dot-directories and sorts regular source directories ahead of non-source and dot-directories.
+- `structured` and `read` (Phase 4): summarizes large TOML, JSON, and YAML files as typed schema shapes under tight budgets and collapses repetitive log/JSON blocks while preserving error lines.
+- Markdown progressive disclosure (Phase 6): annotates collapsed `[skeleton]` and `[outline]` sections with inline local links (including backtick paths, directory targets, and workspace-root resolution), resolves slug anchors, and compacts Markdown `trace` (`callees`/`refs`) into `L<n> [<Heading>] -> <target>` rows while keeping `Mode::Full` reads free of redundant link trailers.
+- Plugin and evals: adds Antigravity `--budget 2800 --max-budget 3200` defaults in `plugins/speedread-netbrah/mcp_config.json`, refines `rules/speedread.md`, adds the zero-dependency `.agents/skills/verify-evals/` formal verification suite (18 properties), and hardens `evals/agy_eval.py` with full host global-plugin shadowing and paired task-clustered bootstrap CIs.
+
 ## Fork (`netbrah/speedread`, on upstream `37abea2`) — 0.2.1-netbrah.2
 
 Release notes: [docs/releases/v0.2.1-netbrah.2.md](docs/releases/v0.2.1-netbrah.2.md). Full GitHub release (not a pre-release).
