@@ -1093,7 +1093,21 @@ fn file_id(path: &Path) -> Option<FileId> {
     }
 }
 
-const MAX_GLOB_FILES: usize = 200;
+const MAX_TARGETS: usize = 100;
+const MAX_TOTAL_FILES: usize = 200;
+const MAX_SYMBOL_LOOKUPS: usize = 16;
+
+enum Resolved {
+    Files {
+        files: Vec<PathBuf>,
+        note: Option<String>,
+        many: bool,
+        is_glob: bool,
+    },
+    Dir(PathBuf),
+    Symbol(String),
+    Error(String),
+}
 
 pub fn read(e: &Engine, req: &ReadRequest) -> String {
     let mut out = read_request(e, req);
@@ -1102,26 +1116,15 @@ pub fn read(e: &Engine, req: &ReadRequest) -> String {
 }
 
 fn read_request(e: &Engine, req: &ReadRequest) -> String {
-    let budget = e.budget(req.budget);
-    let numbers = req.numbers;
+    let (budget, numbers) = (e.budget(req.budget), req.numbers);
     let ctx = Ctx { e, mode: req.mode };
     if req.targets.is_empty() {
         return "No targets. Pass e.g. [\"src/main.rs\", \"src/lib.rs#Parser\", \"README.md:1-40\"].\n".to_string();
     }
-    let exists = |s: &str| e.ws.join(s).exists();
-    let parsed: Vec<Target> = req
-        .targets
-        .iter()
-        .map(|t| parse_target(t, &exists))
-        .collect();
-
-    // Resolve paths in parallel; deduplicate before warming caches (read + parse).
-    enum Resolved {
-        Files(Vec<PathBuf>, Option<String>, usize),
-        Dir(PathBuf),
-        Symbol(String),
-        Error(String),
-    }
+    let parsed = match prepare_targets(e, &req.targets) {
+        Ok(p) => p,
+        Err(msg) => return msg,
+    };
     let mut resolved: Vec<Resolved> = parsed
         .par_iter()
         .map(|t| match &t.path {
@@ -1130,43 +1133,41 @@ fn read_request(e: &Engine, req: &ReadRequest) -> String {
                 _ => Resolved::Error("bad target\n".into()),
             },
             Some(p) if is_glob(p) && !e.ws.join(p).exists() => match expand_glob(e, p) {
-                Ok((files, total)) if !files.is_empty() => Resolved::Files(files, None, total),
+                Ok((files, total)) if !files.is_empty() => Resolved::Files {
+                    files,
+                    note: None,
+                    many: total > 1,
+                    is_glob: true,
+                },
                 Ok(_) => Resolved::Error(format!("==> {p}: no files match\n")),
                 Err(msg) => Resolved::Error(msg),
             },
             Some(p) => match resolve_or_suggest(e, p) {
-                Ok((path, note)) if path.is_dir() => {
-                    let _ = note;
-                    Resolved::Dir(path)
-                }
-                Ok((path, note)) => Resolved::Files(vec![path], note, 1),
+                Ok((path, _)) if path.is_dir() => Resolved::Dir(path),
+                Ok((path, note)) => Resolved::Files {
+                    files: vec![path],
+                    note,
+                    many: false,
+                    is_glob: false,
+                },
                 Err(msg) => Resolved::Error(msg),
             },
         })
         .collect();
-    let mut seen = HashSet::new();
-    for (r, t) in resolved.iter_mut().zip(&parsed) {
-        if let Resolved::Files(files, _, _) = r {
-            files.truncate(MAX_GLOB_FILES);
-            files.retain(|path| {
-                // Failed metadata must still reach file_items for its error message.
-                file_id(path).is_none_or(|id| seen.insert((id, t.sel.clone(), t.since)))
-            });
-        }
-    }
+    let capped_files = dedup_and_cap_files(&mut resolved, &parsed);
     let target_count = resolved
         .iter()
-        .filter(|r| !matches!(r, Resolved::Files(files, _, _) if files.is_empty()))
+        .filter(|r| !matches!(r, Resolved::Files { files, .. } if files.is_empty()))
         .count();
     let per_target = budget / target_count.max(1);
     let warm: Vec<(&PathBuf, bool)> = resolved
         .iter()
         .zip(&parsed)
         .filter_map(|(r, t)| match r {
-            Resolved::Files(f, _, _) => Some(f.iter().take(MAX_GLOB_FILES).map(move |p| {
+            Resolved::Files { files, .. } => Some(files.iter().map(move |p| {
                 (
                     p,
-                    !matches!(t.sel, Sel::Whole | Sel::Lines(..)) || f.len() > 1,
+                    !matches!(t.sel, Sel::Whole | Sel::Lines(..)) || files.len() > 1,
                 )
             })),
             _ => None,
@@ -1191,9 +1192,10 @@ fn read_request(e: &Engine, req: &ReadRequest) -> String {
                 items.push(Item::text(text, 2));
             }
             Resolved::Symbol(name) => items.extend(workspace_symbol(&ctx, &name)),
-            Resolved::Files(files, note, total) => {
-                let many = total > 1;
-                for p in files.iter().take(MAX_GLOB_FILES) {
+            Resolved::Files {
+                files, note, many, ..
+            } => {
+                for p in &files {
                     let disp = e.ws.display(p);
                     let mut its = ctx.file_items(p, disp, &t.sel, t.since, note.clone());
                     if many {
@@ -1203,17 +1205,17 @@ fn read_request(e: &Engine, req: &ReadRequest) -> String {
                     }
                     items.extend(its);
                 }
-                if total > MAX_GLOB_FILES {
-                    items.push(Item::text(
-                        format!(
-                            "… {} more files match; narrow the glob\n",
-                            thousands(total - MAX_GLOB_FILES)
-                        ),
-                        2,
-                    ));
-                }
             }
         }
+    }
+    if capped_files > 0 {
+        items.push(Item::text(
+            format!(
+                "… {} more files match (at most {MAX_TOTAL_FILES} files per read; narrow the globs or split the batch)\n",
+                thousands(capped_files)
+            ),
+            2,
+        ));
     }
     fit(e, &mut items, budget, numbers);
     let item_costs: Vec<usize> = items
@@ -1366,28 +1368,106 @@ fn fit(e: &Engine, items: &mut [Item], budget: usize, numbers: bool) {
     if costs.iter().sum::<usize>() <= budget {
         return;
     }
-    // Fair shares, smallest first. An item whose share can't hold a
-    // meaningful excerpt is omitted and listed in one summary line instead.
     const MIN_ITEM: usize = 80;
     let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by_key(|&i| costs[i]);
+    order.sort_by_key(|&i| (Reverse(items[i].tier), costs[i]));
     let mut remaining = budget.saturating_sub(60);
-    let mut left = items.len();
-    for i in order {
-        let share = remaining / left.max(1);
-        let alloc = if costs[i] <= share {
-            costs[i]
-        } else if share >= MIN_ITEM {
-            share
-        } else {
-            0
-        };
-        if alloc < costs[i] {
-            items[i].limit = Some(alloc);
+    let mut start = 0;
+    while start < order.len() {
+        let tier = items[order[start]].tier;
+        let mut end = start + 1;
+        while end < order.len() && items[order[end]].tier == tier {
+            end += 1;
         }
-        remaining = remaining.saturating_sub(alloc);
-        left -= 1;
+        let mut left = end - start;
+        let mut any_omitted = false;
+        for &i in &order[start..end] {
+            let share = remaining / left.max(1);
+            let alloc = if costs[i] <= share {
+                costs[i]
+            } else if share >= MIN_ITEM {
+                share
+            } else {
+                any_omitted = true;
+                0
+            };
+            if alloc < costs[i] {
+                items[i].limit = Some(alloc);
+            }
+            remaining = remaining.saturating_sub(alloc);
+            left -= 1;
+        }
+        if any_omitted {
+            remaining = 0;
+        }
+        start = end;
     }
+}
+
+fn prepare_targets(e: &Engine, targets: &[String]) -> Result<Vec<Target>, String> {
+    let mut seen_raw = HashSet::with_capacity(targets.len().min(MAX_TARGETS + 1));
+    let raw: Vec<&str> = targets
+        .iter()
+        .map(String::as_str)
+        .filter(|t| seen_raw.insert(*t))
+        .collect();
+    if raw.len() > MAX_TARGETS {
+        return Err(format!(
+            "{} targets in one read; at most {MAX_TARGETS} (split the batch)\n",
+            raw.len()
+        ));
+    }
+    let exists = |s: &str| e.ws.join(s).exists();
+    let parsed: Vec<Target> = raw.iter().map(|t| parse_target(t, &exists)).collect();
+    let symbol_lookups = parsed
+        .iter()
+        .filter(|t| t.path.is_none() && matches!(t.sel, Sel::Symbol(_)))
+        .count();
+    if symbol_lookups > MAX_SYMBOL_LOOKUPS {
+        return Err(format!(
+            "{symbol_lookups} workspace-wide #Symbol lookups in one read; at most {MAX_SYMBOL_LOOKUPS} (split the batch or pass path#Symbol)\n"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn keep_unseen_or_unstatable(
+    seen: &mut HashSet<(FileId, Sel, Option<u64>)>,
+    path: &Path,
+    target: &Target,
+) -> bool {
+    file_id(path).is_none_or(|id| seen.insert((id, target.sel.clone(), target.since)))
+}
+
+fn dedup_and_cap_files(resolved: &mut [Resolved], parsed: &[Target]) -> usize {
+    let explicit_count = resolved
+        .iter()
+        .filter(|r| matches!(r, Resolved::Files { is_glob: false, .. }))
+        .count();
+    let mut glob_room = MAX_TOTAL_FILES.saturating_sub(explicit_count);
+    let mut seen = HashSet::new();
+    let mut capped_files = 0usize;
+    for (r, t) in resolved.iter_mut().zip(parsed) {
+        if let Resolved::Files { files, is_glob, .. } = r {
+            if *is_glob {
+                let mut kept = Vec::new();
+                for (idx, path) in files.iter().enumerate() {
+                    if kept.len() >= glob_room {
+                        capped_files += files.len() - idx;
+                        break;
+                    }
+                    if keep_unseen_or_unstatable(&mut seen, path, t) {
+                        kept.push(path.clone());
+                    }
+                }
+                glob_room -= kept.len();
+                *files = kept;
+            } else {
+                files.retain(|path| keep_unseen_or_unstatable(&mut seen, path, t));
+            }
+        }
+    }
+    capped_files
 }
 
 fn item_token_estimate(e: &Engine, it: &mut Item, numbers: bool) -> usize {
@@ -3735,5 +3815,219 @@ mod tests {
         let c = normalize_sig(b"2026-11-18T10:06:00Z PANIC worker thread died");
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn repeated_identical_targets_dedup_before_cap_and_read_once() {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("a.rs"), "pub fn solo() -> i32 { 42 }\n").unwrap();
+        let e = test_engine(dir.path());
+        let single = batch(&e, &["a.rs"], 2000);
+        let repeated = vec!["a.rs"; 250];
+        let out = batch(&e, &repeated, 2000);
+        assert_eq!(out, single);
+        assert_eq!(out.matches("==> a.rs").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn batch_caps_reject_excess_distinct_targets_and_workspace_symbols() {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("a.rs"), "pub fn s0() {}\n").unwrap();
+        let e = test_engine(dir.path());
+
+        let too_many: Vec<String> = (0..101).map(|i| format!("f{i}.rs")).collect();
+        let out = read_request(
+            &e,
+            &ReadRequest {
+                targets: too_many,
+                mode: Mode::Auto,
+                budget: Some(4000),
+                numbers: true,
+            },
+        );
+        assert!(out.contains("101 targets"), "{out}");
+        assert!(out.contains("at most 100"), "{out}");
+
+        let too_many_syms: Vec<String> = (0..17).map(|i| format!("#Sym{i}")).collect();
+        let out_syms = read_request(
+            &e,
+            &ReadRequest {
+                targets: too_many_syms,
+                mode: Mode::Auto,
+                budget: Some(4000),
+                numbers: true,
+            },
+        );
+        assert!(out_syms.contains("17 workspace-wide #Symbol"), "{out_syms}");
+        assert!(out_syms.contains("at most 16"), "{out_syms}");
+
+        let ok_syms: Vec<String> = (0..16).map(|i| format!("#Sym{i}")).collect();
+        let out_ok = read_request(
+            &e,
+            &ReadRequest {
+                targets: ok_syms,
+                mode: Mode::Auto,
+                budget: Some(4000),
+                numbers: true,
+            },
+        );
+        assert!(!out_ok.contains("at most 16"), "{out_ok}");
+    }
+
+    #[test]
+    fn multi_glob_expansion_caps_total_files_at_max_total_files() {
+        let dir = TempDir::new();
+        for g in 0..3 {
+            let sub = dir.path().join(format!("g{g}"));
+            std::fs::create_dir(&sub).unwrap();
+            for i in 0..90 {
+                std::fs::write(
+                    sub.join(format!("f{i:03}.rs")),
+                    format!("pub fn f_{g}_{i}() -> usize {{ {i} }}\n"),
+                )
+                .unwrap();
+            }
+        }
+        let e = Engine::new(
+            Workspace::new(vec![dir.path().to_path_buf()], false, false).unwrap(),
+            crate::engine::Config {
+                max_budget: 200_000,
+                ..crate::engine::Config::default()
+            },
+        );
+        let out = read_request(
+            &e,
+            &ReadRequest {
+                targets: vec!["g0/*.rs".into(), "g1/*.rs".into(), "g2/*.rs".into()],
+                mode: Mode::Full,
+                budget: Some(200_000),
+                numbers: true,
+            },
+        );
+        assert_eq!(out.matches("==> g").count(), MAX_TOTAL_FILES, "{out}");
+        assert!(out.contains("70 more files match"), "{out}");
+        assert!(out.contains("at most 200 files per read"), "{out}");
+    }
+
+    #[test]
+    fn fit_fair_share_prioritizes_explicit_tier2_and_tier1_over_tier0() {
+        let dir = TempDir::new();
+        let mut big = String::new();
+        for i in 1..=60 {
+            big.push_str(&format!(
+                "/// Computes the adjusted value for entry {i:03}.\npub fn explicit_line_{i:03}(input: usize) -> usize {{\n    input + {i}\n}}\n"
+            ));
+        }
+        std::fs::write(dir.path().join("explicit.rs"), &big).unwrap();
+        for i in 0..20 {
+            std::fs::write(
+                dir.path().join(format!("small_{i:02}.rs")),
+                format!(
+                    "pub fn small_a_{i}() {{}}\npub fn small_b_{i}() {{}}\npub fn small_c_{i}() {{}}\n"
+                ),
+            )
+            .unwrap();
+        }
+        let e = test_engine(dir.path());
+
+        let mut first_order: Vec<String> = vec!["explicit.rs:1-40".into()];
+        first_order.extend((0..20).map(|i| format!("small_{i:02}.rs")));
+        let mut last_order: Vec<String> = (0..20).map(|i| format!("small_{i:02}.rs")).collect();
+        last_order.push("explicit.rs:1-40".into());
+
+        for targets in [first_order, last_order] {
+            let out = read_request(
+                &e,
+                &ReadRequest {
+                    targets,
+                    mode: Mode::Auto,
+                    budget: Some(900),
+                    numbers: true,
+                },
+            );
+            assert!(
+                out.contains("==> explicit.rs:1-40"),
+                "tier=2 explicit range was omitted under tight budget:\n{out}"
+            );
+            assert!(
+                out.contains("explicit_line_010"),
+                "tier=2 explicit range was truncated prematurely:\n{out}"
+            );
+            let small_rendered = out.matches("==> small_").count();
+            assert!(
+                small_rendered < 20,
+                "expected tier=0 files to yield under tight budget (got {small_rendered}/20):\n{out}"
+            );
+            if let Some(omitted_line) = out
+                .lines()
+                .find(|l| l.contains("omitted to fit the budget"))
+            {
+                assert!(
+                    !omitted_line.contains("explicit.rs"),
+                    "tier=2 explicit target must not appear in omitted summary: {omitted_line}"
+                );
+            }
+        }
+
+        let ctx = Ctx {
+            e: &e,
+            mode: Mode::Auto,
+        };
+        let mut items: Vec<Item> = (0..20)
+            .map(|i| {
+                let p = dir.path().join(format!("small_{i:02}.rs"));
+                let src = e.load_text(&p).unwrap();
+                ctx.whole_item(src, format!("small_{i:02}.rs"), None, 0)
+            })
+            .collect();
+        let explicit_src = e.load_text(&dir.path().join("explicit.rs")).unwrap();
+        items.push(ctx.lines_item(explicit_src, "explicit.rs".into(), 1, Some(40)));
+        fit(&e, &mut items, 700, true);
+        let tier2 = items.last().unwrap();
+        assert_eq!(tier2.tier, 2);
+        assert_ne!(
+            tier2.limit,
+            Some(0),
+            "tier=2 explicit range must never be omitted ahead of tier=0 items"
+        );
+        let omitted_tier0 = items[..20].iter().filter(|it| it.limit == Some(0)).count();
+        assert!(
+            omitted_tier0 > 0,
+            "expected tier=0 items to be omitted first under tight budget"
+        );
+
+        let mut huge_last: Vec<String> = (0..20).map(|i| format!("small_{i:02}.rs")).collect();
+        huge_last.push("explicit.rs:1-200".into());
+        let huge_out = read_request(
+            &e,
+            &ReadRequest {
+                targets: huge_last,
+                mode: Mode::Auto,
+                budget: Some(400),
+                numbers: true,
+            },
+        );
+        assert!(huge_out.contains("==> explicit.rs:1-200"), "{huge_out}");
+        assert!(huge_out.contains("explicit_line_001"), "{huge_out}");
+        assert!(
+            !huge_out.contains("==> small_"),
+            "tier=0 files should not render ahead of an overflowing tier=2 range:\n{huge_out}"
+        );
+
+        let mut sym_targets: Vec<String> = (0..20).map(|i| format!("small_{i:02}.rs")).collect();
+        sym_targets.push("explicit.rs#explicit_line_001".into());
+        let sym_out = read_request(
+            &e,
+            &ReadRequest {
+                targets: sym_targets,
+                mode: Mode::Auto,
+                budget: Some(300),
+                numbers: true,
+            },
+        );
+        assert!(
+            sym_out.contains("explicit_line_001"),
+            "tier=1 symbol was omitted ahead of tier=0 files:\n{sym_out}"
+        );
     }
 }
