@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import itertools
 import json
@@ -1760,6 +1761,296 @@ def select_checks(filters: list[str] | None):
     return selected
 
 
+@dataclass
+class MutantSpec:
+    mutant_id: str
+    expected_prop: str
+    group: str
+    description: str
+    make_patches: Any
+
+
+@dataclass
+class SelfTestRow:
+    case_id: str
+    expected_prop: str
+    group: str
+    description: str
+    ok: bool
+    outcome: str
+    elapsed_s: float
+    detail: str
+
+
+@contextlib.contextmanager
+def _monkey_patch(patches: list[tuple[Any, str, Any]]):
+    originals = [(obj, attr, getattr(obj, attr)) for obj, attr, _ in patches]
+    try:
+        for obj, attr, replacement in patches:
+            setattr(obj, attr, replacement)
+        yield
+    finally:
+        for obj, attr, original in reversed(originals):
+            setattr(obj, attr, original)
+
+
+def _build_self_test_mutants(agy_eval, adoption) -> list[MutantSpec]:
+    def _patch_p1a():
+        def _mut_calls_from_agy(text):
+            parsed = adoption.parse_agy_stream_events(text)
+            if not parsed["saw_agy"]:
+                return None
+            return [
+                {"tool": r["tool"], "args": r["args"]}
+                for r in parsed["calls"]
+                if r.get("state") != "CANCELLED"
+            ]
+
+        return [(adoption, "calls_from_agy", _mut_calls_from_agy)]
+
+    def _patch_p1b():
+        def _mut_first_id(*values):
+            for val in values:
+                if val:
+                    return val
+            return None
+
+        return [(adoption, "_first_id", _mut_first_id)]
+
+    def _patch_p2a():
+        return [(agy_eval, "_discover_global_plugins", lambda: [])]
+
+    def _patch_p2c():
+        def _mut_copy_repo_snapshot(repo_dir, ws_dir):
+            repo_root = Path(repo_dir).resolve()
+            ws_path = Path(ws_dir)
+
+            def _ignore(src, names):
+                if Path(src).resolve() == repo_root:
+                    drop = set(agy_eval._SNAPSHOT_ALWAYS_DROP) | {"evals"}
+                    return [n for n in names if n in drop]
+                return []
+
+            shutil.copytree(repo_root, ws_path, dirs_exist_ok=True, ignore=_ignore, symlinks=True)
+
+        return [(agy_eval, "copy_repo_snapshot", _mut_copy_repo_snapshot)]
+
+    def _patch_p3a():
+        orig = adoption.summarize_calls
+
+        def _mut_summarize_calls(calls):
+            res = orig(calls)
+            res["code_read_steps"] = res["speedread_steps"] + res["native_steps"]
+            return res
+
+        return [(adoption, "summarize_calls", _mut_summarize_calls)]
+
+    def _patch_p3c():
+        return [(adoption, "_CMD_WRAPPERS", adoption._CMD_WRAPPERS - {"env"})]
+
+    def _patch_p4b():
+        def _mut_unpaired_bootstrap(recs, tasks, conds, baseline_condition=None, n=4000, seed=0):
+            base = agy_eval._select_baseline_condition(conds, baseline_condition)
+            if len(conds) < 2 or not base:
+                return None
+            others = [c for c in conds if c != base]
+            task_ids = [t["id"] for t in tasks] if tasks else sorted({r["task"] for r in recs})
+            task_id_set = set(task_ids)
+            b_recs = [r for r in recs if r["condition"] == base and r["task"] in task_id_set]
+            comparisons = {}
+            for cond in others:
+                c_recs = [r for r in recs if r["condition"] == cond and r["task"] in task_id_set]
+                c_metrics = {}
+                for key, label in agy_eval.BOOTSTRAP_METRICS:
+                    pa, pb = [], []
+                    for tid in task_ids:
+                        va = [float(v) for r in c_recs if r["task"] == tid and (v := agy_eval._metric_value(r, key)) is not None]
+                        vb = [float(v) for r in b_recs if r["task"] == tid and (v := agy_eval._metric_value(r, key)) is not None]
+                        if va and vb:
+                            pa.append(sum(va) / len(va))
+                            pb.append(sum(vb) / len(vb))
+                    g = len(pa)
+                    if not g:
+                        continue
+                    med_a, med_b = agy_eval._median(pa), agy_eval._median(pb)
+                    mean_a, mean_b = sum(pa) / g, sum(pb) / g
+                    ratio_med = (med_a / med_b) if med_b else None
+                    ratio_mean = (mean_a / mean_b) if mean_b else None
+                    rng = random.Random(f"unpaired:{seed}:{cond}:{key}")
+                    indices = range(g)
+                    med_draws, mean_draws = [], []
+                    for _ in range(n):
+                        ra = [pa[i] for i in rng.choices(indices, k=g)]
+                        rb = [pb[i] for i in rng.choices(indices, k=g)]
+                        mb = agy_eval._median(rb)
+                        if mb:
+                            med_draws.append(agy_eval._median(ra) / mb)
+                        ab = sum(rb) / g
+                        if ab:
+                            mean_draws.append((sum(ra) / g) / ab)
+                    med_ci = None
+                    if ratio_med is not None and med_draws:
+                        med_draws.sort()
+                        med_ci = [agy_eval._percentile(med_draws, 2.5), agy_eval._percentile(med_draws, 97.5)]
+                    mean_ci = None
+                    if ratio_mean is not None and mean_draws:
+                        mean_draws.sort()
+                        mean_ci = [agy_eval._percentile(mean_draws, 2.5), agy_eval._percentile(mean_draws, 97.5)]
+                    c_metrics[key] = {
+                        "label": label,
+                        "ratio_medians": ratio_med,
+                        "ratio_medians_ci": med_ci,
+                        "ratio_means": ratio_mean,
+                        "ratio_means_ci": mean_ci,
+                        "paired_tasks": g,
+                    }
+                if c_metrics:
+                    comparisons[cond] = c_metrics
+            return {"baseline": base, "resamples": n, "comparisons": comparisons} if comparisons else None
+
+        return [(agy_eval, "bootstrap_compare", _mut_unpaired_bootstrap)]
+
+    def _patch_p4d():
+        return [(agy_eval, "_rec_total_input", lambda r: r.get("input_tokens"))]
+
+    def _patch_p5b():
+        def _mut_grade(task, answer):
+            text = answer or ""
+            hits = [bool(re.search(pat, text, re.I)) for pat in task["graders"]]
+            score = (sum(hits) / len(hits) if hits else 1.0)
+            return score, all(hits), hits
+
+        return [(agy_eval, "grade", _mut_grade)]
+
+    return [
+        MutantSpec("M-P1a-stream-diverge", "P1a", "P1", "calls_from_agy drops CANCELLED tool events", _patch_p1a),
+        MutantSpec("M-P1b-step-id-zero", "P1b", "P1", "_first_id treats step_id=0 as falsy", _patch_p1b),
+        MutantSpec("M-P2a-global-shadow", "P2a", "P2", "_discover_global_plugins omits host plugins", _patch_p2a),
+        MutantSpec("M-P2c-nested-strip", "P2c", "P2", "copy_repo_snapshot strips root instructions only", _patch_p2c),
+        MutantSpec("M-P3a-conservation", "P3a", "P3", "summarize_calls omits shell_steps from code_read_steps", _patch_p3a),
+        MutantSpec("M-P3c-env-wrapper", "P3c", "P3", "_CMD_WRAPPERS omits env prefix", _patch_p3c),
+        MutantSpec("M-P4b-unpaired-boot", "P4b", "P4", "bootstrap_compare resamples conditions independently", _patch_p4b),
+        MutantSpec("M-P4d-drop-cache-read", "P4d", "P4", "_rec_total_input drops cache_read_tokens", _patch_p4d),
+        MutantSpec("M-P5b-ignore-forbidden", "P5b", "P5", "grade ignores forbidden negative constraints", _patch_p5b),
+    ]
+
+
+def run_self_test(
+    agy_eval,
+    adoption,
+    selected,
+    repo_root: Path,
+    bench_dir: Path | None,
+    strict_live: bool,
+    as_json: bool,
+) -> int:
+    t_all = time.perf_counter()
+    check_by_id = {pid: fn for pid, _grp, fn in REGISTRY}
+    selected_ids = {pid for pid, _grp, _fn in selected}
+
+    t_faith = time.perf_counter()
+    faithful_results = [
+        fn(agy_eval, adoption, repo_root, bench_dir, strict_live)
+        for _pid, _grp, fn in selected
+    ]
+    faith_elapsed = time.perf_counter() - t_faith
+    faith_failed = [r.prop_id for r in faithful_results if not r.passed]
+    faith_vacuous = [r.prop_id for r in faithful_results if r.checked <= 0]
+    faith_ok = not faith_failed and not faith_vacuous
+    if faith_ok:
+        faith_detail = f"{len(faithful_results)}/{len(faithful_results)} properties passed (non-vacuous)"
+    else:
+        parts = []
+        if faith_failed:
+            parts.append(f"failed={faith_failed}")
+        if faith_vacuous:
+            parts.append(f"vacuous={faith_vacuous}")
+        faith_detail = "; ".join(parts)
+
+    rows: list[SelfTestRow] = [
+        SelfTestRow(
+            case_id="Faithful",
+            expected_prop="ALL",
+            group="ALL",
+            description="Unmodified eval modules (false-positive control)",
+            ok=faith_ok,
+            outcome="PASS" if faith_ok else "FAIL",
+            elapsed_s=faith_elapsed,
+            detail=faith_detail,
+        )
+    ]
+
+    mutants = [m for m in _build_self_test_mutants(agy_eval, adoption) if m.expected_prop in selected_ids]
+    for m in mutants:
+        t_m = time.perf_counter()
+        check_fn = check_by_id[m.expected_prop]
+        with _monkey_patch(m.make_patches()):
+            res = check_fn(agy_eval, adoption, repo_root, bench_dir, strict_live)
+        m_elapsed = time.perf_counter() - t_m
+        caught = (not res.passed) and (res.checked > 0) and bool(res.findings)
+        detail = (
+            res.findings[0].title
+            if caught
+            else f"vacuous pass on {m.expected_prop} (passed={res.passed}, checked={res.checked}, findings={len(res.findings)})"
+        )
+        rows.append(
+            SelfTestRow(
+                case_id=m.mutant_id,
+                expected_prop=m.expected_prop,
+                group=m.group,
+                description=m.description,
+                ok=caught,
+                outcome="CAUGHT" if caught else "MISSED",
+                elapsed_s=m_elapsed,
+                detail=detail,
+            )
+        )
+
+    total_s = time.perf_counter() - t_all
+    mutant_rows = rows[1:]
+    caught_count = sum(1 for r in mutant_rows if r.ok)
+    all_ok = faith_ok and bool(mutant_rows) and (caught_count == len(mutant_rows))
+
+    if as_json:
+        payload = {
+            "mode": "self-test",
+            "repo": str(repo_root),
+            "passed": all_ok,
+            "faithful_passed": faith_ok,
+            "mutants_caught": caught_count,
+            "mutants_total": len(mutant_rows),
+            "elapsed_s": round(total_s, 3),
+            "cases": [
+                {
+                    "id": r.case_id,
+                    "expected_prop": r.expected_prop,
+                    "group": r.group,
+                    "description": r.description,
+                    "ok": r.ok,
+                    "outcome": r.outcome,
+                    "elapsed_s": round(r.elapsed_s, 4),
+                    "detail": r.detail,
+                }
+                for r in rows
+            ],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0 if all_ok else 1
+
+    verdict = "PASS" if all_ok else "FAIL"
+    print(
+        f"verify-evals --self-test: {verdict} "
+        f"(faithful={'PASS' if faith_ok else 'FAIL'}, "
+        f"mutants={caught_count}/{len(mutant_rows)} caught, "
+        f"{total_s:.2f}s)"
+    )
+    print(f"  {'CASE':<24} {'TARGET':<6} {'OUTCOME':<7} {'TIME':>6}  DIAGNOSTIC")
+    for r in rows:
+        print(f"  {r.case_id:<24} {r.expected_prop:<6} {r.outcome:<7} {r.elapsed_s:>5.2f}s  {r.detail}")
+
+    return 0 if all_ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     default_repo = Path(__file__).resolve().parents[4]
     ap = argparse.ArgumentParser(description="Formal verifier for speedread evals/.")
@@ -1768,6 +2059,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--repo", default=str(default_repo), help="Path to speedread repository root.")
     ap.add_argument("--strict-live", action="store_true", help="Fail if bench repos are missing or host ~/.gemini/config/plugins has unshadowed global plugins.")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON output.")
+    ap.add_argument("--self-test", action="store_true", help="Run mutation self-proof: verify faithful control passes and every single-defect mutant fails on its expected property.")
     return ap
 
 
@@ -1780,6 +2072,17 @@ def main(argv: list[str] | None = None) -> int:
 
     agy_eval, adoption = load_eval_modules(repo_root)
     selected = select_checks(args.property)
+
+    if args.self_test:
+        return run_self_test(
+            agy_eval,
+            adoption,
+            selected,
+            repo_root,
+            bench_dir,
+            args.strict_live,
+            args.as_json,
+        )
 
     t_all = time.perf_counter()
     results: list[PropertyResult] = []
