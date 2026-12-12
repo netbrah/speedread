@@ -1,0 +1,259 @@
+{
+  "suite": "agy-flow",
+  "description": "17-task unprompted multi-repo Antigravity benchmark suite across 10 repos and 10 languages (Bash, C, C++, Go, Java, JavaScript, Python, Rust, Swift, TypeScript) targeting budget-overflow call-flow search, collapsed-body helper delegation, and negative controls.",
+  "tasks": [
+    {
+      "id": "flow-jq-compile-chain",
+      "phase": "flow-search-overflow",
+      "repo": "jq",
+      "category": "flow: cross-file C call chain",
+      "prompt": "In src/, follow the 4-function compilation call chain from jq_compile through jq_compile_args and block_compile to compile: list the two source files involved and the starting line number of jq_compile, jq_compile_args, block_compile, and compile. Answer in one line.",
+      "graders": [
+        "src/execute\\.c|execute\\.c",
+        "src/compile\\.c|compile\\.c",
+        "(?<!\\d)1281(?!\\d)",
+        "(?<!\\d)1253(?!\\d)",
+        "(?<!\\d)1365(?!\\d)",
+        "(?<!\\d)1210(?!\\d)"
+      ],
+      "forbidden": [
+        "\\bcompile\\.h\\b"
+      ],
+      "reference": "src/execute.c: jq_compile (1281) -> jq_compile_args (1253); src/compile.c: block_compile (1365) -> compile (1210)."
+    },
+    {
+      "id": "flow-jq-block-bind-chain",
+      "phase": "flow-search-overflow",
+      "repo": "jq",
+      "category": "flow: 4-hop C helper chain",
+      "prompt": "In src/compile.c, starting at block_bind, list the 4-function call chain down to block_bind_subblock_inner in call order along with each function's starting line number. Answer in one line.",
+      "graders": [
+        "block_bind\\b[^\\n]*block_bind_each\\b[^\\n]*block_bind_subblock\\b[^\\n]*block_bind_subblock_inner\\b",
+        "(?<!\\d)367(?!\\d)",
+        "(?<!\\d)357(?!\\d)",
+        "(?<!\\d)352(?!\\d)",
+        "(?<!\\d)306(?!\\d)"
+      ],
+      "reference": "block_bind (367) -> block_bind_each (357) -> block_bind_subblock (352) -> block_bind_subblock_inner (306)."
+    },
+    {
+      "id": "flow-gin-abort-chain",
+      "phase": "flow-search-overflow",
+      "repo": "gin",
+      "category": "flow: Go method delegation",
+      "prompt": "In context.go, among the Context.Abort* methods, which method calls AbortWithStatus (which in turn calls Abort), and which two JSON/PureJSON abort methods call Abort directly instead of AbortWithStatus? Answer in one line.",
+      "graders": [
+        "\\bAbortWithError\\b",
+        "\\bAbortWithStatus\\b",
+        "\\bAbortWithStatusJSON\\b",
+        "\\bAbortWithStatusPureJSON\\b"
+      ],
+      "reference": "AbortWithError calls AbortWithStatus (which calls Abort); AbortWithStatusJSON and AbortWithStatusPureJSON call Abort directly."
+    },
+    {
+      "id": "flow-ripgrep-ignore-build-chain",
+      "phase": "flow-search-overflow",
+      "repo": "ripgrep",
+      "category": "flow: cross-file Rust builder chain",
+      "prompt": "In crates/ignore/src/, follow the 4-method call chain from IgnoreBuilder::build through build_with_cwd and build_global to GitignoreBuilder::build: name both Rust source files and the starting line of IgnoreBuilder::build, build_with_cwd, and build_global. Answer in one line.",
+      "graders": [
+        "crates/ignore/src/dir\\.rs|dir\\.rs",
+        "crates/ignore/src/gitignore\\.rs|gitignore\\.rs",
+        "(?<!\\d)809(?!\\d)",
+        "(?<!\\d)817(?!\\d)",
+        "(?<!\\d)375(?!\\d)"
+      ],
+      "reference": "crates/ignore/src/dir.rs: IgnoreBuilder::build (809) -> build_with_cwd (817); crates/ignore/src/gitignore.rs: build_global (375) -> GitignoreBuilder::build."
+    },
+    {
+      "id": "flow-alamofire-perform-chain",
+      "phase": "flow-search-overflow",
+      "repo": "Alamofire",
+      "category": "flow: Swift request execution chain",
+      "prompt": "In Source/Core/Session.swift, starting from performEagerlyIfNecessary, give the 4-method call chain for an UploadRequest down to performSetupOperations in call order, plus the starting line of performEagerlyIfNecessary and performSetupOperations. Answer in one line.",
+      "graders": [
+        "performEagerlyIfNecessary\\b[^\\n]*\\bperform\\b[^\\n]*\\bperformUploadRequest\\b[^\\n]*\\bperformSetupOperations\\b",
+        "(?<!\\d)1157(?!\\d)",
+        "(?<!\\d)1246(?!\\d)"
+      ],
+      "reference": "performEagerlyIfNecessary (1157) -> perform -> performUploadRequest -> performSetupOperations (1246)."
+    },
+    {
+      "id": "flow-acorn-parse-entry",
+      "phase": "flow-search-overflow",
+      "repo": "acorn",
+      "category": "flow: cross-file JS facade delegation",
+      "prompt": "In acorn/src/, which two exported parse functions in acorn/src/index.js delegate directly to static methods of the same name on Parser in acorn/src/state.js, and on which lines of acorn/src/index.js are those two exports declared? Answer in one line.",
+      "graders": [
+        "\\bparse\\b",
+        "\\bparseExpressionAt\\b",
+        "state\\.js",
+        "(?<!\\d)82(?!\\d)",
+        "(?<!\\d)90(?!\\d)"
+      ],
+      "forbidden": [
+        "acorn\\.d\\.ts"
+      ],
+      "reference": "parse (line 82) and parseExpressionAt (line 90) in acorn/src/index.js delegate to Parser.parse and Parser.parseExpressionAt in acorn/src/state.js."
+    },
+    {
+      "id": "hint-flask-full-dispatch-helpers",
+      "phase": "flow-read-hints",
+      "repo": "flask",
+      "category": "read-hints: large Python file (1,628 lines)",
+      "prompt": "In src/flask/app.py, which four same-class methods does Flask.full_dispatch_request call during request handling (preprocess, dispatch, exception handling, and finalization), and on which line does it call dispatch_request? Answer in one line.",
+      "graders": [
+        "\\bpreprocess_request\\b",
+        "\\bdispatch_request\\b",
+        "\\bhandle_user_exception\\b",
+        "\\bfinalize_request\\b",
+        "(?<!\\d)1019(?!\\d)"
+      ],
+      "reference": "preprocess_request, dispatch_request (line 1019), handle_user_exception, and finalize_request."
+    },
+    {
+      "id": "hint-gson-tojson-delegation",
+      "phase": "flow-read-hints",
+      "repo": "gson",
+      "category": "read-hints: large Java file (1,288 lines)",
+      "prompt": "In gson/src/main/java/com/google/gson/Gson.java, which same-class helper does toJson(Object, Type, Appendable) call to build a JsonWriter (give name and call line), and which same-class method does toJson(Object, Type, JsonWriter) call to obtain the TypeAdapter (give name and call line)? Answer in one line.",
+      "graders": [
+        "\\bnewJsonWriter\\b",
+        "(?<!\\d)642(?!\\d)",
+        "\\bgetAdapter\\b",
+        "(?<!\\d)672(?!\\d)"
+      ],
+      "reference": "toJson(..., Appendable) calls newJsonWriter on line 642; toJson(..., JsonWriter) calls getAdapter on line 672."
+    },
+    {
+      "id": "hint-zod-safeparse-delegation",
+      "phase": "flow-read-hints",
+      "repo": "zod",
+      "category": "read-hints: large TypeScript file (5,149 lines)",
+      "prompt": "In packages/zod/src/v3/types.ts, which method does ZodType.parse delegate to directly, and which two same-file helpers (one on this, one module-level) does ZodType.safeParse call to run synchronous parsing and wrap the result? Answer in one line.",
+      "graders": [
+        "\\bsafeParse\\b",
+        "\\b_parseSync\\b",
+        "\\bhandleResult\\b"
+      ],
+      "forbidden": [
+        "\\b_parseAsync\\b",
+        "\\btoLowerCase\\b"
+      ],
+      "reference": "ZodType.parse delegates to safeParse; ZodType.safeParse calls _parseSync and handleResult."
+    },
+    {
+      "id": "hint-fmt-zmij-decimal-chain",
+      "phase": "flow-read-hints",
+      "repo": "fmt",
+      "category": "read-hints: large C++ header (2,615 lines)",
+      "prompt": "In include/fmt/format-inl.h, which helper function does detail::to_decimal (line 1923) call inside its trailing-zero stripping loops, and on which line is that helper defined? Also which zmij:: function does format_zmij call on line 1962? Answer in one line.",
+      "graders": [
+        "\\bdivide_exact\\b",
+        "(?<!\\d)1918(?!\\d)",
+        "\\bto_decimal\\b"
+      ],
+      "reference": "detail::to_decimal calls divide_exact (defined on line 1918); format_zmij calls zmij::to_decimal on line 1962."
+    },
+    {
+      "id": "hint-acorn-regexp-helpers",
+      "phase": "flow-read-hints",
+      "repo": "acorn",
+      "category": "read-hints: large JS file (1,385 lines)",
+      "prompt": "In acorn/src/regexp.js, which two same-class methods does RegExpValidationState.eat (line 117) call, and which two same-file helper functions does isUnicodePropertyValueCharacter (line 957) call? Answer in one line.",
+      "graders": [
+        "\\bcurrent\\b",
+        "\\badvance\\b",
+        "\\bisUnicodePropertyNameCharacter\\b",
+        "\\bisDecimalDigit\\b"
+      ],
+      "reference": "eat calls current and advance; isUnicodePropertyValueCharacter calls isUnicodePropertyNameCharacter and isDecimalDigit."
+    },
+    {
+      "id": "hint-speedread-search-delegation",
+      "phase": "flow-read-hints",
+      "repo": "speedread",
+      "category": "read-hints: large Rust file (5,400+ lines)",
+      "prompt": "In src/search.rs, which same-file function does pub fn search (line 3058) delegate to, and which same-file function does load_and_analyze (line 3064) call at the end of its body to classify and rank hits? Answer in one line.",
+      "graders": [
+        "\\bsearch_request\\b",
+        "\\banalyze_file\\b"
+      ],
+      "reference": "pub fn search delegates to search_request; load_and_analyze calls analyze_file."
+    },
+    {
+      "id": "ctrl-flow-acorn-identifier-no-call",
+      "phase": "flow-negative-control",
+      "repo": "acorn",
+      "category": "control: silent unrelated sibling defs (JS)",
+      "prompt": "In acorn/src/identifier.js, do isIdentifierStart and isIdentifierChar call each other? Answer yes or no, and name the single helper function that both call for astral code points. Answer in one line.",
+      "graders": [
+        "\\bno\\b",
+        "\\bisInAstralSet\\b"
+      ],
+      "forbidden": [
+        "\\byes\\b"
+      ],
+      "reference": "No, they do not call each other; both call isInAstralSet."
+    },
+    {
+      "id": "ctrl-flow-gin-abortwithstatus-no-chain",
+      "phase": "flow-negative-control",
+      "repo": "gin",
+      "category": "control: non-chaining sibling methods (Go)",
+      "prompt": "In context.go, does AbortWithStatusJSON call AbortWithStatus? Answer yes or no, and name the two Context methods AbortWithStatusJSON actually calls. Answer in one line.",
+      "graders": [
+        "\\bno\\b",
+        "(?-i:\\bAbort\\b)",
+        "(?-i:\\bJSON\\b)"
+      ],
+      "forbidden": [
+        "\\byes\\b"
+      ],
+      "reference": "No; AbortWithStatusJSON calls Abort and JSON."
+    },
+    {
+      "id": "ctrl-flow-flask-url-for-direction",
+      "phase": "flow-negative-control",
+      "repo": "flask",
+      "category": "control: cross-file call direction (Python)",
+      "prompt": "Between top-level url_for in src/flask/helpers.py and Flask.url_for in src/flask/app.py, which one calls the other (state caller -> callee), and on which line of the caller does that call start? Answer in one line.",
+      "graders": [
+        "helpers\\.py[^\\n]{0,40}(?:calls|->|delegates)[^\\n]{0,40}(?:Flask\\.url_for|app\\.py)",
+        "(?<!\\d)244(?!\\d)"
+      ],
+      "forbidden": [
+        "Flask\\.url_for[^\\n]{0,30}(?:calls|->|delegates)[^\\n]{0,30}helpers\\.py"
+      ],
+      "reference": "src/flask/helpers.py url_for calls Flask.url_for (via current_app.url_for) starting on line 244."
+    },
+    {
+      "id": "ctrl-flow-jq-bind-direction",
+      "phase": "flow-negative-control",
+      "repo": "jq",
+      "category": "control: call direction & no upward cycle (C)",
+      "prompt": "In src/compile.c, which function does block_bind call immediately before returning block_join(binder, body), and does block_bind_subblock_inner call block_bind (answer yes or no)? Answer in one line.",
+      "graders": [
+        "\\bblock_bind_each\\b",
+        "\\bno\\b"
+      ],
+      "forbidden": [
+        "\\byes\\b"
+      ],
+      "reference": "block_bind calls block_bind_each before block_join; no, block_bind_subblock_inner does not call block_bind."
+    },
+    {
+      "id": "flow-ripgrep-bash-utils-fanin",
+      "phase": "flow-search-overflow",
+      "repo": "ripgrep",
+      "category": "flow: Bash function chain and fan-in",
+      "prompt": "In ci/utils.sh, which two shell functions does builder (line 100) call directly in its if condition, and which single helper function (line 30) do gcc_prefix, is_x86, is_x86_64, and is_arm all invoke via command substitution? Answer in one line.",
+      "graders": [
+        "\\bis_musl\\b",
+        "\\bis_x86_64\\b",
+        "\\barchitecture\\b"
+      ],
+      "reference": "builder calls is_musl and is_x86_64; gcc_prefix, is_x86, is_x86_64, and is_arm all invoke architecture."
+    }
+  ]
+}

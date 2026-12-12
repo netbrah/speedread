@@ -189,6 +189,7 @@ struct Doc {
     level: usize,
     outline: Option<Arc<Outline>>,
     md_links: Option<Vec<(u32, String)>>,
+    code_calls: Option<Vec<(u32, String)>>,
     collapse_kind: Option<CollapseKind>,
     collapsed: Option<Option<String>>,
     skeleton: Option<String>,
@@ -252,32 +253,76 @@ impl Doc {
         self.md_links = Some(links);
     }
 
+    fn ensure_code_calls(&mut self, e: &Engine) {
+        if self.code_calls.is_some() {
+            return;
+        }
+        if !crate::flow::is_code_lang(self.src.lang) {
+            self.code_calls = Some(Vec::new());
+            return;
+        }
+        let calls = self
+            .outline
+            .as_ref()
+            .map(|o| crate::flow::same_file_call_hints_bounded(&self.src, o, None, Some(&e.limits)))
+            .unwrap_or_default();
+        self.code_calls = Some(calls);
+    }
+
+    fn annotations(&self) -> (&[(u32, String)], render::AnnotationStyle) {
+        if self.src.lang == Some(LangId::Markdown) {
+            (
+                self.md_links.as_deref().unwrap_or(&[]),
+                render::AnnotationStyle::Links,
+            )
+        } else if crate::flow::is_code_lang(self.src.lang) {
+            (
+                self.code_calls.as_deref().unwrap_or(&[]),
+                render::AnnotationStyle::Calls,
+            )
+        } else {
+            (&[], render::AnnotationStyle::Links)
+        }
+    }
+
     fn render_view(&mut self, e: &Engine, numbers: bool) {
         match self.level() {
             Level::Skeleton if self.skeleton.is_none() && self.outline.is_some() => {
-                self.ensure_md_links(e);
-                let links = self.md_links.as_deref().unwrap_or(&[]);
+                if self.src.lang == Some(LangId::Markdown) {
+                    self.ensure_md_links(e);
+                } else {
+                    self.ensure_code_calls(e);
+                }
+                let (ann, style) = self.annotations();
                 if let Some(o) = &self.outline {
-                    self.skeleton = Some(render::skeleton_with_links(
-                        &self.src, o, self.a, self.b, numbers, links,
+                    self.skeleton = Some(render::skeleton_with_annotations(
+                        &self.src, o, self.a, self.b, numbers, ann, style,
                     ));
                 }
             }
             Level::Compact if self.compact.is_none() && self.outline.is_some() => {
-                self.ensure_md_links(e);
-                let links = self.md_links.as_deref().unwrap_or(&[]);
+                if self.src.lang == Some(LangId::Markdown) {
+                    self.ensure_md_links(e);
+                } else {
+                    self.ensure_code_calls(e);
+                }
+                let (ann, style) = self.annotations();
                 if let Some(o) = &self.outline {
-                    self.compact = Some(render::compact_skeleton_with_links(
-                        &self.src, o, self.a, self.b, numbers, links,
+                    self.compact = Some(render::compact_skeleton_with_annotations(
+                        &self.src, o, self.a, self.b, numbers, ann, style,
                     ));
                 }
             }
             Level::Outline if self.outline_text.is_none() && self.outline.is_some() => {
-                self.ensure_md_links(e);
-                let links = self.md_links.as_deref().unwrap_or(&[]);
+                if self.src.lang == Some(LangId::Markdown) {
+                    self.ensure_md_links(e);
+                } else {
+                    self.ensure_code_calls(e);
+                }
+                let (ann, style) = self.annotations();
                 if let Some(o) = &self.outline {
-                    self.outline_text = Some(render::outline_text_with_links(
-                        o, self.a, self.b, None, links,
+                    self.outline_text = Some(render::outline_text_with_annotations(
+                        o, self.a, self.b, None, ann, style,
                     ));
                 }
             }
@@ -449,6 +494,16 @@ impl Item {
                 && d.level + 1 < d.levels.len()
             {
                 if d.cost_bytes(e, numbers) * 10 >= before * 9 {
+                    if let Some(plain) = plain_current_level_text(d, numbers)
+                        && (HEADER_EST + plain.len()) * 10 < before * 9
+                    {
+                        match d.level() {
+                            Level::Skeleton => d.skeleton = Some(plain),
+                            Level::Compact => d.compact = Some(plain),
+                            _ => {}
+                        }
+                        break;
+                    }
                     d.level += 1;
                 } else {
                     break;
@@ -518,6 +573,7 @@ impl Ctx<'_> {
             level: 0,
             outline: None,
             md_links: None,
+            code_calls: None,
             collapse_kind: None,
             collapsed: None,
             skeleton: None,
@@ -1223,7 +1279,6 @@ fn read_request(e: &Engine, req: &ReadRequest) -> String {
         .iter_mut()
         .map(|it| item_token_estimate(e, it, numbers))
         .collect();
-    let mut remaining_tokens: usize = item_costs.iter().sum();
     let omitted_labels: Vec<String> = items
         .iter()
         .filter(|it| it.limit == Some(0))
@@ -1233,43 +1288,37 @@ fn read_request(e: &Engine, req: &ReadRequest) -> String {
     let omitted_tokens = omitted_line
         .as_ref()
         .map_or(0, |s| e.estimate(s.as_bytes()));
-    let mut out = String::new();
-    let mut flags = Flags::default();
-    let budget_bytes = e.bytes_for(budget);
-    for i in 0..items.len() {
-        remaining_tokens = remaining_tokens.saturating_sub(item_costs[i]);
-        if items[i].limit == Some(0) {
-            continue;
+    let plan = ReadRenderPlan {
+        item_costs: &item_costs,
+        omitted_line: omitted_line.as_deref(),
+        omitted_tokens,
+        has_omitted: !omitted_labels.is_empty(),
+        budget,
+        numbers,
+    };
+    let (mut out, mut flags) = render_read_items(e, &mut items, &plan);
+    let limit = crate::engine::budget_limit(budget) as f32;
+    if crate::tokens::estimate(out.as_bytes()) * e.token_scale() > limit {
+        let mut dropped_any = false;
+        for it in &mut items {
+            if it.limit != Some(0)
+                && let Body::Doc(d) = &mut it.body
+                && drop_current_level_code_hints(d, numbers)
+            {
+                dropped_any = true;
+            }
         }
-        let future_flags = pending_flags(&items[i + 1..], !omitted_labels.is_empty());
-        let rb = RenderBudget {
-            budget_tokens: budget,
-            budget_bytes,
-            remaining_tokens,
-            future_flags,
-            omitted_tokens,
-        };
-        render_item(e, &mut items[i], numbers, &rb, &mut out, &mut flags);
-    }
-    if let Some(line) = omitted_line {
-        flags.truncated = true;
-        out.push_str(&line);
-    }
-    if flags.collapsed {
-        out.push_str(
-            "[collapsed]: signal-preserving summary; elided ranges show exact read targets.\n",
-        );
-    }
-    if flags.skeleton {
-        out.push_str("[skeleton]: bodies collapsed; each `A-B ⋯` line marks elided lines. Expand with path#Name or path:A-B.\n");
-    }
-    if flags.outline {
-        out.push_str("[outline]: `A-B signature` per symbol; (+N members) = nested symbols not listed. Read path#Name or path:A-B.\n");
-    }
-    if flags.truncated {
-        out.push_str(&format!(
-            "Output cut to fit budget={budget}; use the continuation targets above, narrower targets, or a larger budget.\n"
-        ));
+        if dropped_any {
+            let item_costs: Vec<usize> = items
+                .iter_mut()
+                .map(|it| item_token_estimate(e, it, numbers))
+                .collect();
+            let plan = ReadRenderPlan {
+                item_costs: &item_costs,
+                ..plan
+            };
+            (out, flags) = render_read_items(e, &mut items, &plan);
+        }
     }
     finish_read_dedup(e, &mut out, budget, &flags.sent);
     out
@@ -1337,6 +1386,9 @@ fn fit(e: &Engine, items: &mut [Item], budget: usize, numbers: bool) {
         if total <= budget {
             return;
         }
+        if try_drop_hints_across_items(e, items, &costs, total, budget, numbers) {
+            return;
+        }
         let pick = (0..items.len())
             .filter(|&i| items[i].can_degrade())
             .max_by_key(|&i| (Reverse(items[i].tier), costs[i]));
@@ -1364,7 +1416,22 @@ fn fit(e: &Engine, items: &mut [Item], budget: usize, numbers: bool) {
             None => break,
         }
     }
-    let costs: Vec<usize> = items.iter_mut().map(|it| it.cost(e, numbers)).collect();
+    let mut costs: Vec<usize> = items.iter_mut().map(|it| it.cost(e, numbers)).collect();
+    if costs.iter().sum::<usize>() > budget {
+        let mut total: usize = costs.iter().sum();
+        for (i, it) in items.iter_mut().enumerate() {
+            if total <= budget {
+                break;
+            }
+            if let Body::Doc(d) = &mut it.body
+                && drop_current_level_code_hints(d, numbers)
+            {
+                let new_cost = it.cost(e, numbers);
+                total = total.saturating_sub(costs[i]).saturating_add(new_cost);
+                costs[i] = new_cost;
+            }
+        }
+    }
     if costs.iter().sum::<usize>() <= budget {
         return;
     }
@@ -1468,6 +1535,91 @@ fn dedup_and_cap_files(resolved: &mut [Resolved], parsed: &[Target]) -> usize {
         }
     }
     capped_files
+}
+
+fn plain_current_level_text(d: &Doc, numbers: bool) -> Option<String> {
+    if d.code_calls.as_ref().is_none_or(|c| c.is_empty()) {
+        return None;
+    }
+    let o = d.outline.as_ref()?;
+    let (plain, cur_len) = match d.level() {
+        Level::Skeleton => (
+            render::skeleton(&d.src, o, d.a, d.b, numbers),
+            d.skeleton.as_ref().map_or(0, String::len),
+        ),
+        Level::Compact => (
+            render::compact_skeleton(&d.src, o, d.a, d.b, numbers),
+            d.compact.as_ref().map_or(0, String::len),
+        ),
+        Level::Outline => (
+            render::outline_text(o, d.a, d.b, None),
+            d.outline_text.as_ref().map_or(0, String::len),
+        ),
+        _ => return None,
+    };
+    (plain.len() < cur_len).then_some(plain)
+}
+
+fn try_drop_hints_across_items(
+    e: &Engine,
+    items: &mut [Item],
+    costs: &[usize],
+    total: usize,
+    budget: usize,
+    numbers: bool,
+) -> bool {
+    let mut cands: Vec<(usize, String, usize)> = Vec::new();
+    let mut total_saved = 0usize;
+    for (idx, it) in items.iter().enumerate() {
+        let Body::Doc(d) = &it.body else {
+            continue;
+        };
+        let Some(plain) = plain_current_level_text(d, numbers) else {
+            continue;
+        };
+        let bpt = e.bpt_for(&d.src, numbers);
+        let plain_tokens = ((HEADER_EST + plain.len()) as f32 / bpt).ceil() as usize;
+        let saved = costs[idx].saturating_sub(plain_tokens);
+        if saved > 0 {
+            total_saved = total_saved.saturating_add(saved);
+            cands.push((idx, plain, saved));
+        }
+    }
+    if total.saturating_sub(total_saved) > budget {
+        return false;
+    }
+    cands.sort_by_key(|(idx, _, saved)| (items[*idx].tier, Reverse(*saved)));
+    let mut cur_total = total;
+    for (idx, plain, saved) in cands {
+        if cur_total <= budget {
+            break;
+        }
+        if let Body::Doc(d) = &mut items[idx].body {
+            match d.level() {
+                Level::Skeleton => d.skeleton = Some(plain),
+                Level::Compact => d.compact = Some(plain),
+                Level::Outline => d.outline_text = Some(plain),
+                _ => {}
+            }
+            d.code_calls = Some(Vec::new());
+            cur_total = cur_total.saturating_sub(saved);
+        }
+    }
+    true
+}
+
+fn drop_current_level_code_hints(d: &mut Doc, numbers: bool) -> bool {
+    let Some(plain) = plain_current_level_text(d, numbers) else {
+        return false;
+    };
+    match d.level() {
+        Level::Skeleton => d.skeleton = Some(plain),
+        Level::Compact => d.compact = Some(plain),
+        Level::Outline => d.outline_text = Some(plain),
+        _ => return false,
+    }
+    d.code_calls = Some(Vec::new());
+    true
 }
 
 fn item_token_estimate(e: &Engine, it: &mut Item, numbers: bool) -> usize {
@@ -1574,6 +1726,59 @@ struct SentRange {
     end_byte: usize,
 }
 
+struct ReadRenderPlan<'a> {
+    item_costs: &'a [usize],
+    omitted_line: Option<&'a str>,
+    omitted_tokens: usize,
+    has_omitted: bool,
+    budget: usize,
+    numbers: bool,
+}
+
+fn render_read_items(e: &Engine, items: &mut [Item], plan: &ReadRenderPlan<'_>) -> (String, Flags) {
+    let mut remaining_tokens: usize = plan.item_costs.iter().sum();
+    let mut out = String::new();
+    let mut flags = Flags::default();
+    let budget_bytes = e.bytes_for(plan.budget);
+    for i in 0..items.len() {
+        remaining_tokens = remaining_tokens.saturating_sub(plan.item_costs[i]);
+        if items[i].limit == Some(0) {
+            continue;
+        }
+        let future_flags = pending_flags(&items[i + 1..], plan.has_omitted);
+        let rb = RenderBudget {
+            budget_tokens: plan.budget,
+            budget_bytes,
+            remaining_tokens,
+            future_flags,
+            omitted_tokens: plan.omitted_tokens,
+        };
+        render_item(e, &mut items[i], plan.numbers, &rb, &mut out, &mut flags);
+    }
+    if let Some(line) = plan.omitted_line {
+        flags.truncated = true;
+        out.push_str(line);
+    }
+    if flags.collapsed {
+        out.push_str(
+            "[collapsed]: signal-preserving summary; elided ranges show exact read targets.\n",
+        );
+    }
+    if flags.skeleton {
+        out.push_str("[skeleton]: bodies collapsed; each `A-B ⋯` line marks elided lines. Expand with path#Name or path:A-B.\n");
+    }
+    if flags.outline {
+        out.push_str("[outline]: `A-B signature` per symbol; (+N members) = nested symbols not listed. Read path#Name or path:A-B.\n");
+    }
+    if flags.truncated {
+        out.push_str(&format!(
+            "Output cut to fit budget={}; use the continuation targets above, narrower targets, or a larger budget.\n",
+            plan.budget
+        ));
+    }
+    (out, flags)
+}
+
 fn finish_read_dedup(e: &Engine, out: &mut String, budget: usize, sent: &[SentRange]) {
     let (_, kept_bytes) = e.enforce_budget_kept(out, budget);
     if sent.is_empty() {
@@ -1676,8 +1881,9 @@ fn render_item(
                     let fitted;
                     let text = match (d.level(), max, &d.outline) {
                         (Level::Outline, Some(m), Some(o)) if text.len() > m => {
-                            let links = d.md_links.as_deref().unwrap_or(&[]);
-                            fitted = render::outline_fit_with_links(o, d.a, d.b, m, links);
+                            let (ann, style) = d.annotations();
+                            fitted =
+                                render::outline_fit_with_annotations(o, d.a, d.b, m, ann, style);
                             fitted.as_str()
                         }
                         _ => text,

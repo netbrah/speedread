@@ -1697,7 +1697,15 @@ fn find_decl_name_span(
     line_start: usize,
     line: &[u8],
 ) -> Option<(usize, usize)> {
-    let name = s.name.as_bytes();
+    let name = if src.lang == Some(LangId::ObjC) {
+        s.name
+            .as_bytes()
+            .split(|&b| b == b':')
+            .next()
+            .unwrap_or(b"")
+    } else {
+        s.name.as_bytes()
+    };
     if name.is_empty() || name == b"_" {
         return None;
     }
@@ -1715,6 +1723,17 @@ fn find_decl_name_span(
             && let Some(after_recv) = scan_balanced(o, line_start, line, p, b'(', b')')
         {
             scan_start = after_recv;
+        }
+    } else if src.lang == Some(LangId::ObjC) && matches!(line[scan_start], b'-' | b'+') {
+        let mut p = scan_start + 1;
+        while p < line.len() && line[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p < line.len()
+            && line[p] == b'('
+            && let Some(after_ret) = scan_balanced(o, line_start, line, p, b'(', b')')
+        {
+            scan_start = after_ret;
         }
     }
     let mut header_end = line.len();
@@ -1744,7 +1763,7 @@ fn find_decl_name_span(
             header_end = j;
             break;
         }
-        if b == b':' && !matches!(src.lang, Some(LangId::Lua | LangId::Luau)) {
+        if b == b':' && !matches!(src.lang, Some(LangId::Lua | LangId::Luau | LangId::Bash)) {
             let prev_colon = j > 0 && line[j - 1] == b':';
             let next_colon = j + 1 < line.len() && line[j + 1] == b':';
             if !prev_colon && !next_colon {
@@ -3183,37 +3202,39 @@ fn format_dirs_summary(
     line
 }
 
-fn append_footer_within_budget(
-    e: &Engine,
-    out: &mut String,
-    footer: &str,
-    budget: usize,
+fn counter_without_range(out: &str, range: (usize, usize)) -> crate::tokens::Counter {
+    let mut c = crate::tokens::Counter::default();
+    c.feed(&out.as_bytes()[..range.0]);
+    c.feed(&out.as_bytes()[range.1..]);
+    c
+}
+
+fn estimate_without_range(e: &Engine, out: &str, range: (usize, usize)) -> usize {
+    (counter_without_range(out, range).tokens() * e.token_scale()).ceil() as usize
+}
+
+fn body_cut_before_limit(
+    out: &str,
+    skip: Option<(usize, usize)>,
+    body_limit: f32,
+    scale: f32,
     strip_dangling_headers: bool,
 ) -> usize {
-    let pre_len = out.len();
-    if footer.is_empty() {
-        return e.enforce_budget_kept(out, budget).1;
-    }
-    let limit = (budget + budget / 20) as f32;
-    let scale = e.token_scale();
-    let mut full = crate::tokens::Counter::default();
-    full.feed(out.as_bytes());
-    full.feed(footer.as_bytes());
-    if full.tokens() * scale <= limit {
-        out.push_str(footer);
-        return pre_len;
-    }
-    let trunc_marker = "⋯ truncated\n";
-    let reserved = (crate::tokens::estimate(footer.as_bytes())
-        + crate::tokens::estimate(trunc_marker.as_bytes()))
-        * scale;
-    let body_limit = (limit - reserved).max(0.0);
     let bytes = out.as_bytes();
     let first_end = memchr::memchr(b'\n', bytes).map_or(bytes.len(), |i| i + 1);
     let mut c = crate::tokens::Counter::default();
     let mut cut = 0usize;
     let mut start = 0usize;
     while start < bytes.len() {
+        if let Some((fs, fe)) = skip
+            && start == fs
+        {
+            if cut == fs {
+                cut = fe;
+            }
+            start = fe;
+            continue;
+        }
         let end = memchr::memchr(b'\n', &bytes[start..]).map_or(bytes.len(), |i| start + i + 1);
         c.feed(&bytes[start..end]);
         if c.tokens() * scale > body_limit {
@@ -3225,8 +3246,9 @@ fn append_footer_within_budget(
     if cut < first_end {
         cut = first_end;
     }
+    let min_keep = skip.map_or(first_end, |(_, fe)| fe.max(first_end));
     if strip_dangling_headers {
-        while cut > first_end {
+        while cut > min_keep {
             let prev = &out[..cut];
             let trimmed = prev.strip_suffix('\n').unwrap_or(prev);
             let last_start = trimmed.rfind('\n').map_or(0, |i| i + 1);
@@ -3236,6 +3258,90 @@ fn append_footer_within_budget(
             } else {
                 break;
             }
+        }
+    }
+    cut
+}
+
+fn append_footer_within_budget(
+    e: &Engine,
+    out: &mut String,
+    footer: &str,
+    budget: usize,
+    strip_dangling_headers: bool,
+    flow_range: Option<(usize, usize)>,
+) -> (usize, usize) {
+    let mut pre_len = out.len();
+    let limit = crate::engine::budget_limit(budget) as f32;
+    let scale = e.token_scale();
+    if footer.is_empty() {
+        if let Some((fs, fe)) = flow_range
+            && out[fe..].contains("==> ")
+            && crate::tokens::estimate(out.as_bytes()) * scale > limit
+        {
+            let flow_len = fe - fs;
+            if counter_without_range(out, (fs, fe)).tokens() * scale <= limit {
+                out.drain(fs..fe);
+                return (out.len(), flow_len);
+            }
+            let fit_limit = (limit - crate::tokens::FIT_TEXT_RESERVE).max(0.0);
+            let cut_with =
+                body_cut_before_limit(out, None, fit_limit, scale, strip_dangling_headers);
+            if cut_with <= fe
+                && body_cut_before_limit(
+                    out,
+                    Some((fs, fe)),
+                    fit_limit,
+                    scale,
+                    strip_dangling_headers,
+                ) > fe
+            {
+                out.drain(fs..fe);
+                let (_, kept) = e.enforce_budget_kept(out, budget);
+                return (kept, flow_len);
+            }
+        }
+        return (e.enforce_budget_kept(out, budget).1, 0);
+    }
+    let mut full = crate::tokens::Counter::default();
+    full.feed(out.as_bytes());
+    full.feed(footer.as_bytes());
+    if full.tokens() * scale <= limit {
+        out.push_str(footer);
+        return (pre_len, 0);
+    }
+    let trunc_marker = "⋯ truncated\n";
+    let reserved = (crate::tokens::estimate(footer.as_bytes())
+        + crate::tokens::estimate(trunc_marker.as_bytes()))
+        * scale;
+    let body_limit = (limit - reserved).max(0.0);
+    let mut cut = body_cut_before_limit(out, None, body_limit, scale, strip_dangling_headers);
+    let mut stripped_flow = 0usize;
+    if let Some((fs, fe)) = flow_range
+        && cut <= fe
+        && out[fe..].contains("==> ")
+    {
+        let mut full_no_flow = counter_without_range(out, (fs, fe));
+        full_no_flow.feed(footer.as_bytes());
+        if full_no_flow.tokens() * scale <= limit {
+            stripped_flow = fe - fs;
+            out.drain(fs..fe);
+            pre_len -= stripped_flow;
+            out.push_str(footer);
+            return (pre_len, stripped_flow);
+        }
+        if body_cut_before_limit(
+            out,
+            Some((fs, fe)),
+            body_limit,
+            scale,
+            strip_dangling_headers,
+        ) > fe
+        {
+            stripped_flow = fe - fs;
+            out.drain(fs..fe);
+            pre_len -= stripped_flow;
+            cut = body_cut_before_limit(out, None, body_limit, scale, strip_dangling_headers);
         }
     }
     let kept = cut.min(pre_len);
@@ -3249,10 +3355,10 @@ fn append_footer_within_budget(
     if final_c.tokens() * scale > limit {
         let (was_cut, kept_after) = e.enforce_budget_kept(out, budget);
         if was_cut {
-            return kept.min(kept_after);
+            return (kept.min(kept_after), stripped_flow);
         }
     }
-    kept
+    (kept, stripped_flow)
 }
 
 fn tier_weight(tier: HitTier) -> usize {
@@ -3318,27 +3424,36 @@ struct PackingBudget {
     has_strong_prod: bool,
 }
 
+fn final_file_budget(
+    remaining_bytes: usize,
+    remaining_tokens: usize,
+    output: Output,
+) -> (usize, usize) {
+    if output == Output::Symbols {
+        (remaining_bytes.max(2000), usize::MAX)
+    } else {
+        (
+            remaining_bytes.saturating_sub(96).max(240),
+            remaining_tokens.saturating_sub(64).max(60),
+        )
+    }
+}
+
 fn per_file_budget(
     slot: &EntrySlot,
     rest: &[EntrySlot],
     pb: PackingBudget,
     output: Output,
 ) -> (usize, usize) {
+    if rest.is_empty() {
+        return final_file_budget(pb.remaining_bytes, pb.remaining_tokens, output);
+    }
     if output == Output::Symbols {
-        if rest.is_empty() {
-            return (pb.remaining_bytes.max(2000), usize::MAX);
-        }
         return (
             pb.remaining_bytes
                 .min((pb.max_bytes / 2).max(2000))
                 .max(600),
             usize::MAX,
-        );
-    }
-    if rest.is_empty() {
-        return (
-            pb.remaining_bytes.saturating_sub(96).max(240),
-            pb.remaining_tokens.saturating_sub(64).max(60),
         );
     }
     if pb.has_strong_prod && !is_strong_prod(slot.tier) {
@@ -4249,6 +4364,50 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
             out.push('\n');
         }
     }
+    let mut flow_range: Option<(usize, usize)> = None;
+    if !req.ast && req.output != Output::Files {
+        let est_cap = (max_bytes / 2).max(2000);
+        let mut est_bytes = out.len();
+        let mut flow_files: Vec<crate::flow::FlowFile<'_>> = Vec::new();
+        for (idx, slot) in entries.iter().enumerate() {
+            let block_est = match &slot.entry {
+                SearchEntry::Parsed(p) => {
+                    let hit_bytes: usize = p
+                        .ranked
+                        .iter()
+                        .map(|(h, _)| h.text.len().min(120) + 12)
+                        .sum();
+                    (hit_bytes + 64).min(est_cap)
+                }
+                SearchEntry::Pending(f) => (f.hits.len().saturating_mul(64) + 64).min(est_cap),
+            };
+            let likely_overflow = idx > 0 && est_bytes.saturating_add(block_est) > max_bytes;
+            est_bytes = est_bytes.saturating_add(block_est);
+            if let SearchEntry::Parsed(p) = &slot.entry
+                && let (Some(src), Some(outline)) = (p.src.as_deref(), p.outline.as_deref())
+            {
+                let def_syms: Vec<usize> = p
+                    .ranked
+                    .iter()
+                    .filter_map(|(h, m)| (h.is_match && m.is_def).then_some(m.sym).flatten())
+                    .collect();
+                if !def_syms.is_empty() {
+                    flow_files.push(crate::flow::FlowFile {
+                        path: &p.file.path,
+                        src,
+                        outline,
+                        def_syms,
+                        likely_overflow,
+                    });
+                }
+            }
+        }
+        if let Some(flow_line) = crate::flow::build_search_flow(e, &flow_files, budget, max_bytes) {
+            let start = out.len();
+            out.push_str(&flow_line);
+            flow_range = Some((start, out.len()));
+        }
+    }
     let output = if req.output == Output::Auto {
         let sources = entries.iter().map(|slot| match &slot.entry {
             SearchEntry::Parsed(p) => AutoSource::Parsed(p),
@@ -4301,7 +4460,7 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
             }
             let remaining_bytes = max_bytes.saturating_sub(out.len());
             let remaining_tokens = budget.saturating_sub(out_tokens);
-            let (file_byte_cap, file_tok_cap) = per_file_budget(
+            let (mut file_byte_cap, mut file_tok_cap) = per_file_budget(
                 &slot,
                 iter.as_slice(),
                 PackingBudget {
@@ -4340,31 +4499,110 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
                 file_byte_cap,
                 file_tok_cap,
             );
+            let mut out_tokens = out_tokens;
             let mut block_tokens = e.estimate(rendered.text.as_bytes());
+            if rendered.hit_budget
+                && iter.as_slice().is_empty()
+                && let Some((fs, fe)) = flow_range
+            {
+                let flow_len = fe - fs;
+                let no_flow_bytes = out.len() - flow_len;
+                let no_flow_tokens = estimate_without_range(e, &out, (fs, fe));
+                let (retry_byte_cap, retry_tok_cap) = final_file_budget(
+                    max_bytes.saturating_sub(no_flow_bytes),
+                    budget.saturating_sub(no_flow_tokens),
+                    output,
+                );
+                let retry = render_file_checked(
+                    e,
+                    &parsed.view(),
+                    output,
+                    &matcher,
+                    retry_byte_cap,
+                    retry_tok_cap,
+                );
+                let retry_tokens = e.estimate(retry.text.as_bytes());
+                if !retry.hit_budget
+                    && no_flow_bytes + retry.text.len() <= max_bytes
+                    && no_flow_tokens + retry_tokens <= budget
+                {
+                    out.drain(fs..fe);
+                    for item in &mut pending_sent {
+                        item.3 = item.3.saturating_sub(flow_len);
+                    }
+                    flow_range = None;
+                    out_tokens = no_flow_tokens;
+                    rendered = retry;
+                    block_tokens = retry_tokens;
+                    file_byte_cap = retry_byte_cap;
+                    file_tok_cap = retry_tok_cap;
+                }
+            }
             if output == Output::Symbols
                 && rendered_files == 0
                 && (out.len() + rendered.text.len() > max_bytes
                     || out_tokens + block_tokens > budget)
             {
-                let (win_bytes, win_tokens) = if iter.as_slice().is_empty() {
-                    (remaining_bytes, remaining_tokens)
+                let rescued = if iter.as_slice().is_empty()
+                    && let Some((fs, fe)) = flow_range
+                {
+                    let no_flow_bytes = out.len() - (fe - fs);
+                    let no_flow_tokens = estimate_without_range(e, &out, (fs, fe));
+                    if no_flow_bytes + rendered.text.len() <= max_bytes
+                        && no_flow_tokens + block_tokens <= budget
+                    {
+                        out.drain(fs..fe);
+                        flow_range = None;
+                        out_tokens = no_flow_tokens;
+                        true
+                    } else {
+                        false
+                    }
                 } else {
-                    (
-                        remaining_bytes.saturating_mul(3) / 4,
-                        (remaining_tokens.saturating_mul(3) / 4).max(80),
-                    )
+                    false
                 };
-                rendered =
-                    render_symbols_windowed(e, &parsed.view(), &matcher, win_bytes, win_tokens);
-                block_tokens = e.estimate(rendered.text.as_bytes());
+                if !rescued {
+                    let (win_bytes, win_tokens) = if iter.as_slice().is_empty() {
+                        (remaining_bytes, remaining_tokens)
+                    } else {
+                        (
+                            remaining_bytes.saturating_mul(3) / 4,
+                            (remaining_tokens.saturating_mul(3) / 4).max(80),
+                        )
+                    };
+                    rendered =
+                        render_symbols_windowed(e, &parsed.view(), &matcher, win_bytes, win_tokens);
+                    block_tokens = e.estimate(rendered.text.as_bytes());
+                }
             }
             let weak_cliff = rendered_strong_prod > 0
                 && is_weak_tail(slot.tier)
                 && ((out.len() + rendered.text.len()).saturating_mul(100)
                     > max_bytes.saturating_mul(85)
                     || (out_tokens + block_tokens).saturating_mul(100) > budget.saturating_mul(85));
-            let over_bytes = out.len() + rendered.text.len() > max_bytes;
-            let over_tokens = out_tokens + block_tokens > budget;
+            let mut over_bytes = out.len() + rendered.text.len() > max_bytes;
+            let mut over_tokens = out_tokens + block_tokens > budget;
+            if (over_bytes || over_tokens)
+                && !weak_cliff
+                && rendered_files > 0
+                && iter.as_slice().is_empty()
+                && let Some((fs, fe)) = flow_range
+            {
+                let flow_len = fe - fs;
+                let no_flow_bytes = out.len() - flow_len;
+                let no_flow_tokens = estimate_without_range(e, &out, (fs, fe));
+                if no_flow_bytes + rendered.text.len() <= max_bytes
+                    && no_flow_tokens + block_tokens <= budget
+                {
+                    out.drain(fs..fe);
+                    for item in &mut pending_sent {
+                        item.3 = item.3.saturating_sub(flow_len);
+                    }
+                    flow_range = None;
+                    over_bytes = false;
+                    over_tokens = false;
+                }
+            }
             if (over_bytes || over_tokens || weak_cliff) && rendered_files > 0 {
                 if let Some(d) = diag.as_mut() {
                     d.cutoff_reason = if weak_cliff {
@@ -4384,6 +4622,25 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
                 });
                 overflow.extend(iter);
                 break;
+            }
+            if rendered_files == 0
+                && let Some((fs, fe)) = flow_range
+            {
+                let has_hit = |s: &str| {
+                    s.lines()
+                        .any(|ln| !ln.starts_with("==> ") && !ln.starts_with('['))
+                };
+                let (probe_cut, probe_was_cut) =
+                    render::cut_lines(&rendered.text, max_bytes.saturating_sub(out.len()));
+                if probe_was_cut && !has_hit(probe_cut) {
+                    let no_flow_len = out.len() - (fe - fs);
+                    let (retry_cut, _) =
+                        render::cut_lines(&rendered.text, max_bytes.saturating_sub(no_flow_len));
+                    if has_hit(retry_cut) {
+                        out.drain(fs..fe);
+                        flow_range = None;
+                    }
+                }
             }
             let before_len = out.len();
             let (cut, was_cut) =
@@ -4457,7 +4714,7 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
         } else {
             "[full]: complete symbol bodies shown (no follow-up read needed for these symbols).\n"
         };
-        let limit = (budget + budget / 20) as f32;
+        let limit = crate::engine::budget_limit(budget) as f32;
         let scale = e.token_scale();
         let mut probe = crate::tokens::Counter::default();
         probe.feed(out.as_bytes());
@@ -4467,11 +4724,17 @@ fn search_request(e: &Engine, req: &SearchRequest) -> String {
             footer.insert_str(0, note);
         }
     }
-    let kept_body_len =
-        append_footer_within_budget(e, &mut out, &footer, budget, output != Output::Files);
+    let (kept_body_len, stripped_flow) = append_footer_within_budget(
+        e,
+        &mut out,
+        &footer,
+        budget,
+        output != Output::Files,
+        flow_range,
+    );
     if !pending_sent.is_empty() {
         for (src, start, end, end_byte) in pending_sent {
-            if end_byte <= kept_body_len {
+            if end_byte.saturating_sub(stripped_flow) <= kept_body_len {
                 e.record_sent_range(&src, start, end);
             }
         }
@@ -5235,5 +5498,94 @@ mod tests {
             wide.contains("abcdefghijk/: file_0.rs (2), file_1.rs (2)"),
             "wide budget saving >2 tokens must group: {wide}"
         );
+    }
+
+    #[test]
+    fn append_footer_within_budget_flow_rescue_and_preservation() {
+        let dir = std::env::temp_dir();
+        let ws = crate::workspace::Workspace::new(vec![dir], false, false).unwrap();
+        let e = Engine::new(ws, crate::engine::Config::default());
+
+        let pre = "2 matches in 1 file for /foo/\n";
+        let fl = "flow: alpha_long_dispatch_handler -> beta_long_downstream_sink\n";
+        let mut body =
+            String::from("==> src/mod.rs @0123456789abcdef (2 matches)\n[1-40] fn alpha()\n");
+        for i in 1..=20 {
+            body.push_str(&format!(
+                "{i}\tlet val_{i} = alpha_long_dispatch_handler({i});\n"
+            ));
+        }
+        let mut out_full = format!("{pre}{fl}{body}");
+        let flow_range = Some((pre.len(), pre.len() + fl.len()));
+        let no_flow_tok = e.estimate(format!("{pre}{body}").as_bytes());
+        let with_flow_tok = e.estimate(out_full.as_bytes());
+        assert!(with_flow_tok > no_flow_tok + 4);
+        let budget = (no_flow_tok * 20).div_ceil(21);
+        assert!(
+            crate::engine::budget_limit(budget) >= no_flow_tok
+                && crate::engine::budget_limit(budget) < with_flow_tok
+        );
+        let (kept, stripped) =
+            append_footer_within_budget(&e, &mut out_full, "", budget, true, flow_range);
+        assert_eq!(
+            stripped,
+            fl.len(),
+            "must drop flow: to avoid truncating fitting body"
+        );
+        assert_eq!(
+            kept,
+            out_full.len(),
+            "body must remain untruncated:\n{out_full}"
+        );
+        assert!(!out_full.contains("⋯ truncated"), "{out_full}");
+
+        let mut out_reserve = format!(
+            "{pre}{fl}==> src/mod.rs @0123456789abcdef (2 matches)\n[1-40] fn alpha()\n1\t{}\n2\t{}\n",
+            "x".repeat(480),
+            "y".repeat(480)
+        );
+        let limit_target = e.estimate(
+            format!(
+                "{pre}{fl}==> src/mod.rs @0123456789abcdef (2 matches)\n[1-40] fn alpha()\n1\t{}\n",
+                "x".repeat(480)
+            )
+            .as_bytes(),
+        );
+        let reserve_budget = ((limit_target + 10) * 20).div_ceil(21);
+        let (_, _) = append_footer_within_budget(
+            &e,
+            &mut out_reserve,
+            "",
+            reserve_budget,
+            true,
+            Some((pre.len(), pre.len() + fl.len())),
+        );
+        if out_reserve.contains("flow: ") {
+            assert!(
+                out_reserve.contains("==> src/mod.rs"),
+                "fit_text_kept 40-token reserve must not starve hits while leaving flow::\n{out_reserve}"
+            );
+        }
+
+        let mid_footer = format!(
+            "… 12 more files: {}\n",
+            "src/sub/mod_file.rs (3), ".repeat(14)
+        );
+        let long_hit = format!("1\tlet x = alpha(\"{}\");\n", "a".repeat(320));
+        let mut out_keep =
+            format!("{pre}{fl}==> src/a.rs @0123456789abcdef (1 match)\n[1-1] fn a()\n{long_hit}");
+        let (_, stripped_none) = append_footer_within_budget(
+            &e,
+            &mut out_keep,
+            &mid_footer,
+            200,
+            true,
+            Some((pre.len(), pre.len() + fl.len())),
+        );
+        assert_eq!(
+            stripped_none, 0,
+            "must not destroy flow: when removing it still rescues zero hits:\n{out_keep}"
+        );
+        assert!(out_keep.contains("flow: "), "{out_keep}");
     }
 }
