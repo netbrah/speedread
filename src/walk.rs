@@ -41,6 +41,53 @@ pub const ALWAYS_SKIP: &[&str] = &[
     ".parcel-cache",
 ];
 
+const VENV_MARKERS: &[&[&str]] = &[
+    &["pyvenv.cfg"],
+    &["bin", "activate"],
+    &["Scripts", "activate"],
+    &["conda-meta", "history"],
+];
+
+fn has_exact_case_file(dir: &Path, parts: &[&str]) -> bool {
+    let mut full = dir.to_path_buf();
+    for part in parts {
+        full.push(part);
+    }
+    if !std::fs::metadata(&full).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let mut cur = dir.to_path_buf();
+    for &part in parts {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            return false;
+        };
+        let expected = std::ffi::OsStr::new(part);
+        if !rd.filter_map(Result::ok).any(|e| e.file_name() == expected) {
+            return false;
+        }
+        cur.push(part);
+    }
+    true
+}
+
+fn is_python_virtualenv(dir: &Path) -> bool {
+    VENV_MARKERS
+        .iter()
+        .any(|parts| has_exact_case_file(dir, parts))
+}
+
+fn should_skip_dir(name: &std::ffi::OsStr, path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = name.as_bytes();
+    if bytes.ends_with(b".xcframework") || bytes.ends_with(b".dSYM") {
+        return true;
+    }
+    if bytes == b"env" || bytes == b"venv" {
+        return is_python_virtualenv(path);
+    }
+    false
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Entry {
     pub path: PathBuf,
@@ -915,6 +962,9 @@ mod fast {
                 continue;
             }
             let path = dir.join(name);
+            if is_dir && should_skip_dir(name, &path) {
+                continue;
+            }
             let decided = match &ctx.overrides {
                 Some(ov) => match ov.matched(&path, is_dir) {
                     Match::Ignore(_) => continue,
@@ -1098,13 +1148,17 @@ mod portable {
             .follow_links(false)
             .max_depth(opts.max_depth)
             .filter_entry(move |e| {
-                if ALWAYS_SKIP
-                    .iter()
-                    .any(|s| e.file_name() == std::ffi::OsStr::new(s))
+                if e.depth() > 0
+                    && ALWAYS_SKIP
+                        .iter()
+                        .any(|s| e.file_name() == std::ffi::OsStr::new(s))
                 {
                     return false;
                 }
                 let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
+                if e.depth() > 0 && is_dir && should_skip_dir(e.file_name(), e.path()) {
+                    return false;
+                }
                 if e.depth() > 0 && has_active_exclude_f.load(Ordering::Acquire) {
                     let whitelisted = ov_for_filter
                         .as_ref()
@@ -1789,6 +1843,106 @@ mod tests {
             assert!(
                 parent.iter().any(|p| p == "wt2/inner/keep.excluded"),
                 "{mode}: {parent:?}"
+            );
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn env_venv_content_verified_and_apple_bundles_skipped_below_root() {
+        let root = temp_walk_dir("env-bundles");
+        fs::create_dir_all(root.join("pkg/env")).unwrap();
+        fs::write(root.join("pkg/env/config.go"), "package env\n").unwrap();
+        fs::create_dir_all(root.join("src/env/scripts")).unwrap();
+        fs::write(root.join("src/env/index.ts"), "export const x = 1;\n").unwrap();
+        fs::write(root.join("src/env/scripts/activate"), "# not Scripts\n").unwrap();
+
+        fs::create_dir_all(root.join("env/lib")).unwrap();
+        fs::write(root.join("env/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        fs::write(root.join("env/lib/site.py"), "x = 1\n").unwrap();
+
+        fs::create_dir_all(root.join("venv/bin")).unwrap();
+        fs::write(root.join("venv/bin/activate"), "export VIRTUAL_ENV=1\n").unwrap();
+        fs::write(root.join("venv/lib.py"), "x = 1\n").unwrap();
+
+        fs::create_dir_all(root.join("win/venv/Scripts")).unwrap();
+        fs::write(root.join("win/venv/Scripts/activate"), "rem win\n").unwrap();
+        fs::write(root.join("win/venv/mod.py"), "x = 1\n").unwrap();
+
+        fs::create_dir_all(root.join("conda/env/conda-meta")).unwrap();
+        fs::write(root.join("conda/env/conda-meta/history"), "==> init\n").unwrap();
+        fs::write(root.join("conda/env/pkg.py"), "x = 1\n").unwrap();
+
+        fs::create_dir_all(root.join("Vendor/Foo.xcframework/ios-arm64")).unwrap();
+        fs::write(
+            root.join("Vendor/Foo.xcframework/ios-arm64/Foo.h"),
+            "void foo(void);\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("build/App.dSYM/Contents/Resources/DWARF")).unwrap();
+        fs::write(
+            root.join("build/App.dSYM/Contents/Resources/DWARF/App"),
+            "sym\n",
+        )
+        .unwrap();
+
+        for portable_only in [false, true] {
+            let mode = if portable_only { "portable" } else { "native" };
+            let files = collect_walk(&root, portable_only);
+            assert!(
+                files.iter().any(|p| p == "pkg/env/config.go"),
+                "{mode}: {files:?}"
+            );
+            assert!(
+                files.iter().any(|p| p == "src/env/index.ts"),
+                "{mode}: {files:?}"
+            );
+            assert!(
+                files.iter().any(|p| p == "src/env/scripts/activate"),
+                "{mode}: {files:?}"
+            );
+            assert!(
+                !files.iter().any(|p| p.starts_with("env/")),
+                "{mode}: {files:?}"
+            );
+            assert!(
+                !files.iter().any(|p| p.starts_with("venv/")),
+                "{mode}: {files:?}"
+            );
+            assert!(
+                !files.iter().any(|p| p.starts_with("win/venv/")),
+                "{mode}: {files:?}"
+            );
+            assert!(
+                !files.iter().any(|p| p.starts_with("conda/env/")),
+                "{mode}: {files:?}"
+            );
+            assert!(
+                !files.iter().any(|p| p.contains("Foo.xcframework")),
+                "{mode}: {files:?}"
+            );
+            assert!(
+                !files.iter().any(|p| p.contains("App.dSYM")),
+                "{mode}: {files:?}"
+            );
+
+            let xc_root = collect_walk(&root.join("Vendor/Foo.xcframework"), portable_only);
+            assert!(
+                xc_root.iter().any(|p| p == "ios-arm64/Foo.h"),
+                "{mode}: {xc_root:?}"
+            );
+            let dsym_root = collect_walk(&root.join("build/App.dSYM"), portable_only);
+            assert!(
+                dsym_root
+                    .iter()
+                    .any(|p| p == "Contents/Resources/DWARF/App"),
+                "{mode}: {dsym_root:?}"
+            );
+            let env_root = collect_walk(&root.join("env"), portable_only);
+            assert!(
+                env_root.iter().any(|p| p == "pyvenv.cfg"),
+                "{mode}: {env_root:?}"
             );
         }
 

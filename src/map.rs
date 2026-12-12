@@ -41,6 +41,19 @@ const MAX_FILES: usize = 14;
 /// Files listed at the root before summarizing: the root is always shown in
 /// full for orientation (up to this sanity cap).
 const MAX_ROOT_FILES: usize = 80;
+const FACADE_STEMS: &[&str] = &["lib", "mod", "index", "main", "__init__", "init"];
+
+fn is_facade_file(name: &str) -> bool {
+    let base = name
+        .strip_suffix(".d.ts")
+        .or_else(|| name.strip_suffix(".d.mts"))
+        .or_else(|| name.strip_suffix(".d.cts"))
+        .unwrap_or_else(|| match name.rsplit_once('.') {
+            Some((stem, _)) if !stem.is_empty() => stem,
+            _ => name,
+        });
+    FACADE_STEMS.contains(&base)
+}
 
 fn file_cap(d: usize) -> usize {
     if d == 0 { MAX_ROOT_FILES } else { MAX_FILES }
@@ -185,7 +198,16 @@ pub fn tree(
         let mut ds = std::mem::take(&mut dirs[i].dirs);
         ds.sort_by(|a, b| dirs[*a].name.cmp(&dirs[*b].name));
         dirs[i].dirs = ds;
-        dirs[i].files.sort();
+        if dirs[i].files.len() > file_cap(i) {
+            dirs[i].files.sort_by(|a, b| {
+                (!is_facade_file(&a.0))
+                    .cmp(&!is_facade_file(&b.0))
+                    .then_with(|| a.0.cmp(&b.0))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+        } else {
+            dirs[i].files.sort();
+        }
     }
 
     let mut max_bytes = e.bytes_for(budget);
@@ -521,6 +543,9 @@ fn sniff_dir_markers(dir: &Path) -> Vec<String> {
         markers.push(m);
     }
     if let Some(m) = sniff_package_json(dir) {
+        markers.push(m);
+    }
+    if let Some(m) = sniff_pnpm_workspace(dir) {
         markers.push(m);
     }
     if let Some(m) = sniff_go_mod(dir) {
@@ -952,6 +977,131 @@ fn sniff_package_json(dir: &Path) -> Option<String> {
         });
     }
     info.name.map(|n| format!("[ts/js: {n}]"))
+}
+
+fn strip_yaml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escape = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_double {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => return &line[..i],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+fn unquote_yaml_scalar(raw: &str) -> &str {
+    let t = raw.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        t[1..t.len() - 1].trim()
+    } else {
+        t
+    }
+}
+
+fn parse_yaml_flow_items(mut rest: &str, out: &mut Vec<String>) -> bool {
+    let mut closed = false;
+    if let Some(close) = rest.find(']') {
+        rest = &rest[..close];
+        closed = true;
+    }
+    for part in rest.split(',') {
+        let val = unquote_yaml_scalar(part);
+        if !val.is_empty() {
+            out.push(val.to_string());
+        }
+    }
+    closed
+}
+
+fn sniff_pnpm_workspace(dir: &Path) -> Option<String> {
+    let text = read_prefix(&dir.join("pnpm-workspace.yaml"), MAX_MANIFEST_BYTES)?;
+    let truncated = text.len() + 4 >= MAX_MANIFEST_BYTES;
+    let mut entries: Vec<String> = Vec::new();
+    let mut in_packages = false;
+    let mut in_flow = false;
+    let mut packages_indent = 0usize;
+
+    for raw_line in text.trim_start_matches('\u{feff}').lines() {
+        let clean = strip_yaml_comment(raw_line);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = clean.len() - clean.trim_start_matches([' ', '\t']).len();
+        if in_flow {
+            if parse_yaml_flow_items(trimmed, &mut entries) {
+                break;
+            }
+            continue;
+        }
+        if !in_packages {
+            if indent == 0
+                && let Some(rest) = trimmed.strip_prefix("packages:")
+            {
+                let rest = rest.trim();
+                if let Some(after) = rest.strip_prefix('[') {
+                    if parse_yaml_flow_items(after, &mut entries) {
+                        break;
+                    }
+                    in_flow = true;
+                } else if rest.is_empty() {
+                    in_packages = true;
+                    packages_indent = indent;
+                }
+            }
+            continue;
+        }
+        if indent <= packages_indent && !trimmed.starts_with('-') {
+            break;
+        }
+        if let Some(after) = trimmed.strip_prefix('-')
+            && (after.is_empty() || after.starts_with(|c: char| c.is_ascii_whitespace()))
+        {
+            let val = unquote_yaml_scalar(after);
+            if !val.is_empty() {
+                entries.push(val.to_string());
+            }
+        }
+    }
+
+    if entries.is_empty() {
+        return None;
+    }
+    let positive: Vec<&str> = entries
+        .iter()
+        .map(String::as_str)
+        .filter(|e| !e.starts_with('!'))
+        .collect();
+    let concrete_count = (!truncated
+        && !positive.is_empty()
+        && !positive.iter().any(|e| e.contains(['*', '?', '[', '{'])))
+    .then_some(positive.len());
+    Some(match concrete_count {
+        Some(n) => format!("[pnpm workspace, {}]", plural(n, "package")),
+        None => "[pnpm workspace]".to_string(),
+    })
 }
 
 fn sniff_go_mod(dir: &Path) -> Option<String> {
@@ -1517,6 +1667,7 @@ mod tests {
         outside.write("package.json", "{\"name\":\"leaked-pkg\"}\n");
         outside.write("go.mod", "module leaked.example/mod\n");
         outside.write("pyproject.toml", "[project]\nname = \"leaked-py\"\n");
+        outside.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
 
         let ws = TempDir::new("symlink-ws");
         symlink(outside.0.join("Cargo.toml"), ws.0.join("Cargo.toml")).unwrap();
@@ -1527,7 +1678,67 @@ mod tests {
             ws.0.join("pyproject.toml"),
         )
         .unwrap();
+        symlink(
+            outside.0.join("pnpm-workspace.yaml"),
+            ws.0.join("pnpm-workspace.yaml"),
+        )
+        .unwrap();
 
         assert!(sniff_dir_markers(&ws.0).is_empty());
+    }
+
+    #[test]
+    fn sniff_pnpm_workspace_variants_and_facade_stems() {
+        let glob_ws = TempDir::new("pnpm-glob");
+        glob_ws.write(
+            "pnpm-workspace.yaml",
+            "# workspace\npackages:\n  - 'packages/*'\n  - '!**/test/**'\ncatalog:\n  react: ^19\n",
+        );
+        assert_eq!(
+            sniff_pnpm_workspace(&glob_ws.0).as_deref(),
+            Some("[pnpm workspace]")
+        );
+
+        let concrete = TempDir::new("pnpm-concrete");
+        concrete.write(
+            "pnpm-workspace.yaml",
+            "packages:\n  - packages/core\n  - packages/cli\n",
+        );
+        assert_eq!(
+            sniff_pnpm_workspace(&concrete.0).as_deref(),
+            Some("[pnpm workspace, 2 packages]")
+        );
+
+        let flow = TempDir::new("pnpm-flow");
+        flow.write("pnpm-workspace.yaml", "packages: ['apps/*', 'libs/*']\n");
+        assert_eq!(
+            sniff_pnpm_workspace(&flow.0).as_deref(),
+            Some("[pnpm workspace]")
+        );
+
+        let empty = TempDir::new("pnpm-empty");
+        empty.write("pnpm-workspace.yaml", "packages: []\n");
+        assert_eq!(sniff_pnpm_workspace(&empty.0), None);
+
+        for name in [
+            "lib.rs",
+            "mod.rs",
+            "index.ts",
+            "index.d.ts",
+            "main.go",
+            "__init__.py",
+            "init.lua",
+        ] {
+            assert!(is_facade_file(name), "{name}");
+        }
+        for name in [
+            "index.test.ts",
+            "lib.spec.ts",
+            "main_test.go",
+            "a01.rs",
+            ".index",
+        ] {
+            assert!(!is_facade_file(name), "{name}");
+        }
     }
 }

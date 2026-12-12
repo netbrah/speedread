@@ -16,7 +16,7 @@ use tree_sitter::{InputEdit, Node, ParseOptions, Parser, Point};
 use crate::lang::LangId;
 use crate::walk::Limits;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Function,
     Method,
@@ -236,22 +236,21 @@ impl Outline {
         self.qualified(i).join(".")
     }
 
-    /// Find symbols matching a (possibly qualified) name such as `parse`,
-    /// `Parser.parse`, `Parser::parse`, `Parser:parse` (Lua) or `tool.poetry`.
     pub fn find(&self, query: &str) -> Vec<usize> {
-        let query = query.trim().trim_end_matches("()");
-        let hits = self.find_segments(&split_segments(query));
+        let raw = query.trim().trim_end_matches("()");
+        let hits = self.find_segments(&split_segments(raw));
         if !hits.is_empty() {
             return hits;
         }
-        if lua_method_query(query) {
-            let hits = self.find_segments(&split_segments(&query.replace(':', ".")));
+        let norm = normalize_symbol_query(raw);
+        if norm != raw {
+            let hits = self.find_segments(&split_segments(&norm));
             if !hits.is_empty() {
                 return hits;
             }
         }
         if self.symbols.iter().any(|s| s.kind == Kind::Heading) {
-            return self.find_heading_slug(query);
+            return self.find_heading_slug(raw);
         }
         Vec::new()
     }
@@ -322,32 +321,57 @@ impl Outline {
         Vec::new()
     }
 
-    /// Symbol names closest to `query`, for "did you mean" hints.
     pub fn suggest(&self, query: &str, limit: usize) -> Vec<String> {
-        let q = split_segments(query)
-            .last()
-            .copied()
-            .unwrap_or(query)
-            .to_ascii_lowercase();
-        let mut scored: Vec<(usize, String)> = self
+        if limit == 0 {
+            return Vec::new();
+        }
+        let norm = normalize_symbol_query(query);
+        let q_segs = split_segments(&norm);
+        let Some(&q_raw) = q_segs.last() else {
+            return Vec::new();
+        };
+        let q_prefix = &q_segs[..q_segs.len().saturating_sub(1)];
+        let q_lower = q_raw.to_ascii_lowercase();
+        if q_lower.is_empty() {
+            return Vec::new();
+        }
+        let q_toks = ident_tokens(q_raw);
+        let q_canon: Vec<&str> = q_toks.iter().map(|t| canonical_abbrev(t)).collect();
+        let q_flat: String = q_toks.concat();
+
+        let mut scored: Vec<(u8, u8, usize, String)> = self
             .symbols
             .iter()
             .enumerate()
             .filter(|(_, s)| !matches!(s.kind, Kind::Heading))
-            .map(|(i, s)| {
-                let n = s.name.to_ascii_lowercase();
-                let d = if n.contains(&q) || q.contains(&n) {
+            .filter_map(|(i, s)| {
+                let (tier, pen) =
+                    score_symbol_match(q_raw, &q_lower, &q_toks, &q_canon, &q_flat, &s.name)?;
+                let qual_pen = if q_prefix.is_empty() {
                     0
                 } else {
-                    crate::util::levenshtein(&n, &q)
+                    let chain = self.qualified(i);
+                    let parent_chain = &chain[..chain.len().saturating_sub(1)];
+                    if qualifier_matches(parent_chain, q_prefix) {
+                        0
+                    } else {
+                        1
+                    }
                 };
-                (d, self.qualified_name(i))
+                Some((tier, qual_pen, pen, self.qualified_name(i)))
             })
-            .filter(|(d, _)| *d <= (q.len() / 3).max(2))
             .collect();
         scored.sort();
-        scored.dedup_by(|a, b| a.1 == b.1);
-        scored.into_iter().take(limit).map(|(_, n)| n).collect()
+        let mut out = Vec::with_capacity(limit.min(scored.len()));
+        for (_, _, _, name) in scored {
+            if !out.contains(&name) {
+                out.push(name);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     /// Top-level symbol names (used by repo maps).
@@ -386,9 +410,239 @@ pub(crate) fn heading_slug(s: &str) -> String {
     out
 }
 
-/// `initWithFrame:style:` → `initWithFrame` (Objective-C selectors).
 fn strip_selector(s: &str) -> &str {
     s.split(':').next().unwrap_or(s)
+}
+
+fn normalize_symbol_query(query: &str) -> String {
+    let mut s = query.trim().trim_end_matches("()");
+    if let Some((head, arity)) = s.rsplit_once('/')
+        && !head.is_empty()
+        && !arity.is_empty()
+        && arity.bytes().all(|b| b.is_ascii_digit())
+    {
+        s = head.trim_end_matches("()");
+    }
+    while let Some(rest) = s
+        .strip_prefix("crate::")
+        .or_else(|| s.strip_prefix("self::"))
+        .or_else(|| s.strip_prefix("super::"))
+    {
+        s = rest;
+    }
+    if s.contains(':') && !s.ends_with(':') {
+        s.split("::")
+            .map(|part| part.replace(':', "."))
+            .collect::<Vec<_>>()
+            .join("::")
+    } else {
+        s.to_string()
+    }
+}
+
+fn ident_tokens(s: &str) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let split = if cur.is_empty() {
+            false
+        } else {
+            let prev = chars[i - 1];
+            let next = chars.get(i + 1).copied();
+            ((prev.is_lowercase() || prev.is_ascii_digit()) && c.is_uppercase())
+                || (prev.is_uppercase() && c.is_uppercase() && next.is_some_and(char::is_lowercase))
+        };
+        if split {
+            tokens.push(std::mem::take(&mut cur));
+        }
+        for lc in c.to_lowercase() {
+            cur.push(lc);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn canonical_abbrev(tok: &str) -> &str {
+    match tok {
+        "cfg" | "conf" | "config" | "configuration" => "config",
+        "ctx" | "context" => "context",
+        "err" | "errs" | "error" | "errors" => "error",
+        "req" | "reqs" | "request" | "requests" => "request",
+        "resp" | "res" | "response" | "responses" => "response",
+        "auth" | "authn" | "authz" | "authenticate" | "authentication" | "authorize"
+        | "authorization" => "auth",
+        "db" | "database" | "databases" => "database",
+        "txn" | "tx" | "transaction" | "transactions" => "transaction",
+        "idx" | "index" | "indices" | "indexes" => "index",
+        "len" | "length" => "length",
+        "str" | "string" | "strings" => "string",
+        "buf" | "buffer" | "buffers" => "buffer",
+        "dir" | "dirs" | "directory" | "directories" => "directory",
+        "doc" | "docs" | "document" | "documents" | "documentation" => "document",
+        "env" | "envs" | "environment" | "environments" => "environment",
+        "fn" | "func" | "funcs" | "function" | "functions" => "function",
+        "impl" | "implement" | "implementation" => "impl",
+        "init" | "initial" | "initialize" | "initialization" | "initialise" => "init",
+        "msg" | "msgs" | "message" | "messages" => "message",
+        "opt" | "opts" | "option" | "options" => "option",
+        "param" | "params" | "parameter" | "parameters" => "param",
+        "pkg" | "pkgs" | "package" | "packages" => "package",
+        "prev" | "previous" => "previous",
+        "proc" | "procs" | "process" | "processes" => "process",
+        "ptr" | "ptrs" | "pointer" | "pointers" => "pointer",
+        "ref" | "refs" | "reference" | "references" => "reference",
+        "repo" | "repos" | "repository" | "repositories" => "repository",
+        "ret" | "return" | "returns" => "return",
+        "src" | "source" | "sources" => "source",
+        "svc" | "svcs" | "service" | "services" => "service",
+        "srv" | "server" | "servers" => "server",
+        "sym" | "syms" | "symbol" | "symbols" => "symbol",
+        "tmp" | "temp" | "temporary" => "temp",
+        "tok" | "toks" | "token" | "tokens" => "token",
+        "util" | "utils" | "utility" | "utilities" => "util",
+        "val" | "vals" | "value" | "values" => "value",
+        "var" | "vars" | "variable" | "variables" => "variable",
+        "ver" | "vers" | "version" | "versions" => "version",
+        "ws" | "workspace" | "workspaces" => "workspace",
+        _ => tok,
+    }
+}
+
+fn qualifier_matches(parent_chain: &[&str], q_prefix: &[&str]) -> bool {
+    if parent_chain.len() < q_prefix.len() {
+        return false;
+    }
+    let tail = &parent_chain[parent_chain.len() - q_prefix.len()..];
+    tail.iter().zip(q_prefix).all(|(a, b)| {
+        if a.eq_ignore_ascii_case(b) {
+            return true;
+        }
+        let at = ident_tokens(a);
+        let bt = ident_tokens(b);
+        !at.is_empty()
+            && at.len() == bt.len()
+            && at
+                .iter()
+                .zip(&bt)
+                .all(|(x, y)| canonical_abbrev(x) == canonical_abbrev(y))
+    })
+}
+
+fn token_overlap_score(q_canon: &[&str], n_canon: &[&str]) -> Option<usize> {
+    if q_canon.is_empty() || n_canon.is_empty() {
+        return None;
+    }
+    let mut used = vec![false; n_canon.len()];
+    let mut exact = 0usize;
+    let mut approx = 0usize;
+    let mut unmatched_q = Vec::new();
+    for &qt in q_canon {
+        if let Some(pos) = n_canon
+            .iter()
+            .enumerate()
+            .position(|(j, &nt)| !used[j] && qt == nt)
+        {
+            used[pos] = true;
+            exact += 1;
+        } else {
+            unmatched_q.push(qt);
+        }
+    }
+    for qt in unmatched_q {
+        let best = n_canon
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| !used[j])
+            .find_map(|(j, &nt)| {
+                let prefix =
+                    (qt.len() >= 3 && nt.starts_with(qt)) || (nt.len() >= 3 && qt.starts_with(nt));
+                let typo = qt.len() >= 4
+                    && nt.len() >= 4
+                    && crate::util::levenshtein(qt, nt)
+                        <= if qt.len() >= 5 && nt.len() >= 5 { 2 } else { 1 };
+                (prefix || typo).then_some(j)
+            });
+        if let Some(pos) = best {
+            used[pos] = true;
+            approx += 1;
+        }
+    }
+    let matched = exact + approx;
+    if matched == 0
+        || matched * 2 < q_canon.len()
+        || (matched < q_canon.len() && matched * 2 < n_canon.len())
+    {
+        return None;
+    }
+    Some((q_canon.len() - matched) * 8 + (n_canon.len() - matched) * 2 + approx * 3)
+}
+
+fn score_symbol_match(
+    q_raw: &str,
+    q_lower: &str,
+    q_toks: &[String],
+    q_canon: &[&str],
+    q_flat: &str,
+    cand: &str,
+) -> Option<(u8, usize)> {
+    let n_lower = cand.to_ascii_lowercase();
+    if n_lower.is_empty() {
+        return None;
+    }
+    let n_toks = ident_tokens(cand);
+    let n_canon: Vec<&str> = n_toks.iter().map(|t| canonical_abbrev(t)).collect();
+    let n_flat: String = n_toks.concat();
+    if !q_flat.is_empty() && n_flat.is_empty() {
+        return None;
+    }
+    let len_diff = n_lower.len().abs_diff(q_lower.len());
+
+    if (!q_flat.is_empty() && !n_flat.is_empty() && n_flat == q_flat)
+        || (!q_canon.is_empty() && n_canon == q_canon)
+    {
+        let sub = if cand.eq_ignore_ascii_case(q_raw) {
+            0
+        } else if q_toks == n_toks {
+            1
+        } else if q_flat == n_flat {
+            2
+        } else {
+            3
+        };
+        return Some((0, sub * 100 + len_diff));
+    }
+
+    if n_lower.contains(q_lower)
+        || q_lower.contains(&n_lower)
+        || (!q_flat.is_empty()
+            && !n_flat.is_empty()
+            && (n_flat.contains(q_flat) || q_flat.contains(&n_flat)))
+    {
+        return Some((1, len_diff));
+    }
+
+    if let Some(pen) = token_overlap_score(q_canon, &n_canon) {
+        return Some((2, pen * 100 + len_diff));
+    }
+
+    let mut d = crate::util::levenshtein(&n_lower, q_lower);
+    if !q_flat.is_empty() && !n_flat.is_empty() {
+        d = d.min(crate::util::levenshtein(&n_flat, q_flat));
+    }
+    if d <= (q_lower.len() / 3).max(2) {
+        return Some((3, d * 100 + len_diff));
+    }
+    None
 }
 
 thread_local! {
@@ -630,10 +884,412 @@ fn luau_attribute_end(src: &[u8], i: usize) -> Option<usize> {
     Some(j)
 }
 
+fn strip_c_line_comments(line: &[u8]) -> String {
+    let mut out = Vec::with_capacity(line.len());
+    let mut i = 0;
+    let n = line.len();
+    let mut in_str = false;
+    while i < n {
+        let b = line[i];
+        if in_str {
+            out.push(b);
+            if b == b'\\' && i + 1 < n {
+                i += 1;
+                out.push(line[i]);
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < n && line[i + 1] == b'/' {
+            break;
+        }
+        if b == b'/' && i + 1 < n && line[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(line[i] == b'*' && line[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            out.push(b' ');
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).trim().to_string()
+}
+
+fn c_preproc_keyword(line: &[u8]) -> Option<(&str, &str)> {
+    let s = std::str::from_utf8(line).ok()?;
+    let rest = s.trim_start().strip_prefix('#')?.trim_start();
+    let end = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+    if end == 0 {
+        return None;
+    }
+    Some((&rest[..end], rest[end..].trim_start()))
+}
+
+fn is_cplusplus_guard_open(line: &[u8]) -> bool {
+    let Some((kw, rest)) = c_preproc_keyword(line) else {
+        return false;
+    };
+    let clean = strip_c_line_comments(rest.as_bytes());
+    match kw {
+        "ifdef" => clean == "__cplusplus",
+        "if" => {
+            let Some(after) = clean.strip_prefix("defined") else {
+                return false;
+            };
+            let after = after.trim_start();
+            if let Some(inner) = after.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                inner.trim() == "__cplusplus"
+            } else {
+                after == "__cplusplus"
+            }
+        }
+        _ => false,
+    }
+}
+
+fn is_extern_c_guard_body(body: &str) -> bool {
+    let t = body.trim();
+    if t == "}" || t == "};" {
+        return true;
+    }
+    if let Some(after_extern) = t.strip_prefix("extern")
+        && after_extern.starts_with(|c: char| c.is_ascii_whitespace())
+        && let Some(after_c) = after_extern.trim_start().strip_prefix("\"C\"")
+    {
+        return after_c.trim() == "{";
+    }
+    false
+}
+
+fn blank_byte_span(buf: &mut [u8], start: usize, end: usize) {
+    for b in &mut buf[start..end] {
+        if *b != b'\n' && *b != b'\r' {
+            *b = b' ';
+        }
+    }
+}
+
+fn line_byte_ranges(src: &[u8]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    for nl in memchr::memchr_iter(b'\n', src) {
+        ranges.push((start, nl));
+        start = nl + 1;
+    }
+    if start < src.len() {
+        ranges.push((start, src.len()));
+    }
+    ranges
+}
+
+fn sanitize_extern_c_guards(src: &[u8]) -> Option<Vec<u8>> {
+    memchr::memmem::find(src, b"__cplusplus")?;
+    let ranges = line_byte_ranges(src);
+    let mut out: Option<Vec<u8>> = None;
+    let mut in_block = false;
+    let mut i = 0usize;
+    while i < ranges.len() {
+        let (ls, le) = ranges[i];
+        let line_i = &src[ls..le];
+        if in_block || !is_cplusplus_guard_open(line_i) {
+            in_block = update_block_comment_state(line_i, in_block);
+            i += 1;
+            continue;
+        }
+        let max_k = (i + 8).min(ranges.len());
+        let mut matched_end = None;
+        let mut body = String::new();
+        let mut look_in_block = update_block_comment_state(line_i, false);
+        for (k, &(ks, ke)) in ranges.iter().enumerate().take(max_k).skip(i + 1) {
+            let line = &src[ks..ke];
+            if !look_in_block && let Some((kw, _)) = c_preproc_keyword(line) {
+                if kw == "endif" {
+                    if is_extern_c_guard_body(&body) {
+                        matched_end = Some((k, update_block_comment_state(line, false)));
+                    }
+                    break;
+                }
+                if matches!(
+                    kw,
+                    "if" | "ifdef" | "ifndef" | "elif" | "elifdef" | "elifndef" | "else"
+                ) {
+                    break;
+                }
+            }
+            if !look_in_block {
+                let part = strip_c_line_comments(line);
+                if !part.is_empty() {
+                    if !body.is_empty() {
+                        body.push(' ');
+                    }
+                    body.push_str(&part);
+                }
+            }
+            look_in_block = update_block_comment_state(line, look_in_block);
+        }
+        if let Some((end_line, next_in_block)) = matched_end {
+            let buf = out.get_or_insert_with(|| src.to_vec());
+            blank_byte_span(buf, ranges[i].0, ranges[end_line].1);
+            in_block = next_in_block;
+            i = end_line + 1;
+        } else {
+            in_block = update_block_comment_state(line_i, false);
+            i += 1;
+        }
+    }
+    out
+}
+
+const MAX_C_BRANCH_VIEWS: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CondDir {
+    If,
+    Elif,
+    Else,
+    Endif,
+}
+
+fn line_has_backslash_cont(line: &[u8]) -> bool {
+    let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+    trimmed.ends_with(b"\\")
+}
+
+fn update_block_comment_state(line: &[u8], mut in_block: bool) -> bool {
+    let mut i = 0usize;
+    let n = line.len();
+    let mut quote: Option<u8> = None;
+    while i < n {
+        if in_block {
+            if line[i] == b'*' && i + 1 < n && line[i + 1] == b'/' {
+                in_block = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = quote {
+            if line[i] == b'\\' && i + 1 < n {
+                i += 2;
+            } else {
+                if line[i] == q {
+                    quote = None;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if line[i] == b'/' && i + 1 < n && line[i + 1] == b'/' {
+            break;
+        }
+        if line[i] == b'/' && i + 1 < n && line[i + 1] == b'*' {
+            in_block = true;
+            i += 2;
+            continue;
+        }
+        if line[i] == b'"' || line[i] == b'\'' {
+            quote = Some(line[i]);
+        }
+        i += 1;
+    }
+    in_block
+}
+
+fn classify_c_cond_lines(src: &[u8], ranges: &[(usize, usize)]) -> Vec<Option<CondDir>> {
+    let mut dirs = vec![None; ranges.len()];
+    let mut in_block = false;
+    let mut in_cont = false;
+    for (i, &(ls, le)) in ranges.iter().enumerate() {
+        let line = &src[ls..le];
+        if in_cont {
+            in_cont = line_has_backslash_cont(line);
+            continue;
+        }
+        if !in_block && let Some((kw, _)) = c_preproc_keyword(line) {
+            dirs[i] = match kw {
+                "if" | "ifdef" | "ifndef" => Some(CondDir::If),
+                "elif" | "elifdef" | "elifndef" => Some(CondDir::Elif),
+                "else" => Some(CondDir::Else),
+                "endif" => Some(CondDir::Endif),
+                _ => None,
+            };
+            if dirs[i].is_some() {
+                in_cont = line_has_backslash_cont(line);
+                continue;
+            }
+        }
+        in_block = update_block_comment_state(line, in_block);
+    }
+    dirs
+}
+
+fn build_c_branch_views(src: &[u8]) -> Vec<Vec<u8>> {
+    if memchr::memchr(b'#', src).is_none() {
+        return Vec::new();
+    }
+    let ranges = line_byte_ranges(src);
+    let dirs = classify_c_cond_lines(src, &ranges);
+    let mut arm_counts: Vec<usize> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    for &d in &dirs {
+        match d {
+            Some(CondDir::If) => {
+                let id = arm_counts.len();
+                arm_counts.push(1);
+                open.push(id);
+            }
+            Some(CondDir::Elif | CondDir::Else) => {
+                if let Some(&id) = open.last() {
+                    arm_counts[id] += 1;
+                }
+            }
+            Some(CondDir::Endif) => {
+                open.pop();
+            }
+            None => {}
+        }
+    }
+    let max_arms = arm_counts.iter().copied().max().unwrap_or(1);
+    if max_arms < 2 {
+        return Vec::new();
+    }
+    struct CondFrame {
+        parent_active: bool,
+        target: usize,
+        cur: usize,
+    }
+    let num_views = max_arms.min(MAX_C_BRANCH_VIEWS);
+    let mut views = Vec::with_capacity(num_views);
+    for v in 0..num_views {
+        let mut buf = src.to_vec();
+        let mut stack: Vec<CondFrame> = Vec::new();
+        let mut block_idx = 0usize;
+        let mut blank_cont = false;
+        for (i, &(ls, le)) in ranges.iter().enumerate() {
+            if blank_cont {
+                blank_cont = line_has_backslash_cont(&src[ls..le]);
+                blank_byte_span(&mut buf, ls, le);
+                continue;
+            }
+            match dirs[i] {
+                Some(CondDir::If) => {
+                    let count = arm_counts[block_idx];
+                    block_idx += 1;
+                    let parent_active = stack
+                        .last()
+                        .is_none_or(|f| f.parent_active && f.cur == f.target);
+                    let target = v.min(count.saturating_sub(1));
+                    stack.push(CondFrame {
+                        parent_active,
+                        target,
+                        cur: 0,
+                    });
+                    blank_cont = line_has_backslash_cont(&src[ls..le]);
+                    blank_byte_span(&mut buf, ls, le);
+                }
+                Some(CondDir::Elif | CondDir::Else) => {
+                    if let Some(top) = stack.last_mut() {
+                        top.cur += 1;
+                    }
+                    blank_cont = line_has_backslash_cont(&src[ls..le]);
+                    blank_byte_span(&mut buf, ls, le);
+                }
+                Some(CondDir::Endif) => {
+                    stack.pop();
+                    blank_cont = line_has_backslash_cont(&src[ls..le]);
+                    blank_byte_span(&mut buf, ls, le);
+                }
+                None => {
+                    let active = stack
+                        .last()
+                        .is_none_or(|f| f.parent_active && f.cur == f.target);
+                    if !active {
+                        blank_byte_span(&mut buf, ls, le);
+                    }
+                }
+            }
+        }
+        views.push(buf);
+    }
+    views
+}
+
+fn merge_symbols(base: &mut Vec<Symbol>, extra: Vec<Symbol>) -> bool {
+    let mut seen: std::collections::HashMap<(Kind, String, u32), u32> = base
+        .iter()
+        .enumerate()
+        .map(|(i, s)| ((s.kind, s.name.clone(), s.def), i as u32))
+        .collect();
+    let mut map: Vec<Option<u32>> = vec![None; extra.len()];
+    let mut added = false;
+    for (vi, mut sym) in extra.into_iter().enumerate() {
+        let new_parent = sym
+            .parent
+            .and_then(|p| map.get(p as usize).copied().flatten());
+        let key = (sym.kind, sym.name.clone(), sym.def);
+        if let Some(&existing) = seen.get(&key) {
+            let cur = &mut base[existing as usize];
+            if sym.end > cur.end {
+                cur.end = sym.end;
+                if sym.collapse.is_some() {
+                    cur.collapse = sym.collapse;
+                }
+            } else if cur.collapse.is_none() && sym.collapse.is_some() {
+                cur.collapse = sym.collapse;
+            }
+            map[vi] = Some(existing);
+            continue;
+        }
+        sym.parent = new_parent;
+        sym.depth = new_parent.map_or(0, |p| base[p as usize].depth + 1);
+        let idx = base.len() as u32;
+        seen.insert(key, idx);
+        base.push(sym);
+        map[vi] = Some(idx);
+        added = true;
+    }
+    added
+}
+
+fn sort_merged_symbols(syms: &mut Vec<Symbol>) {
+    let mut order: Vec<usize> = (0..syms.len()).collect();
+    order.sort_by_key(|&i| (syms[i].def, syms[i].depth, syms[i].start, i));
+    let mut inv = vec![0u32; syms.len()];
+    for (new_idx, &old_idx) in order.iter().enumerate() {
+        inv[old_idx] = new_idx as u32;
+    }
+    let old = std::mem::take(syms);
+    let mut slots: Vec<Option<Symbol>> = old.into_iter().map(Some).collect();
+    syms.reserve(order.len());
+    for old_idx in order {
+        let mut s = slots[old_idx].take().unwrap();
+        s.parent = s.parent.map(|p| inv[p as usize]);
+        syms.push(s);
+    }
+}
+
 /// Source with constructs the grammar cannot parse blanked in place.
 fn sanitize(lang: LangId, src: &[u8]) -> Option<Vec<u8>> {
     match lang {
-        LangId::ObjC | LangId::C | LangId::Cpp => sanitize_apple_macros(src),
+        LangId::ObjC | LangId::C | LangId::Cpp => {
+            let mut out = sanitize_apple_macros(src);
+            if let Some(next) = sanitize_extern_c_guards(out.as_deref().unwrap_or(src)) {
+                out = Some(next);
+            }
+            out
+        }
         LangId::Luau => sanitize_luau_attributes(src),
         _ => None,
     }
@@ -806,10 +1462,47 @@ pub fn parse_outline_with_tree_bounded(
         spans: Vec::new(),
         elide_comments: Vec::new(),
         doc_lines: Vec::new(),
+        plain_comments: Vec::new(),
     };
     let root = tree.root_node();
     ex.extract_file_metadata(root);
     ex.run(root);
+    if matches!(lang, LangId::C | LangId::Cpp)
+        && root.has_error()
+        && orig_src.len() <= crate::source::MAX_PARSE
+        && !limits.is_some_and(Limits::expired)
+    {
+        let mut added_any = false;
+        for view in build_c_branch_views(src) {
+            if limits.is_some_and(Limits::expired) {
+                break;
+            }
+            let Some(vtree) = parse_with(lang, &view, limits) else {
+                continue;
+            };
+            let mut vex = Extractor {
+                lang,
+                src: &view,
+                orig_src,
+                lines,
+                syms: Vec::new(),
+                elide: Vec::new(),
+                module_doc: None,
+                file_attrs: Vec::new(),
+                spans: Vec::new(),
+                elide_comments: Vec::new(),
+                doc_lines: Vec::new(),
+                plain_comments: Vec::new(),
+            };
+            vex.run(vtree.root_node());
+            if merge_symbols(&mut ex.syms, vex.syms) {
+                added_any = true;
+            }
+        }
+        if added_any {
+            sort_merged_symbols(&mut ex.syms);
+        }
+    }
     if lang == LangId::Python {
         ex.elide_docstring(root);
     }
@@ -857,6 +1550,19 @@ struct DocLineEntry {
     has_text: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlainCommentKind {
+    Slash,
+    Hash,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PlainCommentEntry {
+    row: u32,
+    kind: PlainCommentKind,
+    has_text: bool,
+}
+
 struct Extractor<'a> {
     lang: LangId,
     src: &'a [u8],
@@ -869,6 +1575,7 @@ struct Extractor<'a> {
     spans: Vec<ByteSpan>,
     elide_comments: Vec<(u32, u32)>,
     doc_lines: Vec<DocLineEntry>,
+    plain_comments: Vec<PlainCommentEntry>,
 }
 
 const MAX_NAME: usize = 120;
@@ -2341,7 +3048,87 @@ impl<'a> Extractor<'a> {
             }
         }
         self.elide_doc_line_continuations();
+        self.elide_plain_comments();
         merge_line_ranges(&mut self.elide_comments);
+    }
+
+    fn row_is_blank_or_comment_span(&self, row: u32) -> bool {
+        let Some(&start) = self.lines.get(row as usize) else {
+            return true;
+        };
+        let s = start as usize;
+        let e = self
+            .lines
+            .get(row as usize + 1)
+            .map_or(self.orig_src.len(), |&next| next as usize)
+            .min(self.orig_src.len());
+        let Some(rel) = self.orig_src[s.min(e)..e]
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+        else {
+            return true;
+        };
+        let pos = (s + rel) as u32;
+        let idx = self.spans.partition_point(|sp| sp.end <= pos);
+        self.spans.get(idx).is_some_and(|sp| {
+            sp.start <= pos
+                && pos < sp.end
+                && matches!(sp.kind, SpanKind::Comment | SpanKind::DirectiveComment)
+        })
+    }
+
+    fn elide_plain_comments(&mut self) {
+        if self.plain_comments.is_empty() {
+            return;
+        }
+        self.plain_comments.sort_unstable_by_key(|e| e.row);
+        self.plain_comments.dedup_by_key(|e| e.row);
+        let mut keep = vec![false; self.plain_comments.len()];
+
+        for sym in &self.syms {
+            if sym.start >= sym.def {
+                continue;
+            }
+            let mut run_end_idx: Option<usize> = None;
+            let mut r = sym.def;
+            while r > sym.start {
+                r -= 1;
+                if let Ok(idx) = self.plain_comments.binary_search_by_key(&r, |e| e.row) {
+                    run_end_idx = Some(idx);
+                    break;
+                }
+                if self.row_is_blank_or_comment_span(r) {
+                    break;
+                }
+            }
+            let Some(end_idx) = run_end_idx else {
+                continue;
+            };
+            let run_kind = self.plain_comments[end_idx].kind;
+            let mut start_idx = end_idx;
+            while start_idx > 0 {
+                let prev = self.plain_comments[start_idx - 1];
+                let cur = self.plain_comments[start_idx];
+                if prev.row + 1 == cur.row && prev.row >= sym.start && prev.kind == run_kind {
+                    start_idx -= 1;
+                } else {
+                    break;
+                }
+            }
+            if let Some(summary_idx) =
+                (start_idx..=end_idx).find(|&k| self.plain_comments[k].has_text)
+            {
+                for flag in &mut keep[start_idx..=summary_idx] {
+                    *flag = true;
+                }
+            }
+        }
+
+        for (idx, entry) in self.plain_comments.iter().enumerate() {
+            if !keep[idx] {
+                self.elide_comments.push((entry.row, entry.row));
+            }
+        }
     }
 
     fn elide_doc_line_continuations(&mut self) {
@@ -2411,6 +3198,14 @@ impl<'a> Extractor<'a> {
                 return;
             }
             if is_block_doc_comment(self.lang, orig) {
+                return;
+            }
+            if let Some((plain_kind, has_text)) = plain_line_comment(orig) {
+                self.plain_comments.push(PlainCommentEntry {
+                    row: sr,
+                    kind: plain_kind,
+                    has_text,
+                });
                 return;
             }
             self.elide_comments.push((sr, er));
@@ -3254,6 +4049,28 @@ fn line_doc_comment(lang: LangId, raw: &str) -> Option<(DocLineKind, bool)> {
     None
 }
 
+fn plain_line_comment(raw: &str) -> Option<(PlainCommentKind, bool)> {
+    let t = raw.trim_start();
+    if let Some(rest) = t.strip_prefix("//")
+        && !rest.starts_with('/')
+    {
+        return Some((
+            PlainCommentKind::Slash,
+            rest.chars().any(char::is_alphanumeric),
+        ));
+    }
+    if let Some(rest) = t.strip_prefix('#')
+        && !rest.starts_with('!')
+        && !rest.starts_with("##")
+    {
+        return Some((
+            PlainCommentKind::Hash,
+            rest.chars().any(char::is_alphanumeric),
+        ));
+    }
+    None
+}
+
 fn is_block_doc_comment(lang: LangId, raw: &str) -> bool {
     let t = raw.trim_start();
     if let Some(rest) = t.strip_prefix("/**")
@@ -3559,5 +4376,109 @@ const wrapped = init(require(\"inner\"));
             jo.span_kind_at(js.find("\"./init\"").unwrap() as u32),
             Some(SpanKind::Import)
         );
+    }
+
+    #[test]
+    fn extern_c_guard_sanitization_preserves_length_and_newlines() {
+        let src = b"#ifndef API_H\n#define API_H\n#ifdef __cplusplus\nextern \"C\" {\n#endif\nint api_init(int flags);\nint api_shutdown(void);\n#if defined(__cplusplus)\n} /* extern \"C\" */\n#endif\n#endif\n";
+        let cleaned = sanitize(LangId::C, src).expect("sanitized");
+        assert_eq!(cleaned.len(), src.len());
+        let src_nls: Vec<usize> = memchr::memchr_iter(b'\n', src).collect();
+        let cln_nls: Vec<usize> = memchr::memchr_iter(b'\n', &cleaned).collect();
+        assert_eq!(src_nls, cln_nls);
+        let ls = crate::source::line_starts(src);
+        let o = parse_outline(LangId::C, src, &ls).unwrap();
+        assert_eq!(o.find("api_init").len(), 1);
+        assert_eq!(o.find("api_shutdown").len(), 1);
+        assert!(sanitize(LangId::C, b"int plain(void) { return 0; }\n").is_none());
+    }
+
+    #[test]
+    fn c_branch_views_preserve_offsets_and_cap_at_four() {
+        let src = b"#if MODE == 1\nint run_a(int x) {\n#elif MODE == 2\nint run_b(int x) {\n#elif MODE == 3\nint run_c(int x) {\n#elif MODE == 4\nint run_d(int x) {\n#else\nint run_e(int x) {\n#endif\n    return x;\n}\n";
+        let views = build_c_branch_views(src);
+        assert_eq!(views.len(), MAX_C_BRANCH_VIEWS);
+        let src_nls: Vec<usize> = memchr::memchr_iter(b'\n', src).collect();
+        for view in &views {
+            assert_eq!(view.len(), src.len());
+            let view_nls: Vec<usize> = memchr::memchr_iter(b'\n', view).collect();
+            assert_eq!(src_nls, view_nls);
+        }
+    }
+
+    #[test]
+    fn suggest_ignores_non_alphanumeric_symbols_for_identifier_queries() {
+        let make_sym = |name: &str, line: u32| Symbol {
+            kind: Kind::Function,
+            name: name.to_string(),
+            scope: None,
+            label: format!("fn {name}()"),
+            start: line,
+            def: line,
+            end: line,
+            collapse: None,
+            parent: None,
+            depth: 0,
+            visibility: Visibility::Public,
+            is_test: false,
+            attrs: Vec::new(),
+            container_sig: None,
+            value_shape: None,
+        };
+        let o = Outline {
+            symbols: vec![
+                make_sym("_", 0),
+                make_sym("==", 1),
+                make_sym("[]", 2),
+                make_sym("parseConfiguration", 3),
+            ],
+            ..Outline::default()
+        };
+        for q in ["parseCfg", "xml_parser", "ab", "foo", "bar_baz"] {
+            let s = o.suggest(q, 5);
+            assert!(
+                !s.iter().any(|n| matches!(n.as_str(), "_" | "==" | "[]")),
+                "query {q:?} falsely matched punctuation symbol: {s:?}"
+            );
+        }
+        assert_eq!(o.suggest("parseCfg", 5), vec!["parseConfiguration"]);
+    }
+
+    #[test]
+    fn extern_c_guard_inside_block_comment_is_not_blanked_and_merge_upgrades_span() {
+        let commented = b"/*\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n*/\nint keep(void);\n";
+        assert!(sanitize_extern_c_guards(commented).is_none());
+
+        let mut base = vec![Symbol {
+            kind: Kind::Function,
+            name: "compute".into(),
+            scope: None,
+            label: "int compute()".into(),
+            start: 1,
+            def: 1,
+            end: 2,
+            collapse: None,
+            parent: None,
+            depth: 0,
+            visibility: Visibility::Unknown,
+            is_test: false,
+            attrs: Vec::new(),
+            container_sig: None,
+            value_shape: None,
+        }];
+        let extra = vec![Symbol {
+            end: 8,
+            collapse: Some((3, 7)),
+            ..base[0].clone()
+        }];
+        merge_symbols(&mut base, extra);
+        assert_eq!(base.len(), 1);
+        assert_eq!(base[0].end, 8);
+        assert_eq!(base[0].collapse, Some((3, 7)));
+
+        let lua = b"function Account:deposit(v)\n  return v\nend\n";
+        let ls = crate::source::line_starts(lua);
+        let lo = parse_outline(LangId::Lua, lua, &ls).unwrap();
+        assert_eq!(lo.find("Account:deposit").len(), 1);
     }
 }
