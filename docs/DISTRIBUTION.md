@@ -105,6 +105,21 @@ or, to browse it as a marketplace: `grok plugin marketplace add netbrah/speedrea
 lets Grok start the plugin's MCP server. `grok mcp doctor` should report the `speedread`
 server healthy with 4 tools.
 
+### Hermes Agent
+
+```
+hermes plugins install netbrah/speedread#plugins/speedread-netbrah --enable
+```
+
+Hermes loads `plugin.yaml` + `__init__.py` as a native Python SDK plugin (`hermes_sdk`), exposing
+`speedread_read`, `speedread_search`, `speedread_map`, and `speedread_trace` over a persistent
+stdio bridge to the pinned `speedread` MCP binary (preserving `@etag` diffs and warm outlines),
+registering the `speedread-netbrah:speedread` skill, adding a cache-safe system prompt guidance
+section, and enforcing a native `pre_tool_call` read guard on oversized workspace `read_file` and
+`terminal` shell-dump calls (`SPEEDREAD_HOOK_DISABLE=1` or `disable_hook: true` via
+`hermes plugins config speedread-netbrah` disables the guard). Run `hermes plugins doctor speedread-netbrah`
+to verify.
+
 ### Perplexity Computer
 
 Plugins > Add custom > Import plugin from GitHub, and paste the plugin folder's URL:
