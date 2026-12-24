@@ -1,92 +1,29 @@
 #!/usr/bin/env python3
 import json
 import os
-import stat
 import sys
-from typing import Optional
 
-CODE_EXTS = {
-    ".rs", ".go", ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
-    ".java", ".kt", ".swift", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".rb",
-    ".php", ".scala", ".zig", ".lua", ".ex", ".exs", ".dart", ".vue", ".svelte",
-    ".sh", ".bash", ".zsh",
-}
+sys.dont_write_bytecode = True
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
-MAX_LINES = 800
-MAX_BYTES = 46_080
-MAX_RANGE_LINES = 300
-CHUNK_SIZE = 65_536
-MAX_SCAN_BYTES = 2_097_152
+from guard_common import (
+    EXEMPT_BASENAMES,
+    MAX_LINES,
+    MAX_RANGE_LINES,
+    is_disabled,
+    is_transcript_path,
+    is_under,
+    oversized_code_file_size,
+    positive_int,
+)
 
 ALLOW = {"decision": "allow"}
 
 
-def is_under(path: str, root: str) -> bool:
-    try:
-        return os.path.commonpath([path, root]) == root
-    except ValueError:
-        return False
-
-
-def positive_int(value) -> Optional[int]:
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
-        return value
-    return None
-
-
-def exceeds_single_call_ceiling(path: str, file_size: int, start_line: int) -> bool:
-    try:
-        with open(path, "rb") as f:
-            head = f.read(4096)
-            if not head or b"\x00" in head:
-                return False
-            f.seek(0)
-
-            cur_line = 1
-            offset = 0
-            while cur_line < start_line and offset < MAX_SCAN_BYTES:
-                chunk = f.read(CHUNK_SIZE)
-                if not chunk:
-                    return False
-                pos = 0
-                while cur_line < start_line:
-                    nl = chunk.find(b"\n", pos)
-                    if nl == -1:
-                        offset += len(chunk) - pos
-                        pos = len(chunk)
-                        break
-                    offset += (nl + 1) - pos
-                    cur_line += 1
-                    pos = nl + 1
-                if cur_line == start_line:
-                    f.seek(offset)
-                    break
-
-            if cur_line < start_line:
-                return False
-
-            rem_bytes = file_size - offset
-            if rem_bytes > MAX_BYTES:
-                return True
-            if rem_bytes <= MAX_LINES:
-                return False
-
-            tail = f.read(MAX_BYTES + 1)
-            if len(tail) > MAX_BYTES:
-                return True
-            rem_lines = tail.count(b"\n")
-            if tail and not tail.endswith(b"\n"):
-                rem_lines += 1
-            return rem_lines > MAX_LINES
-    except OSError:
-        return False
-
-
 def decide(payload: dict) -> dict:
-    if os.environ.get("SPEEDREAD_HOOK_DISABLE", "").strip().lower() in ("1", "true", "yes"):
-        return ALLOW
-
-    if not isinstance(payload, dict):
+    if is_disabled() or not isinstance(payload, dict):
         return ALLOW
 
     tc = payload.get("toolCall") or {}
@@ -112,13 +49,8 @@ def decide(payload: dict) -> dict:
     path = os.path.realpath(os.path.join(cwd, os.path.expanduser(raw_path)))
     base = os.path.basename(path)
 
-    if base in ("SKILL.md", "transcript.jsonl", "transcript_full.jsonl"):
+    if base in EXEMPT_BASENAMES or is_transcript_path(path, payload.get("transcriptPath")):
         return ALLOW
-
-    transcript_path = payload.get("transcriptPath")
-    if isinstance(transcript_path, str) and transcript_path:
-        if path == os.path.realpath(os.path.expanduser(transcript_path)):
-            return ALLOW
 
     agents_dir = os.path.realpath(os.path.expanduser("~/.agents"))
     if ("/.gemini/" in path and "/mcp/" in path) or is_under(path, agents_dir):
@@ -144,22 +76,12 @@ def decide(payload: dict) -> dict:
         if any(seg in path for seg in ("/.gemini/", "/tmp/", "/private/tmp/")) or not is_under(path, real_cwd):
             return ALLOW
 
-    if os.path.splitext(base)[1].lower() not in CODE_EXTS:
-        return ALLOW
-
-    try:
-        st = os.stat(path)
-    except OSError:
-        return ALLOW
-
-    if not stat.S_ISREG(st.st_mode) or st.st_size <= MAX_LINES:
-        return ALLOW
-
-    if not exceeds_single_call_ceiling(path, st.st_size, start_i):
+    file_size = oversized_code_file_size(path, start_i)
+    if file_size is None:
         return ALLOW
 
     ws_root = next((w for w in ws if is_under(path, w)), ws[0]) if ws else os.path.realpath(cwd)
-    size_kb = max(1, st.st_size // 1024)
+    size_kb = max(1, file_size // 1024)
     reason = (
         f"Source file exceeds read_file single-call limit ({MAX_LINES} lines or 46 KB, "
         f"file is {size_kb} KB). Call mcp_speedread-netbrah_speedread_read with "

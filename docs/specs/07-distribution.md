@@ -95,18 +95,25 @@ conflict because each host looks for its own file:
 
 | File | Host | Notes |
 |---|---|---|
-| `.claude-plugin/plugin.json` | Claude Code, Cowork, Desktop | also Grok's third choice |
+| `.antigravity-plugin/plugin.json` | Google Antigravity | Antigravity v1 manifest; pairs with `mcp_config.json`, `rules/speedread.md`, and `hooks.json` |
+| `mcp_config.json` | Google Antigravity | launches the local server with all four tools eager |
+| `rules/speedread.md` | Google Antigravity | always-on code-reading rule (`trigger: always_on`) |
+| `hooks.json` | Google Antigravity | `PreToolUse` guard on `read_file` (`scripts/agy_pre_tool_use.py`) |
+| `.claude-plugin/plugin.json` | Claude Code, Cowork, Desktop | also Grok's third choice; declares `"hooks": "./hooks/claude-hooks.json"` |
+| `hooks/claude-hooks.json` | Claude Code | `PreToolUse` guard on oversized unbounded `Read` (`scripts/claude_pre_tool_use.py`, preserving bounded `offset`/`limit <= 300` reads for `Edit`) |
 | `.mcp.json` | Claude Code, Cowork, Grok Build | `${CLAUDE_PLUGIN_ROOT}`, `${CLAUDE_PLUGIN_DATA}`; Grok expands both names and its own `GROK_*` aliases (`xai-grok-config/src/mcp_servers.rs::plugin_substitute`) |
 | `.cursor-plugin/plugin.json` | Cursor | Cursor Plugin format |
-| `mcp.json` | Cursor, Agent Plugins clients | `${CURSOR_PLUGIN_ROOT}` in `args`; Cursor does not expand the standard's `${PLUGIN_ROOT}` |
-| `plugin.json` | Perplexity Computer, Grok Build (first choice), Agent Plugins clients | Agent Plugins 1.0.0 schema; Grok ignores fields it does not know |
+| `mcp.json` | Cursor, Codex, Agent Plugins clients | resolves `${PLUGIN_ROOT}` (Codex / Agent Plugins 1.0.0) and `${CURSOR_PLUGIN_ROOT}` (Cursor) |
+| `plugin.json` | Codex, Perplexity Computer, Grok Build (first choice), Agent Plugins clients | Agent Plugins 1.0.0 schema with `extensions.com.openai` interface and `"hooks": "./hooks/codex-hooks.json"` |
+| `hooks/codex-hooks.json` | Codex | `PreToolUse` guard on oversized `Bash` full-file dumps (`scripts/codex_pre_tool_use.py`; requires one-time `/hooks` trust) |
 | `skills/speedread/` | all | the only part Perplexity uses |
 
 Not used, on purpose: `bin/` (blocks claude.ai and Cowork), `${user_config.*}` and
-`userConfig` (Cowork does not prompt; nothing needs configuring), hooks, commands, agents.
+`userConfig` (Cowork does not prompt; nothing needs configuring), commands, agents.
 
 Repo-root catalogs make the repository its own marketplace: `.claude-plugin/marketplace.json`
-(Claude Code, Cowork, Grok Build) and `.cursor-plugin/marketplace.json` (Cursor). Both point
+(Claude Code, Cowork, Grok Build), `.cursor-plugin/marketplace.json` (Cursor), and
+`.agents/plugins/marketplace.json` (Codex, marketplace `netbrah-speedread`). All three point
 at `./plugins/speedread-netbrah`.
 
 Name: `speedread-netbrah` everywhere, so it installs beside upstream's `speedread`

@@ -2,7 +2,7 @@
 
 [netbrah/speedread](https://github.com/netbrah/speedread) is a fork of [https://github.com/brennengreen/speedread](https://github.com/brennengreen/speedread) by Brennen Green. The MIT license is preserved ([LICENSE](../LICENSE)). The current release, `v0.2.3-netbrah.1`, is a full release of this fork, not an upstream release.
 
-One plugin, `speedread-netbrah`, for Claude Code, Claude Cowork, Cursor, Google Antigravity,
+One plugin, `speedread-netbrah`, for Claude Code, Claude Cowork, Codex, Cursor, Google Antigravity,
 Grok Build and Perplexity Computer, plus an `.mcpb` bundle for Claude Desktop chat. It installs beside
 upstream's `speedread` and asks for no folder. Design, sources and the test log:
 [specs/07-distribution.md](specs/07-distribution.md). The plugin itself:
@@ -23,8 +23,30 @@ claude plugin install speedread-netbrah@netbrah-speedread
 ```
 
 The same two commands work inside a session as `/plugin marketplace add …` and
-`/plugin install …`. `claude mcp list` should then show
-`plugin:speedread-netbrah:speedread … Connected`.
+`/plugin install …` (or `/plugin install speedread-netbrah --marketplace netbrah/speedread`).
+`claude mcp list` should then show `plugin:speedread-netbrah:speedread … Connected`.
+The plugin also registers a `PreToolUse` hook (`hooks/claude-hooks.json`) that redirects
+oversized unbounded `Read` calls on workspace source files (>800 lines or >46 KB) to
+`mcp__plugin_speedread-netbrah_speedread__read` while always allowing bounded `offset`/`limit`
+slices (<=300 lines) needed before `Edit`, non-code files, and external/metadata paths.
+Set `SPEEDREAD_HOOK_DISABLE=1` to disable it.
+
+### Codex
+
+```
+codex plugin marketplace add netbrah/speedread
+codex plugin add speedread-netbrah@netbrah-speedread
+```
+
+Codex reads the native marketplace catalog at `.agents/plugins/marketplace.json`, starts
+the `speedread` MCP server via `mcp.json`, and loads the `PreToolUse` hook from
+`extensions.com.openai.hooks` (`hooks/codex-hooks.json`). Plugin hooks in Codex require a
+one-time approval via `/hooks` in Codex CLI (or **Settings > Hooks** in the desktop app);
+the MCP server and skill work before approval. Once trusted, the hook redirects oversized
+single-command shell file dumps (`cat`, `head`, `tail`, `sed -n`, `nl`, `bat`) of workspace
+source files to `mcp__speedread__read` while allowing bounded slices (<=300 lines), pipes,
+redirects, compound commands, builds, and non-code or external files. Set
+`SPEEDREAD_HOOK_DISABLE=1` to disable it.
 
 ### Claude Cowork
 
