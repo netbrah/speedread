@@ -473,7 +473,7 @@ def decide(payload: dict) -> dict:
 
         size_kb = max(1, file_size // 1024)
         reason = (
-            f"Source file exceeds shell read limit ({MAX_LINES} lines or 46 KB, "
+            f"Source file exceeds speedread guard threshold ({MAX_LINES} lines or 46 KB, "
             f"file is {size_kb} KB). Call mcp__speedread__read with "
             f'targets=["{path}"] and base_dir="{real_cwd}" (batching any other files or '
             f"symbols you need), or read a bounded slice of at most {MAX_RANGE_LINES} lines "

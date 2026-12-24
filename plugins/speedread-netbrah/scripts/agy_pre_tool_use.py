@@ -9,14 +9,9 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from guard_common import (
-    CHUNK_SIZE,
-    CODE_EXTS,
     EXEMPT_BASENAMES,
-    MAX_BYTES,
     MAX_LINES,
     MAX_RANGE_LINES,
-    MAX_SCAN_BYTES,
-    exceeds_single_call_ceiling,
     is_disabled,
     is_transcript_path,
     is_under,

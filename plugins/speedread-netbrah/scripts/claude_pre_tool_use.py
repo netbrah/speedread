@@ -72,7 +72,7 @@ def decide(payload: dict) -> dict:
     ws_root = next((r for r in roots if is_under(path, r)), real_cwd)
     size_kb = max(1, file_size // 1024)
     reason = (
-        f"Source file exceeds Read single-call limit ({MAX_LINES} lines or 46 KB, "
+        f"Source file exceeds speedread guard threshold ({MAX_LINES} lines or 46 KB, "
         f"file is {size_kb} KB). Call mcp__plugin_speedread-netbrah_speedread__read with "
         f'targets=["{path}"] and base_dir="{ws_root}" (batching any other files or '
         f"symbols you need), or pass Read with offset and limit <= {MAX_RANGE_LINES} "
