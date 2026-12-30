@@ -17,12 +17,14 @@ changed since the last read. What the fork changes is in [docs/FORK.md](https://
 | `.claude-plugin/plugin.json` | Claude Code, Claude Cowork, Grok Build (fallback) | manifest |
 | `.cursor-plugin/plugin.json` | Cursor | manifest |
 | `plugin.json` | Codex (`extensions.com.openai`), Perplexity Computer, Grok Build, Agent Plugins clients | manifest |
+| `plugin.yaml`, `__init__.py`, `_mcp_bridge.py`, `_hermes_guard.py` | Hermes Agent | native Python SDK plugin (`speedread_read`/`search`/`map`/`trace`, `speedread-netbrah:speedread` skill, cache-safe guidance, `pre_tool_call` guard on `read_file` and `terminal`) |
 | `mcp_config.json` | Google Antigravity | starts the local server (all 4 tools eager) |
 | `rules/speedread.md` | Google Antigravity | always-on code-reading rule |
 | `hooks.json` | Google Antigravity | guards oversized full-file `read_file` calls |
 | `hooks/claude-hooks.json` | Claude Code | guards oversized unbounded `Read` calls (bounded `limit <= 300` slices allowed for `Edit`) |
 | `hooks/codex-hooks.json` | Codex | guards oversized `Bash` source-file dumps (trust once via `/hooks`) |
-| `scripts/guard_common.py` | Antigravity, Claude Code, Codex | shared ceiling, line/byte scan, and code-extension checks |
+| `scripts/guard_common.py` | Antigravity, Claude Code, Codex, Hermes Agent | shared ceiling, line/byte scan, and code-extension checks |
+| `scripts/shell_guard.py` | Codex, Hermes Agent | shared shell read-dump parser (`cat`, `head`, `tail`, `sed -n`, `nl`, `bat`) |
 | `scripts/agy_pre_tool_use.py` | Google Antigravity | `PreToolUse` handler (`SPEEDREAD_HOOK_DISABLE=1` disables) |
 | `scripts/claude_pre_tool_use.py` | Claude Code | `PreToolUse` handler (`SPEEDREAD_HOOK_DISABLE=1` disables) |
 | `scripts/codex_pre_tool_use.py` | Codex | `PreToolUse` handler (`SPEEDREAD_HOOK_DISABLE=1` disables) |
